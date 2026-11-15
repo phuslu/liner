@@ -15,7 +15,7 @@ require (
 	github.com/phuslu/gosh v0.0.0-20261025190730-85b053fefe19
 	github.com/phuslu/log v1.0.138
 	github.com/phuslu/lru v1.0.25
-	github.com/phuslu/pamtester v0.0.0-20261026153942-bf4ea0882c9c
+	github.com/phuslu/pamtester v0.0.0-20261111084113-667a9a515123
 	github.com/phuslu/pty v0.0.0-20260904123709-7bfbeb22b99f
 	github.com/phuslu/tcp-brutal v1.0.1
 	github.com/pkg/sftp v1.13.12
@@ -26,16 +26,16 @@ require (
 	github.com/smallnest/ringbuffer v0.2.1
 	github.com/valyala/bytebufferpool v1.0.0
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
-	golang.org/x/crypto v0.58.0
+	golang.org/x/crypto v0.59.0
 	golang.org/x/net v0.62.0
 	golang.org/x/sys v0.50.0
-	golang.org/x/term v0.47.0
+	golang.org/x/term v0.48.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
-	gvisor.dev/gvisor v0.0.0-20261108132503-849c51487627
+	gvisor.dev/gvisor v0.0.0-20261115012431-f55ed153f8f1
 )
 
 require (
-	github.com/andybalholm/brotli v1.2.8 // indirect
+	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/google/btree v1.1.3 // indirect
 	github.com/klauspost/compress v1.20.4 // indirect
@@ -43,11 +43,11 @@ require (
 	github.com/libp2p/go-buffer-pool v0.1.0 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	go.uber.org/mock v0.6.0 // indirect
-	golang.org/x/exp v0.0.0-20261106192419-47ce03d25ef0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 	mvdan.cc/sh/v3 v3.14.1 // indirect
 )
 
-replace github.com/quic-go/quic-go => github.com/phuslu/quic-go v0.0.0-20261103072006-92fb5caa599d
+replace github.com/quic-go/quic-go => github.com/phuslu/quic-go v0.0.0-20261115045354-a4fa32d65c69
