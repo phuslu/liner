@@ -149,6 +149,9 @@ https:
           auth_table: authuser.csv
           timeout: 30
           max_concurrency: 8
+          env:
+            LANG: C.UTF-8
+            TZ: Asia/Shanghai
       - location: /metrics
         cgi:
           file: /usr/lib/cgi-bin/node-exporter.cgi

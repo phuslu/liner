@@ -76,11 +76,12 @@ type HTTPConfig struct {
 			MarkdownHtml  bool   `json:"markdown_html" yaml:"markdown_html"`
 		} `json:"index" yaml:"index"`
 		Cgi struct {
-			Root           string `json:"root" yaml:"root"`
-			File           string `json:"file" yaml:"file"`
-			AuthTable      string `json:"auth_table" yaml:"auth_table"`
-			Timeout        int    `json:"timeout" yaml:"timeout"`
-			MaxConcurrency int    `json:"max_concurrency" yaml:"max_concurrency"`
+			Root           string            `json:"root" yaml:"root"`
+			File           string            `json:"file" yaml:"file"`
+			AuthTable      string            `json:"auth_table" yaml:"auth_table"`
+			Timeout        int               `json:"timeout" yaml:"timeout"`
+			MaxConcurrency int               `json:"max_concurrency" yaml:"max_concurrency"`
+			Env            map[string]string `json:"env" yaml:"env"`
 		} `json:"cgi" yaml:"cgi"`
 		Proxy struct {
 			Pass          string `json:"pass" yaml:"pass"`

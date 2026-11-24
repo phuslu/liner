@@ -177,6 +177,7 @@ func (h *HTTPWebHandler) Load(ctx context.Context) error {
 				File:           web.Cgi.File,
 				Timeout:        web.Cgi.Timeout,
 				MaxConcurrency: web.Cgi.MaxConcurrency,
+				Env:            web.Cgi.Env,
 			}
 			if table := web.Cgi.AuthTable; table != "" {
 				router.handler = &HTTPWebMiddlewareAuthTable{

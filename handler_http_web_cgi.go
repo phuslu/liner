@@ -25,6 +25,7 @@ type HTTPWebCgiHandler struct {
 	Root     string
 	File     string
 	Timeout  int
+	Env      map[string]string
 
 	MaxConcurrency int
 
@@ -37,6 +38,14 @@ type HTTPWebCgiHandler struct {
 func (h *HTTPWebCgiHandler) Load(_ context.Context) error {
 	if h.Root != "" && h.File != "" {
 		return fmt.Errorf("cgi root and file can not be set at the same time")
+	}
+	for key, value := range h.Env {
+		if key == "" || strings.ContainsAny(key, "=\x00") {
+			return fmt.Errorf("cgi env key %q is invalid", key)
+		}
+		if strings.IndexByte(value, 0) >= 0 {
+			return fmt.Errorf("cgi env value for %q contains NUL", key)
+		}
 	}
 
 	h.prefix = strings.TrimSuffix(h.Location, "/") + "/"
@@ -248,7 +257,7 @@ func (h *HTTPWebCgiHandler) environ(req *http.Request, ri *HTTPRequestInfo, scri
 	}
 
 	// Minimal environment only, the server process environment is intentionally not inherited.
-	env := make([]string, 0, 32+len(req.Header))
+	env := make([]string, 0, 32+len(req.Header)+len(h.Env))
 	env = append(env,
 		"PATH="+cmp.Or(os.Getenv("PATH"), "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
 		"GATEWAY_INTERFACE=CGI/1.1",
@@ -293,6 +302,9 @@ func (h *HTTPWebCgiHandler) environ(req *http.Request, ri *HTTPRequestInfo, scri
 			continue
 		}
 		env = append(env, "HTTP_"+strings.ToUpper(strings.ReplaceAll(key, "-", "_"))+"="+strings.Join(values, ", "))
+	}
+	for key, value := range h.Env {
+		env = append(env, key+"="+value)
 	}
 	return env
 }
