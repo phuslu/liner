@@ -57,6 +57,7 @@ type HTTPConfig struct {
 			Enabled   bool   `json:"enabled" yaml:"enabled"`
 			Root      string `json:"root" yaml:"root"`
 			AuthTable string `json:"auth_table" yaml:"auth_table"`
+			Cors      bool   `json:"cors" yaml:"cors"`
 		} `json:"dav" yaml:"dav"`
 		Doh struct {
 			Enabled   bool   `json:"enabled" yaml:"enabled"`

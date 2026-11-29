@@ -58,6 +58,12 @@ https:
         index:
           root: /var/www/example.org
           markdown_html: true
+      # - location: /dav/
+      #   dav:
+      #     enabled: true
+      #     root: /var/www/dav
+      #     auth_table: authuser.csv
+      #     cors: true
   - listen: [':443']
     server_name: ['ip.example.org']
     server_config:

@@ -58,13 +58,15 @@ func (h *HTTPWebHandler) Load(ctx context.Context) error {
 		case web.Dav.Enabled:
 			router.handler = &HTTPWebDavHandler{
 				Root: web.Dav.Root,
+				Cors: web.Dav.Cors,
 			}
 			if table := web.Dav.AuthTable; table != "" {
 				router.handler = &HTTPWebMiddlewareAuthTable{
-					Handler:   router.handler,
-					Location:  router.location,
-					AuthTable: table,
-					AllowAttr: "allow_webdav",
+					Handler:                       router.handler,
+					Location:                      router.location,
+					AuthTable:                     table,
+					AllowAttr:                     "allow_webdav",
+					AllowUnauthenticatedPreflight: web.Dav.Cors,
 				}
 			}
 		case web.Doh.Enabled:
@@ -366,6 +368,8 @@ type HTTPWebMiddlewareAuthTable struct {
 	AuthTable string
 	AllowAttr string
 
+	AllowUnauthenticatedPreflight bool
+
 	prefix      string
 	userchecker AuthUserChecker
 }
@@ -385,6 +389,11 @@ func (m *HTTPWebMiddlewareAuthTable) Load(ctx context.Context) error {
 }
 
 func (m *HTTPWebMiddlewareAuthTable) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	// Browser preflight requests cannot carry Authorization.
+	if m.AllowUnauthenticatedPreflight && strings.HasPrefix(req.RequestURI, m.prefix) && req.Method == http.MethodOptions && req.Header.Get("Origin") != "" && req.Header.Get("Access-Control-Request-Method") != "" {
+		m.Handler.ServeHTTP(rw, req)
+		return
+	}
 	if strings.HasPrefix(req.RequestURI, m.prefix) && m.userchecker != nil {
 		ri := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo)
 		err := m.userchecker.CheckAuthUser(req.Context(), &ri.AuthUserInfo)

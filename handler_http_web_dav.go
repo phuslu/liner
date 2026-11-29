@@ -11,6 +11,7 @@ import (
 
 type HTTPWebDavHandler struct {
 	Root string
+	Cors bool
 
 	dav *webdav.Handler
 }
@@ -36,6 +37,17 @@ func (h *HTTPWebDavHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 	if strings.Contains(req.RequestURI, "../") || strings.Contains(req.RequestURI, "/..") {
 		http.Error(rw, "400 Bad Request: "+req.RequestURI, http.StatusBadRequest)
 		return
+	}
+
+	if h.Cors {
+		rw.Header().Set("Access-Control-Allow-Origin", "*")
+		rw.Header().Set("Access-Control-Allow-Methods", "OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE")
+		rw.Header().Set("Access-Control-Allow-Headers", "Authorization, Depth, Range, Content-Type, If-Match, If-None-Match")
+		rw.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified")
+		if req.Method == http.MethodOptions && req.Header.Get("Origin") != "" && req.Header.Get("Access-Control-Request-Method") != "" {
+			rw.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
 
 	h.dav.ServeHTTP(rw, req)
