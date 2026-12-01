@@ -50,4 +50,4 @@ require (
 	mvdan.cc/sh/v3 v3.15.0 // indirect
 )
 
-replace github.com/quic-go/quic-go => github.com/phuslu/quic-go v0.0.0-20261115045354-a4fa32d65c69
+replace github.com/quic-go/quic-go => github.com/phuslu/quic-go v0.0.0-20261130173533-411139a0a025

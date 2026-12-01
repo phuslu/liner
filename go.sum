@@ -48,8 +48,8 @@ github.com/phuslu/pamtester v0.0.0-20261111084113-667a9a515123 h1:dqEV/lX1ewtgwF
 github.com/phuslu/pamtester v0.0.0-20261111084113-667a9a515123/go.mod h1:dH3pdEGgkZv0L+7bUWwX2gMPBlKV2wLsgVu3xJnYZwU=
 github.com/phuslu/pty v0.0.0-20260904123709-7bfbeb22b99f h1:l2jjAPmReaWPaJ2plzGgW1ppvSJOd+rdEWirJwNmuRs=
 github.com/phuslu/pty v0.0.0-20260904123709-7bfbeb22b99f/go.mod h1:Il19e8y9rohviw75Vr5Wst0zBy6nNhBnCQ8R9jaKayc=
-github.com/phuslu/quic-go v0.0.0-20261115045354-a4fa32d65c69 h1:93nXuhxfEWMs5CGN2xotbJNthH9VbFdNRY5Cpk2mLtI=
-github.com/phuslu/quic-go v0.0.0-20261115045354-a4fa32d65c69/go.mod h1:RAro2j2yN9a9EiPACLHT9IB2NXCvGQmmo/alT0yYI0w=
+github.com/phuslu/quic-go v0.0.0-20261130173533-411139a0a025 h1:JY7KClEIBMkn969oDr7bqr8F7TzKS2DlqAkXEy6b2HQ=
+github.com/phuslu/quic-go v0.0.0-20261130173533-411139a0a025/go.mod h1:QyaO5ksEzxyWvUOUJNjuPOeCHrvC+hk7y+b7a8cb/8U=
 github.com/phuslu/tcp-brutal v1.0.1 h1:esYc4BB2ojNG4A3lDrNrAtS1BykTsu3/d/YHJTJO4jA=
 github.com/phuslu/tcp-brutal v1.0.1/go.mod h1:KIy0oH2sKrMGLM89+3SHBujPLLui0V/jwg13QAfiQL0=
 github.com/pkg/sftp v1.13.13 h1:lfbNTnT3zEilT8XxmwBBb5sdqJJBTunll5OVNCZPwrs=
