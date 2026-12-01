@@ -548,12 +548,7 @@ func (h *HTTPForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request
 
 			rw.Header().Set(http3.CapsuleProtocolHeader, "?1")
 			rw.WriteHeader(http.StatusOK)
-			stream, err := streamer.HTTPStream()
-			if err != nil {
-				_ = conn.Close()
-				log.Error().Err(err).Context(ri.LogContext).Msg("http3 stream is unavailable")
-				return
-			}
+			stream := streamer.HTTPStream()
 
 			var receiveBytes, transmitBytes atomic.Int64
 			done := make(chan error, 2)
