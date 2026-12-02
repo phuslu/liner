@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -32,6 +34,12 @@ type StreamHandler struct {
 }
 
 func (h *StreamHandler) Load() error {
+	switch h.Config.ProxyProtocol {
+	case 0, 1:
+	default:
+		return fmt.Errorf("unsupported stream proxy_protocol: %d: %w", h.Config.ProxyProtocol, errors.ErrUnsupported)
+	}
+
 	keyfile, certfile := h.Config.Keyfile, h.Config.Certfile
 	if certfile == "" {
 		certfile = keyfile
@@ -124,14 +132,26 @@ func (h *StreamHandler) ServeConn(conn net.Conn) {
 
 	switch h.Config.ProxyProtocol {
 	case 1:
-		host, port, _ := net.SplitHostPort(h.Config.ProxyPass)
-		b := AppendableBytes(make([]byte, 0, 64))
-		if req.RemoteAddr.Addr().Is6() {
-			b = b.Str("PROXY TCP6 ")
-		} else {
-			b = b.Str("PROXY TCP4 ")
+		var buf [108]byte
+		b := AppendableBytes(buf[:0])
+		src := req.RemoteAddr.Addr().Unmap().WithZone("")
+		dst := req.ServerAddr.Addr().Unmap().WithZone("")
+		switch {
+		case src.Is4() && dst.Is4():
+			b = b.Str("PROXY TCP4 ").
+				NetIPAddr(src).Byte(' ').
+				NetIPAddr(dst).Byte(' ').
+				Uint64(uint64(req.RemoteAddr.Port()), 10).Byte(' ').
+				Uint64(uint64(req.ServerAddr.Port()), 10).Str("\r\n")
+		case src.Is6() && dst.Is6():
+			b = b.Str("PROXY TCP6 ").
+				NetIPAddr(src).Byte(' ').
+				NetIPAddr(dst).Byte(' ').
+				Uint64(uint64(req.RemoteAddr.Port()), 10).Byte(' ').
+				Uint64(uint64(req.ServerAddr.Port()), 10).Str("\r\n")
+		default:
+			b = b.Str("PROXY UNKNOWN\r\n")
 		}
-		b = b.NetIPAddr(req.RemoteAddr.Addr()).Byte(' ').Str(host).Byte(' ').Uint64(uint64(req.RemoteAddr.Port()), 10).Byte(' ').Str(port).Str("\r\n")
 		_, err = rconn.Write(b)
 		if err != nil {
 			log.Error().Err(err).Str("stream_proxy_pass", h.Config.ProxyPass).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).Bytes("proxy_protocol_v1", b).Str("stream_dialer_name", h.Config.Dialer).Msg("write proxy protocol v1 header error")
