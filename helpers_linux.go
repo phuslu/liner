@@ -408,8 +408,20 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	if err != nil {
 		return nil, err
 	}
+	// A later call re-pins the routes that follow the physical network. The tun
+	// address and the routes into the tun are already in place then and must
+	// stay untouched, so traffic never falls back to the physical interface.
+	reconf := false
+	if addrs, err := iface.Addrs(); err == nil {
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.Equal(net.IP(addressPrefix.Addr().AsSlice())) {
+				reconf = true
+			}
+		}
+	}
 	var addedBypass [][]string
 	var addedRoutes []netip.Prefix
+	var keptRoutes []netip.Prefix
 	cleanup := func() {
 		remove := func(args ...string) {
 			if msg, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
@@ -548,13 +560,8 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			data, err := exec.Command("ip", args...).CombinedOutput()
 			return strings.TrimSpace(string(data)), err
 		}
-		for _, prefix := range bypassPrefixes {
-			msg, err := run("-4", "route", "get", prefix.Addr().String())
-			if err != nil {
-				return nil, fmt.Errorf("set tun bypass route: ip -4 route get %s: %w: %s", prefix.Addr(), err, msg)
-			}
-			var via, dev string
-			fields := strings.Fields(msg)
+		parseRoute := func(line string) (via, dev string) {
+			fields := strings.Fields(line)
 			for i := 0; i+1 < len(fields); i++ {
 				switch fields[i] {
 				case "via":
@@ -563,13 +570,43 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 					dev = fields[i+1]
 				}
 			}
+			return
+		}
+		// The default route names the physical gateway even while the tun routes
+		// cover every destination.
+		lookupDefault := func() (via, dev string, err error) {
+			msg, err := run("-4", "route", "show", "default")
+			if err != nil {
+				return "", "", fmt.Errorf("ip -4 route show default: %w: %s", err, msg)
+			}
+			for line := range strings.Lines(msg) {
+				if via, dev = parseRoute(line); dev != "" && dev != name {
+					return via, dev, nil
+				}
+			}
+			return "", "", fmt.Errorf("ip -4 route show default: no physical default route: %s", msg)
+		}
+		for _, prefix := range bypassPrefixes {
+			// A gateway route to exactly this prefix was pinned by an earlier call
+			// or run and may name a gateway the network no longer has.
+			if msg, err := run("-4", "route", "show", "exact", prefix.Masked().String()); err == nil && strings.Contains(msg, " via ") {
+				run("-4", "route", "delete", prefix.Masked().String())
+			}
+			msg, err := run("-4", "route", "get", prefix.Addr().String())
+			if err != nil {
+				return nil, fmt.Errorf("set tun bypass route: ip -4 route get %s: %w: %s", prefix.Addr(), err, msg)
+			}
+			via, dev := parseRoute(msg)
 			if dev == name {
-				return nil, fmt.Errorf("set tun bypass route: route to %s already uses %s", prefix.Addr(), name)
+				// The tun routes already cover this destination.
+				if via, dev, err = lookupDefault(); err != nil {
+					return nil, fmt.Errorf("set tun bypass route: %w", err)
+				}
 			}
 			if dev == "" {
 				return nil, fmt.Errorf("set tun bypass route: route to %s has no device: %s", prefix.Addr(), msg)
 			}
-			args := []string{"-4", "route", "add", prefix.Masked().String()}
+			args := []string{"-4", "route", "replace", prefix.Masked().String()}
 			if via != "" {
 				args = append(args, "via", via)
 			}
@@ -613,7 +650,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 					attrs = append(attrs, attr(unix.RTA_DST, ip6[:]))
 				}
 			}
-			if route.Addr().Is6() {
+			if route.Addr().Is6() && !reconf {
 				exec.Command("ip", "-6", "route", "delete", route.String(), "dev", name).Run()
 			}
 			err = update(unix.RTM_NEWROUTE, unix.NLM_F_ACK|unix.NLM_F_CREATE|unix.NLM_F_EXCL, unsafe.Slice((*byte)(unsafe.Pointer(&rmsg)), unix.SizeofRtMsg), attrs...)
@@ -622,10 +659,15 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			}
 			if err == nil {
 				addedRoutes = append(addedRoutes, route)
+			} else if reconf {
+				// Still in place from the first call. A failed re-pin must not
+				// remove it, so it only joins the cleanup list once this call succeeds.
+				keptRoutes = append(keptRoutes, route)
 			}
 		}
 	}
 
+	addedRoutes = append(addedRoutes, keptRoutes...)
 	ok = true
 	return cleanup, nil
 }

@@ -476,6 +476,15 @@ scoring:
 	return conns[0].conn, conns[0].err
 }
 
+// CloseIdleConnections closes the cached connection, so the next dial opens a
+// new one. The tun handler calls it once the local address changed: the
+// connection would otherwise keep taking requests until its idle timeout.
+func (d *HTTP3Dialer) CloseIdleConnections() {
+	if c := d.conn.Load(); c != nil {
+		d.closeHTTP3ClientConn(c.conn)
+	}
+}
+
 func (d *HTTP3Dialer) forgetHTTP3ClientConn(conn *quic.Conn) {
 	for {
 		c := d.conn.Load()

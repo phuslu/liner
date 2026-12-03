@@ -126,6 +126,10 @@ func (pool *DnsResolverPool) Get(addr string, ttl time.Duration) (*DnsResolver, 
 					DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 						return (&tls.Dialer{Config: cfg}).DialContext(ctx, tcp, addr)
 					},
+					// A connection whose peer went silent is pinged and closed,
+					// instead of timing out every query until tcp gives up.
+					ReadIdleTimeout: 15 * time.Second,
+					PingTimeout:     5 * time.Second,
 				},
 			}
 		case "http3", "h3", "doh3":

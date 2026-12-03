@@ -74,6 +74,14 @@ func (d *SSHDialer) DialContext(ctx context.Context, network, addr string) (net.
 	return next.DialContext(ctx, network, addr)
 }
 
+// CloseIdleConnections closes the cached ssh client, so the next dial
+// reconnects. The tun handler calls it once the local address changed.
+func (d *SSHDialer) CloseIdleConnections() {
+	if c := d.client.Load(); c != nil && d.client.CompareAndSwap(c, nil) {
+		c.Close()
+	}
+}
+
 // clientFor returns the cached ssh client, establishing one when needed.
 func (d *SSHDialer) clientFor(ctx context.Context) (*ssh.Client, error) {
 	if c := d.client.Load(); c != nil {

@@ -241,6 +241,11 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   unsupported path.
 - Privileged features (TUN, redsocks, tproxy, tcp-brutal, routes, socket
   options) need manual validation; do not claim coverage from `go test` alone.
+- `ConfigureTunInterface` is called again when the physical network changes.
+  A repeated call re-pins only the routes that name the physical gateway
+  (bypass routes, and on macOS the scoped escape routes). It must never remove
+  the routes into the tun, not even when it fails: traffic may stall during a
+  network change, it must not fall back to the physical interface.
 - Keep c-shared entry points and build constraints in `liner-dll.go` and
   `liner-py.go` intact.
 

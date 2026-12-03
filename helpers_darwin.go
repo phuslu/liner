@@ -352,6 +352,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	}
 	var addedBypass [][]string
 	var addedRoutes []tunRoute
+	var keptRoutes []tunRoute
 	var addedScopedRoutes []scopedRoute
 	parseRouteGetPrefix := func(msg string) (netip.Prefix, bool) {
 		var destination, mask string
@@ -400,6 +401,21 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			}
 		}
 		return netip.PrefixFrom(addr, bits).Masked(), true
+	}
+	routeHasFlags := func(msg string, flags ...string) bool {
+		for line := range strings.Lines(msg) {
+			key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+			if !ok || strings.TrimSpace(key) != "flags" {
+				continue
+			}
+			for _, flag := range flags {
+				if !strings.Contains(value, flag) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
 	}
 	hasScopedRoute := func(prefix netip.Prefix, iface string) bool {
 		probeAddr := routeProbeAddr(prefix)
@@ -491,20 +507,33 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		}
 	}()
 
-	mask := net.IP(net.CIDRMask(addressPrefix.Bits(), 32)).String()
-	ip := addressPrefix.Addr().String()
-	args := []string{name, "inet", ip, ip, "netmask", mask, "up"}
-	if msg, err := run("ifconfig", args...); err != nil {
-		return nil, fmt.Errorf("set tun address: ifconfig %s: %w: %s", strings.Join(args, " "), err, msg)
+	// A later call re-pins the routes that follow the physical network. The tun
+	// address and the routes into the tun are already in place then and must
+	// stay untouched, so traffic never falls back to the physical interface.
+	reconf := false
+	if ifi, err := net.InterfaceByName(name); err == nil {
+		addrs, _ := ifi.Addrs()
+		reconf = slices.ContainsFunc(addrs, func(a net.Addr) bool {
+			ipnet, ok := a.(*net.IPNet)
+			return ok && ipnet.IP.Equal(net.IP(addressPrefix.Addr().AsSlice()))
+		})
 	}
-	args = []string{name, "up"}
-	if msg, err := run("ifconfig", args...); err != nil {
-		return nil, fmt.Errorf("set tun link up: ifconfig %s: %w: %s", strings.Join(args, " "), err, msg)
+	var args []string
+	if !reconf {
+		mask := net.IP(net.CIDRMask(addressPrefix.Bits(), 32)).String()
+		ip := addressPrefix.Addr().String()
+		args = []string{name, "inet", ip, ip, "netmask", mask, "up"}
+		if msg, err := run("ifconfig", args...); err != nil {
+			return nil, fmt.Errorf("set tun address: ifconfig %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
+		args = []string{name, "up"}
+		if msg, err := run("ifconfig", args...); err != nil {
+			return nil, fmt.Errorf("set tun link up: ifconfig %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
 	}
 
-	lookupRoute := func(prefix netip.Prefix) (probeAddr netip.Addr, gateway, iface, msg string, err error) {
-		probeAddr = routeProbeAddr(prefix)
-		msg, err = run("route", "-n", "get", probeAddr.String())
+	routeGet := func(target string) (gateway, iface, msg string, err error) {
+		msg, err = run("route", "-n", "get", target)
 		if err != nil {
 			return
 		}
@@ -526,17 +555,62 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		}
 		return
 	}
+	lookupRoute := func(prefix netip.Prefix) (probeAddr netip.Addr, gateway, iface, msg string, err error) {
+		probeAddr = routeProbeAddr(prefix)
+		gateway, iface, msg, err = routeGet(probeAddr.String())
+		return
+	}
+	// "default" is matched exactly, so it names the physical gateway even while
+	// the tun routes cover every destination.
+	var physical struct {
+		gateway, iface string
+		err            error
+		done           bool
+	}
+	lookupDefault := func() (string, string, error) {
+		if !physical.done {
+			physical.done = true
+			gateway, iface, msg, err := routeGet("default")
+			switch {
+			case err != nil:
+				physical.err = fmt.Errorf("route -n get default: %w: %s", err, msg)
+			case iface == "" || iface == name:
+				physical.err = fmt.Errorf("route -n get default: no physical default route: %s", msg)
+			default:
+				physical.gateway, physical.iface = gateway, iface
+			}
+		}
+		return physical.gateway, physical.iface, physical.err
+	}
 
 	for _, prefix := range bypassPrefixes {
 		if prefix.Addr().IsLoopback() {
 			continue
 		}
+		delargs := []string{"-n", "delete", "-host", prefix.Addr().String()}
+		if prefix.Bits() != 32 {
+			delargs = []string{"-n", "delete", "-net", prefix.Masked().String()}
+		}
 		probeAddr, gateway, iface, msg, err := lookupRoute(prefix)
+		// A static gateway route to exactly this prefix was pinned by an earlier
+		// call or run. After a network change it still names the old gateway and
+		// fails with EADDRNOTAVAIL, so drop it and look the route up again.
+		pinned := err != nil && prefix.Bits() == 32
+		if got, ok := parseRouteGetPrefix(msg); err == nil && ok && got == prefix.Masked() && iface != name && routeHasFlags(msg, "GATEWAY", "STATIC") {
+			pinned = true
+		}
+		if pinned {
+			run("route", delargs...)
+			probeAddr, gateway, iface, msg, err = lookupRoute(prefix)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("set tun bypass route: route -n get %s: %w: %s", probeAddr, err, msg)
 		}
 		if iface == name {
-			return nil, fmt.Errorf("set tun bypass route: route to %s already uses %s", probeAddr, name)
+			// The tun routes already cover this destination.
+			if gateway, iface, err = lookupDefault(); err != nil {
+				return nil, fmt.Errorf("set tun bypass route: %w", err)
+			}
 		}
 		args = []string{"-n", "add", "-host", prefix.Addr().String()}
 		if prefix.Bits() != 32 {
@@ -579,6 +653,12 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	}
 	for _, route := range routes {
 		_, gateway, iface, _, lookupErr := lookupRoute(route)
+		if route.Addr().Is4() && lookupErr == nil && iface == name {
+			// Already captured by the tun, so the way out is the physical default route.
+			if gateway, iface, lookupErr = lookupDefault(); lookupErr != nil && reconf {
+				return nil, fmt.Errorf("set tun scoped escape route %s: %w", route, lookupErr)
+			}
+		}
 
 		args = []string{"-n", "add"}
 		if route.Addr().Is6() {
@@ -586,23 +666,45 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		}
 		args = append(args, "-net", route.String(), "-interface", name)
 
-		delargs := append([]string(nil), args...)
-		delargs[1] = "delete"
-		exec.Command("route", delargs...).Run()
-		// Older builds added ifscoped copies; remove them to keep split defaults single.
-		if err := deleteScopedRoute(route, name); err != nil {
-			return nil, fmt.Errorf("delete old tun ifscoped route %s on %s: %w", route, name, err)
+		if !reconf {
+			delargs := append([]string(nil), args...)
+			delargs[1] = "delete"
+			exec.Command("route", delargs...).Run()
+			// Older builds added ifscoped copies; remove them to keep split defaults single.
+			if err := deleteScopedRoute(route, name); err != nil {
+				return nil, fmt.Errorf("delete old tun ifscoped route %s on %s: %w", route, name, err)
+			}
 		}
 
 		if msg, err := run("route", args...); err != nil {
-			if strings.Contains(msg, "File exists") {
+			if !strings.Contains(msg, "File exists") {
+				return nil, fmt.Errorf("set tun route: route %s: %w: %s", strings.Join(args, " "), err, msg)
+			}
+			if !reconf {
 				continue
 			}
-			return nil, fmt.Errorf("set tun route: route %s: %w: %s", strings.Join(args, " "), err, msg)
+			// Still in place from the first call. A failed re-pin must not remove
+			// it, so it only joins the cleanup list once this call succeeds.
+			keptRoutes = append(keptRoutes, tunRoute{route, false})
+		} else {
+			addedRoutes = append(addedRoutes, tunRoute{route, false})
 		}
-		addedRoutes = append(addedRoutes, tunRoute{route, false})
 
 		if route.Addr().Is4() && lookupErr == nil && iface != "" && iface != name {
+			if reconf && !hasScopedRoute(route, iface) {
+				// The physical interface changed; the escape routes left on the
+				// old one would keep breaking sockets bound to it.
+				if ifis, err := net.Interfaces(); err == nil {
+					for _, ifi := range ifis {
+						if ifi.Name == iface || ifi.Name == name || ifi.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
+							continue
+						}
+						if err := deleteScopedRoute(route, ifi.Name); err != nil {
+							log.Warn().Err(err).Str("tun_name", name).Str("tun_route", route.String()).Str("tun_route_iface", ifi.Name).Msg("delete tun scoped route failed")
+						}
+					}
+				}
+			}
 			if err := deleteScopedRoute(route, iface); err != nil {
 				return nil, fmt.Errorf("delete old tun scoped escape route %s on %s: %w", route, iface, err)
 			}
@@ -620,6 +722,9 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 					msg, err = run("route", scopedArgs...)
 				}
 				if err != nil {
+					if reconf {
+						return nil, fmt.Errorf("set tun scoped escape route: route %s: %w: %s", strings.Join(scopedArgs, " "), err, msg)
+					}
 					log.Warn().Err(err).Str("tun_name", name).Str("tun_route", route.String()).Str("tun_route_iface", iface).Str("tun_route_gateway", gateway).Str("command", "route "+strings.Join(scopedArgs, " ")).Str("output", msg).Msg("set tun scoped escape route failed")
 					continue
 				}
@@ -628,6 +733,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		}
 	}
 
+	addedRoutes = append(addedRoutes, keptRoutes...)
 	ok = true
 	return cleanup, nil
 }

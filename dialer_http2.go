@@ -64,6 +64,10 @@ func (d *HTTP2Dialer) init() {
 	d.transport = &http2.Transport{
 		DisableCompression: false,
 		MaxReadFrameSize:   1024 * 1024, // 1MB read frame, https://github.com/golang/go/issues/47840
+		// A connection whose peer went silent is pinged and closed, instead of
+		// taking new streams until tcp gives up.
+		ReadIdleTimeout: 30 * time.Second,
+		PingTimeout:     10 * time.Second,
 		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 			hostport := net.JoinHostPort(cmp.Or(d.Resolve, d.Host), cmp.Or(d.Port, "443"))
 			dialer := d.Dialer
@@ -117,6 +121,18 @@ func (d *HTTP2Dialer) init() {
 
 	if d.UserAgent == "" {
 		d.UserAgent = DefaultUserAgent
+	}
+}
+
+// CloseIdleConnections closes the connections without streams, so the next
+// dial opens a new one. The tun handler calls it once the local address
+// changed; connections still carrying streams fail on their own writes.
+func (d *HTTP2Dialer) CloseIdleConnections() {
+	d.mu.Lock()
+	transport := d.transport
+	d.mu.Unlock()
+	if transport != nil {
+		transport.CloseIdleConnections()
 	}
 }
 

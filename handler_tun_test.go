@@ -457,3 +457,37 @@ func TestTunDomainDialer(t *testing.T) {
 		}
 	}
 }
+
+type tunTestSessionDialer struct {
+	Dialer Dialer
+	closed atomic.Int32
+}
+
+func (d *tunTestSessionDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return nil, errors.ErrUnsupported
+}
+
+func (d *tunTestSessionDialer) CloseIdleConnections() {
+	d.closed.Add(1)
+}
+
+func TestTunCloseIdleConnections(t *testing.T) {
+	underlay := new(tunTestSessionDialer)
+	proxy := &tunTestSessionDialer{Dialer: underlay}
+	var missing *tunTestSessionDialer
+	h := &TunHandler{Dialers: map[string]Dialer{
+		"proxy":   proxy,
+		"local":   &LocalDialer{},
+		"missing": missing,
+	}}
+	h.closeIdleConnections()
+	if proxy.closed.Load() != 1 || underlay.closed.Load() != 1 {
+		t.Fatalf("closed proxy=%d underlay=%d, want 1 and 1", proxy.closed.Load(), underlay.closed.Load())
+	}
+}
+
+func TestTunLocalDialerUnavailable(t *testing.T) {
+	if _, err := (tunLocalDialer{new(TunHandler)}).DialContext(context.Background(), "tcp", "127.0.0.1:1"); err == nil {
+		t.Fatal("dial without a local dialer succeeded")
+	}
+}

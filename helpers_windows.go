@@ -303,6 +303,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	}
 	var addedBypass [][]string
 	var addedRoutes []netip.Prefix
+	var keptRoutes []netip.Prefix
 	cleanup := func() {
 		remove := func(args ...string) {
 			if msg, err := exec.Command("netsh", args...).CombinedOutput(); err != nil {
@@ -328,21 +329,35 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		}
 	}()
 
-	args := []string{"interface", "ipv4", "set", "address", "name=" + name, "source=static", "address=" + addressPrefix.Addr().String(), "mask=" + net.IP(net.CIDRMask(addressPrefix.Bits(), 32)).String(), "gateway=none", "store=active"}
-	if msg, err := run(args...); err != nil {
-		return nil, fmt.Errorf("set tun address: netsh %s: %w: %s", strings.Join(args, " "), err, msg)
-	}
-	args = []string{"interface", "set", "interface", "name=" + name, "admin=enabled"}
-	if msg, err := run(args...); err != nil {
-		return nil, fmt.Errorf("set tun link up: netsh %s: %w: %s", strings.Join(args, " "), err, msg)
+	// A later call re-pins the routes that follow the physical network. The tun
+	// address and the routes into the tun are already in place then and must
+	// stay untouched, so traffic never falls back to the physical interface.
+	reconf := false
+	if ifi, err := net.InterfaceByName(name); err == nil {
+		addrs, _ := ifi.Addrs()
+		reconf = slices.ContainsFunc(addrs, func(a net.Addr) bool {
+			ipnet, ok := a.(*net.IPNet)
+			return ok && ipnet.IP.Equal(net.IP(addressPrefix.Addr().AsSlice()))
+		})
 	}
 	if metric <= 0 {
 		metric = 32767
 	}
-	interfaceMetric := min(metric, 9999)
-	args = []string{"interface", "ipv4", "set", "interface", "interface=" + name, fmt.Sprintf("metric=%d", interfaceMetric), "store=active"}
-	if msg, err := run(args...); err != nil {
-		return nil, fmt.Errorf("set tun interface metric: netsh %s: %w: %s", strings.Join(args, " "), err, msg)
+	var args []string
+	if !reconf {
+		args = []string{"interface", "ipv4", "set", "address", "name=" + name, "source=static", "address=" + addressPrefix.Addr().String(), "mask=" + net.IP(net.CIDRMask(addressPrefix.Bits(), 32)).String(), "gateway=none", "store=active"}
+		if msg, err := run(args...); err != nil {
+			return nil, fmt.Errorf("set tun address: netsh %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
+		args = []string{"interface", "set", "interface", "name=" + name, "admin=enabled"}
+		if msg, err := run(args...); err != nil {
+			return nil, fmt.Errorf("set tun link up: netsh %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
+		interfaceMetric := min(metric, 9999)
+		args = []string{"interface", "ipv4", "set", "interface", "interface=" + name, fmt.Sprintf("metric=%d", interfaceMetric), "store=active"}
+		if msg, err := run(args...); err != nil {
+			return nil, fmt.Errorf("set tun interface metric: netsh %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
 	}
 
 	if len(bypassPrefixes) > 0 {
@@ -383,7 +398,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			raw := (*windows.RawSockaddrInet4)(unsafe.Pointer(&sa))
 			return netip.AddrFrom4(raw.Addr), true
 		}
-		routeTo := func(prefix netip.Prefix) (iface, gateway string, ok bool) {
+		routeTo := func(prefix netip.Prefix) (iface, gateway string, pinned []string, ok bool) {
 			bestBits := -1
 			bestMetric := ^uint64(0)
 			for _, row := range table.Rows() {
@@ -402,6 +417,12 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 				if !ok {
 					continue
 				}
+				if route == prefix.Masked() && !next.IsUnspecified() {
+					// A gateway route to exactly this prefix was pinned by an earlier
+					// call or run and may name a gateway the network no longer has.
+					pinned = append(pinned, cmp.Or(names[row.InterfaceIndex], fmt.Sprint(row.InterfaceIndex)))
+					continue
+				}
 				bits := int(row.DestinationPrefix.PrefixLength)
 				metric := uint64(row.Metric) + uint64(metrics[row.InterfaceIndex])
 				if bits < bestBits || bits == bestBits && metric >= bestMetric {
@@ -412,10 +433,13 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 				bestBits = bits
 				bestMetric = metric
 			}
-			return iface, gateway, iface != ""
+			return iface, gateway, pinned, iface != ""
 		}
 		for _, prefix := range bypassPrefixes {
-			iface, gateway, ok := routeTo(prefix)
+			iface, gateway, pinned, ok := routeTo(prefix)
+			for _, old := range pinned {
+				run("interface", "ipv4", "delete", "route", "prefix="+prefix.Masked().String(), "interface="+old)
+			}
 			if !ok {
 				continue
 			}
@@ -441,10 +465,18 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		if route.Addr().Is6() {
 			family = "ipv6"
 		}
-		exec.Command("netsh", "interface", family, "delete", "route", "prefix="+route.String(), "interface="+name).Run()
+		if !reconf {
+			exec.Command("netsh", "interface", family, "delete", "route", "prefix="+route.String(), "interface="+name).Run()
+		}
 		args = []string{"interface", family, "add", "route", "prefix=" + route.String(), "interface=" + name, fmt.Sprintf("metric=%d", metric), "store=active"}
 		if msg, err := run(args...); err != nil {
 			if strings.Contains(strings.ToLower(msg), "exist") {
+				if reconf {
+					// Still in place from the first call. A failed re-pin must not
+					// remove it, so it only joins the cleanup list once this call succeeds.
+					keptRoutes = append(keptRoutes, route)
+					continue
+				}
 				args = []string{"interface", family, "set", "route", "prefix=" + route.String(), "interface=" + name, fmt.Sprintf("metric=%d", metric), "store=active"}
 				if msg, err = run(args...); err != nil {
 					return nil, fmt.Errorf("set tun route: netsh %s: %w: %s", strings.Join(args, " "), err, msg)
@@ -456,6 +488,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		addedRoutes = append(addedRoutes, route)
 	}
 
+	addedRoutes = append(addedRoutes, keptRoutes...)
 	ok = true
 	return cleanup, nil
 }
