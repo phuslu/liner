@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-yamux/v5"
+	"github.com/phuslu/chrometls"
 	"github.com/phuslu/log"
 	"github.com/smallnest/ringbuffer"
 	"golang.org/x/net/http2"
@@ -60,17 +61,21 @@ func (h *TunnelHandler) h2tunnel(ctx context.Context, dialerName, dialerURL stri
 				}
 			}
 
-			tlsConfig := &tls.Config{
+			tlsConfig := &chrometls.Config{
 				NextProtos:         []string{"h2", "http/1.1"},
 				InsecureSkipVerify: u.Query().Get("insecure") == "true",
 				ServerName:         u.Hostname(),
 			}
 
-			tlsConn := tls.Client(conn, tlsConfig)
+			tlsConn, err := h.tlsDialer.Client(conn, tlsConfig)
+			if err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
 
 			err = tlsConn.HandshakeContext(ctx)
 			if err != nil {
-				_ = conn.Close()
+				_ = tlsConn.Close()
 				return nil, err
 			}
 
