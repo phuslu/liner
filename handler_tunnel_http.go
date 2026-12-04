@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"github.com/libp2p/go-yamux/v5"
+	"github.com/phuslu/chrometls"
 	"github.com/phuslu/log"
 )
 
@@ -103,19 +103,24 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 
 	switch u.Scheme {
 	case "https", "wss":
-		tlsConfig := &tls.Config{
+		tlsConfig := &chrometls.Config{
 			NextProtos:         []string{"http/1.1"},
 			InsecureSkipVerify: u.Query().Get("insecure") == "true",
 			ServerName:         u.Hostname(),
 		}
 		if len(ech) > 0 {
-			tlsConfig.MinVersion = tls.VersionTLS13
-			tlsConfig.EncryptedClientHelloConfigList = ech
+			tlsConfig.TLS13Only = true
+			tlsConfig.ECHConfigList = ech
 		}
-		tlsConn := tls.Client(conn, tlsConfig)
-		err = tlsConn.HandshakeContext(ctx)
+		tlsConn, err := h.tlsDialer.Client(conn, tlsConfig)
 		if err != nil {
 			_ = conn.Close()
+			log.Error().Err(err).Str("tunnel_host", hostport).Msg("handshake tunnel host error")
+			return nil, err
+		}
+		err = tlsConn.HandshakeContext(ctx)
+		if err != nil {
+			_ = tlsConn.Close()
 			log.Error().Err(err).Str("tunnel_host", hostport).Msg("handshake tunnel host error")
 			return nil, err
 		}

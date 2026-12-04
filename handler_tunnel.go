@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/phuslu/chrometls"
 	"github.com/phuslu/log"
 	"github.com/puzpuzpuz/xsync/v4"
 )
@@ -24,6 +25,8 @@ type TunnelHandler struct {
 	DnsResolver     *DnsResolver
 	LocalDialer     Dialer
 	Dialers         map[string]string
+
+	tlsDialer chrometls.Dialer
 }
 
 func (h *TunnelHandler) Load() error {
