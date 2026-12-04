@@ -377,7 +377,6 @@ func main() {
 				Resolve:     u.Query().Get("resolve"),
 				IdleTimeout: time.Duration(first(strconv.Atoi(u.Query().Get("idle_timeout")))) * time.Second,
 				Headers:     u.Query()["header"],
-				TLSCache:    tlsClientSessionCache,
 				DnsResolver: dnsResolver,
 				Dialer:      underlay,
 			}

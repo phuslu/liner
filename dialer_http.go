@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha1"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -17,6 +16,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/phuslu/chrometls"
 )
 
 var _ Dialer = (*HTTPDialer)(nil)
@@ -37,12 +38,13 @@ type HTTPDialer struct {
 	IdleTimeout time.Duration
 	Headers     []string
 	Dialer      Dialer
-	TLSCache    *TLSClientSessionCache
+	TLSCache    chrometls.SessionCache
 	Logger      *slog.Logger
 	DnsResolver *DnsResolver
 
 	mu        sync.Mutex
-	tlsConfig *tls.Config
+	tlsConfig *chrometls.Config
+	tlsDialer chrometls.Dialer
 }
 
 func (d *HTTPDialer) init() error {
@@ -53,7 +55,12 @@ func (d *HTTPDialer) init() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	d.tlsConfig = &tls.Config{
+	if d.TLSCache == nil {
+		d.TLSCache = chrometls.NewLRUClientSessionCache(32)
+	}
+
+	d.tlsConfig = &chrometls.Config{
+		NextProtos:         []string{"http/1.1"},
 		InsecureSkipVerify: d.Insecure,
 		ServerName:         d.Host,
 		ClientSessionCache: d.TLSCache,
@@ -123,12 +130,16 @@ func (d *HTTPDialer) DialContext(ctx context.Context, network, addr string) (net
 				return nil, fmt.Errorf("lookup https %v error: emtpy record", d.Host)
 			}
 			tlsConfig = tlsConfig.Clone()
-			tlsConfig.MinVersion = tls.VersionTLS13
-			tlsConfig.EncryptedClientHelloConfigList = https[0].ECH
+			tlsConfig.TLS13Only = true
+			tlsConfig.ECHConfigList = https[0].ECH
 		}
-		tlsConn := tls.Client(conn, tlsConfig)
+		tlsConn, err := d.tlsDialer.Client(conn, tlsConfig)
+		if err != nil {
+			return nil, err
+		}
 		err = tlsConn.HandshakeContext(ctx)
 		if err != nil {
+			_ = tlsConn.Close()
 			return nil, err
 		}
 		conn = tlsConn
