@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
+	"github.com/phuslu/chrometls"
 	"github.com/smallnest/ringbuffer"
 	"golang.org/x/net/http2"
 )
@@ -32,17 +32,16 @@ type HTTP2Dialer struct {
 	UserAgent   string
 	Insecure    bool
 	CACert      string
-	ClientKey   string
-	ClientCert  string
 	Resolve     string
 	IdleTimeout time.Duration
 
 	Logger   *slog.Logger
-	TLSCache utls.ClientSessionCache
+	TLSCache chrometls.SessionCache
 	Dialer   Dialer
 
 	mu        sync.Mutex
 	transport *http2.Transport
+	tlsDialer chrometls.Dialer
 }
 
 func (d *HTTP2Dialer) init() {
@@ -58,7 +57,7 @@ func (d *HTTP2Dialer) init() {
 	}
 
 	if d.TLSCache == nil {
-		d.TLSCache = utls.NewLRUClientSessionCache(32)
+		d.TLSCache = chrometls.NewLRUClientSessionCache(32)
 	}
 
 	d.transport = &http2.Transport{
@@ -85,33 +84,31 @@ func (d *HTTP2Dialer) init() {
 				return nil, err
 			}
 
-			tlsConfig := &utls.Config{
+			tlsConfig := &chrometls.Config{
 				NextProtos:         []string{"h2", "http/1.1"},
 				InsecureSkipVerify: d.Insecure,
 				ServerName:         d.Host,
 				ClientSessionCache: d.TLSCache,
 			}
-			if d.CACert != "" && d.ClientKey != "" && d.ClientCert != "" {
+			if d.CACert != "" {
 				caData, err := os.ReadFile(d.CACert)
 				if err != nil {
 					return nil, err
 				}
 
-				cert, err := utls.LoadX509KeyPair(d.ClientCert, d.ClientKey)
-				if err != nil {
-					return nil, err
-				}
-
-				tlsConfig = tlsConfig.Clone()
 				tlsConfig.RootCAs = x509.NewCertPool()
 				tlsConfig.RootCAs.AppendCertsFromPEM(caData)
-				tlsConfig.Certificates = []utls.Certificate{cert}
 			}
 
-			tlsConn := utls.UClient(conn, tlsConfig, utls.HelloChrome_Auto)
+			tlsConn, err := d.tlsDialer.Client(conn, tlsConfig)
+			if err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
 
 			err = tlsConn.HandshakeContext(ctx)
 			if err != nil {
+				_ = tlsConn.Close()
 				return nil, err
 			}
 

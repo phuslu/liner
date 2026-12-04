@@ -17,7 +17,6 @@ import (
 
 	"github.com/libp2p/go-yamux/v5"
 	"github.com/phuslu/log"
-	utls "github.com/refraction-networking/utls"
 	"github.com/smallnest/ringbuffer"
 	"golang.org/x/net/http2"
 )
@@ -61,13 +60,13 @@ func (h *TunnelHandler) h2tunnel(ctx context.Context, dialerName, dialerURL stri
 				}
 			}
 
-			tlsConfig := &utls.Config{
+			tlsConfig := &tls.Config{
 				NextProtos:         []string{"h2", "http/1.1"},
 				InsecureSkipVerify: u.Query().Get("insecure") == "true",
 				ServerName:         u.Hostname(),
 			}
 
-			tlsConn := utls.UClient(conn, tlsConfig, utls.HelloChrome_Auto)
+			tlsConn := tls.Client(conn, tlsConfig)
 
 			err = tlsConn.HandshakeContext(ctx)
 			if err != nil {

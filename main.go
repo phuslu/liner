@@ -40,7 +40,6 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/quic-go/quic-go/qlog"
-	utls "github.com/refraction-networking/utls"
 	"github.com/robfig/cron/v3"
 	"github.com/smallnest/ringbuffer"
 	"go4.org/netipx"
@@ -52,7 +51,7 @@ var (
 	obfuscated = garble != ""
 
 	DefaultUserAgent = "Liner/" + version + " (" + runtime.GOOS + "; " + runtime.GOARCH + ")"
-	ChromeUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + utls.HelloChrome_Auto.Version + ".0.0.0 Safari/537.36"
+	ChromeUserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
 )
 
 func main() {
@@ -393,8 +392,6 @@ func main() {
 				UserAgent:   cmp.Or(u.Query().Get("user_agent"), DefaultUserAgent),
 				Insecure:    u.Query().Get("insecure") == "true",
 				CACert:      u.Query().Get("cacert"),
-				ClientKey:   u.Query().Get("key"),
-				ClientCert:  u.Query().Get("cert"),
 				Resolve:     u.Query().Get("resolve"),
 				IdleTimeout: time.Duration(first(strconv.Atoi(u.Query().Get("idle_timeout")))) * time.Second,
 				Logger:      slog.Default(),
