@@ -33,8 +33,6 @@ type HTTPDialer struct {
 	ECH         bool
 	UserAgent   string
 	CACert      string
-	ClientKey   string
-	ClientCert  string
 	Resolve     string
 	IdleTimeout time.Duration
 	Headers     []string
@@ -60,20 +58,14 @@ func (d *HTTPDialer) init() error {
 		ServerName:         d.Host,
 		ClientSessionCache: d.TLSCache,
 	}
-	if d.CACert != "" && d.ClientKey != "" && d.ClientCert != "" {
+	if d.CACert != "" {
 		caData, err := os.ReadFile(d.CACert)
-		if err != nil {
-			return err
-		}
-
-		cert, err := tls.LoadX509KeyPair(d.ClientCert, d.ClientKey)
 		if err != nil {
 			return err
 		}
 
 		d.tlsConfig.RootCAs = x509.NewCertPool()
 		d.tlsConfig.RootCAs.AppendCertsFromPEM(caData)
-		d.tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 
 	return nil

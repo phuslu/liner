@@ -373,8 +373,6 @@ func main() {
 				Insecure:    u.Query().Get("insecure") == "true",
 				ECH:         u.Query().Get("ech") == "true",
 				CACert:      u.Query().Get("cacert"),
-				ClientKey:   u.Query().Get("key"),
-				ClientCert:  u.Query().Get("cert"),
 				Logger:      slog.Default(),
 				Resolve:     u.Query().Get("resolve"),
 				IdleTimeout: time.Duration(first(strconv.Atoi(u.Query().Get("idle_timeout")))) * time.Second,
