@@ -30,8 +30,8 @@ github.com/mileusna/useragent v1.3.5 h1:SJM5NzBmh/hO+4LGeATKpaEX9+b4vcGg2qXGLiNG
 github.com/mileusna/useragent v1.3.5/go.mod h1:3d8TOmwL/5I8pJjyVDteHtgDGcefrFUX4ccGOMKNYYc=
 github.com/oschwald/maxminddb-golang/v2 v2.9.1 h1:7o5EFBYe8S7+3ppDmYNaoEn1x/GZ4P9P25vxS9vBGpM=
 github.com/oschwald/maxminddb-golang/v2 v2.9.1/go.mod h1:2hxnjBWl4k944SMuyOImUAWfOnrFGXDK99Bz8o5BDpo=
-github.com/phuslu/chrometls v0.0.0-20261205044830-30b828d3b0c1 h1:CtlNjFDVSkwR0xzYBrmLuIzp/QSpIB4sLpjIhCFK9dw=
-github.com/phuslu/chrometls v0.0.0-20261205044830-30b828d3b0c1/go.mod h1:ZoHfL6PjmcTu3U8/kh00ru88ebAzkFIRPzlV3tucJHo=
+github.com/phuslu/chrometls v0.0.0-20261205115025-e2edebe8e10d h1:OexkOQE74nRjnUr/RKxXHpC+bHsj2otF5kWpCmoEizg=
+github.com/phuslu/chrometls v0.0.0-20261205115025-e2edebe8e10d/go.mod h1:9Z0WmABuFHw2l5roJxag0x0xiBPPqxeRzPOFI+gZqsE=
 github.com/phuslu/fastdns v0.17.2 h1:rvsDLadslWM3O5mthfme1kNjNYtM+4GjYSZkOhibB6Y=
 github.com/phuslu/fastdns v0.17.2/go.mod h1:whxYhN/LvgE3EK+n2E73vt5CY44cZVbk6j9ZsqE8G3Q=
 github.com/phuslu/geosite v1.0.20250901 h1:9BHxSm7M1OMic7H8q3Nzyd9PvjFtzMtUX2d1hE5WiIQ=

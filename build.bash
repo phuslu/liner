@@ -130,7 +130,7 @@ EOF
 			clang=$(test $(uname) = "Darwin" && echo clang || echo $(test "${GOARCH}" = amd64 && echo o64-clang || echo oa64-clang))
 			${clang} -x objective-c -fobjc-arc -mmacosx-version-min=11.0 -framework Cocoa -framework SystemConfiguration -framework Security liner.m -o build/liner-ui
 			chrometls_dir=$(go list -m -f '{{.Dir}}' github.com/phuslu/chrometls)
-			cp china.pac proxy.yaml "${chrometls_dir}/internal/bssl/chrometls-darwin-${GOARCH}.dylib" build/
+			cp china.pac proxy.yaml "${chrometls_dir}/chrometls-darwin-${GOARCH}.dylib" build/
 			cd build
 			tar cv * | gzip -9 >../liner_${GOOS}_${GOARCH}-${REVSION}.tar.gz
 			;;
@@ -139,7 +139,7 @@ EOF
 			unzip wintun-0.14.1.zip
 			unzip nssm-2.24.zip
 			chrometls_dir=$(go list -m -f '{{.Dir}}' github.com/phuslu/chrometls)
-			cp china.pac proxy.yaml liner.cmd wintun/bin/${GOARCH}/wintun.dll nssm-2.24/win64/nssm.exe "${chrometls_dir}/internal/bssl/chrometls-windows-${GOARCH}.dll" build/
+			cp china.pac proxy.yaml liner.cmd wintun/bin/${GOARCH}/wintun.dll nssm-2.24/win64/nssm.exe "${chrometls_dir}/chrometls-windows-${GOARCH}.dll" build/
 			cd build
 			tar cv * | gzip -9 >../liner_${GOOS}_${GOARCH}-${REVSION}.tar.gz
 			;;
