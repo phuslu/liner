@@ -137,7 +137,8 @@ EOF
 			go build -v -trimpath -ldflags="-s -w -X main.version=1.0.${REVSION}" -o build/liner.exe
 			unzip wintun-0.14.1.zip
 			unzip nssm-2.24.zip
-			cp china.pac proxy.yaml liner.cmd wintun/bin/${GOARCH}/wintun.dll nssm-2.24/win64/nssm.exe build/
+			chrometls_dir=$(go list -m -f '{{.Dir}}' github.com/phuslu/chrometls)
+			cp china.pac proxy.yaml liner.cmd wintun/bin/${GOARCH}/wintun.dll nssm-2.24/win64/nssm.exe "${chrometls_dir}/internal/bssl/chrometls-windows-${GOARCH}.dll" build/
 			cd build
 			tar cv * | gzip -9 >../liner_${GOOS}_${GOARCH}-${REVSION}.tar.gz
 			;;
