@@ -17,9 +17,9 @@ import (
 
 	"github.com/libp2p/go-yamux/v5"
 	"github.com/phuslu/chrometls"
+	"github.com/phuslu/chrometls/http2"
 	"github.com/phuslu/log"
 	"github.com/smallnest/ringbuffer"
-	"golang.org/x/net/http2"
 )
 
 func (h *TunnelHandler) h2tunnel(ctx context.Context, dialerName, dialerURL string) (net.Listener, error) {

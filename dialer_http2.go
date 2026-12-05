@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/phuslu/chrometls"
+	"github.com/phuslu/chrometls/http2"
 	"github.com/smallnest/ringbuffer"
-	"golang.org/x/net/http2"
 )
 
 var _ Dialer = (*HTTP2Dialer)(nil)
