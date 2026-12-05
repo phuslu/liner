@@ -331,7 +331,12 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 
 	run := func(command string, args ...string) (string, error) {
 		data, err := exec.Command(command, args...).CombinedOutput()
-		return strings.TrimSpace(string(data)), err
+		msg := strings.TrimSpace(string(data))
+		// route(8) exits 0 even when the routing socket refuses the request.
+		if err == nil && command == "route" && strings.Contains(msg, "writing to routing socket") {
+			err = errors.New("routing socket refused the request")
+		}
+		return msg, err
 	}
 	routeProbeAddr := func(prefix netip.Prefix) netip.Addr {
 		addr := prefix.Addr()
@@ -473,8 +478,8 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	}
 	cleanup := func() {
 		remove := func(args ...string) {
-			if msg, err := exec.Command("route", args...).CombinedOutput(); err != nil {
-				log.Warn().Err(err).Str("tun_name", name).Strs("cmd_args", args).Str("output", strings.TrimSpace(string(msg))).Msg("delete tun route failed")
+			if msg, err := run("route", args...); err != nil {
+				log.Warn().Err(err).Str("tun_name", name).Strs("cmd_args", args).Str("output", msg).Msg("delete tun route failed")
 			}
 		}
 		for i := len(addedScopedRoutes) - 1; i >= 0; i-- {
@@ -525,6 +530,15 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		args = []string{name, "inet", ip, ip, "netmask", mask, "up"}
 		if msg, err := run("ifconfig", args...); err != nil {
 			return nil, fmt.Errorf("set tun address: ifconfig %s: %w: %s", strings.Join(args, " "), err, msg)
+		}
+		if slices.ContainsFunc(routePrefixes, func(prefix netip.Prefix) bool { return prefix.Addr().Is6() }) {
+			// A utun has no IPv6 until it gets an inet6 address, and the kernel
+			// refuses inet6 routes into it with ENETUNREACH. The address goes
+			// away with the utun, so it needs no cleanup.
+			args = []string{name, "inet6", "fdfe:dcba:9876::1", "prefixlen", "126", "alias"}
+			if msg, err := run("ifconfig", args...); err != nil {
+				return nil, fmt.Errorf("set tun ipv6 address: ifconfig %s: %w: %s", strings.Join(args, " "), err, msg)
+			}
 		}
 		args = []string{name, "up"}
 		if msg, err := run("ifconfig", args...); err != nil {
@@ -633,10 +647,9 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		} else {
 			return nil, fmt.Errorf("set tun bypass route: route to %s has no gateway or interface: %s", probeAddr, msg)
 		}
-		if msg, err := run("route", args...); err != nil {
-			if strings.Contains(msg, "File exists") {
-				continue
-			}
+		// An existing route is most likely ours from an earlier call; keep it on
+		// the cleanup list as before.
+		if msg, err := run("route", args...); err != nil && !strings.Contains(msg, "File exists") {
 			return nil, fmt.Errorf("set tun bypass route: route %s: %w: %s", strings.Join(args, " "), err, msg)
 		}
 		args[1] = "delete"
