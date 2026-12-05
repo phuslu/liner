@@ -58,6 +58,11 @@ type TunRequest struct {
 	ServerName     string
 	TLSClientHello func() (*tls.ClientHelloInfo, error)
 	ProcessInfo    func() (*ConnProcessInfo, error)
+
+	// dialHost is the server name a domain rule matched. tcp dials it instead
+	// of ServerAddr, so the dialer resolves the name, remotely for a proxy,
+	// rather than reusing an address the client may have got poisoned.
+	dialHost string
 }
 
 type TunHandler struct {
@@ -1183,11 +1188,15 @@ func (h *TunHandler) forwardTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
+	dialAddr := req.ServerAddr.String()
+	if req.dialHost != "" {
+		dialAddr = net.JoinHostPort(req.dialHost, strconv.Itoa(int(req.Port)))
+	}
 	dialCtx, dialCancel := h.forwardDialContext(ctx)
-	rconn, err := dialer.DialContext(dialCtx, "tcp", req.ServerAddr.String())
+	rconn, err := dialer.DialContext(dialCtx, "tcp", dialAddr)
 	dialCancel()
 	if err != nil {
-		log.Error().Err(err).Xid("trace_id", req.TraceID).Str("tun_name", h.name).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).NetIPAddrPort("req_hostport", req.ServerAddr).Str("tun_host", req.Host).Uint16("tun_port", req.Port).Str("forward_dialer_name", dialerName).Msg("tun tcp dial error")
+		log.Error().Err(err).Xid("trace_id", req.TraceID).Str("tun_name", h.name).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).NetIPAddrPort("req_hostport", req.ServerAddr).Str("tun_host", req.Host).Uint16("tun_port", req.Port).Str("tun_dial_addr", dialAddr).Str("forward_dialer_name", dialerName).Msg("tun tcp dial error")
 		if !completed {
 			r.Complete(true)
 		}
@@ -1719,22 +1728,11 @@ func (h *TunHandler) prepareDial(req *TunRequest) (context.Context, Dialer, stri
 	if req.ProcessInfo == nil {
 		req.ProcessInfo = func() (*ConnProcessInfo, error) { return nil, nil }
 	}
+	// Domain rules come before process rules: the name a client asked for is
+	// more specific than the program asking, and a domain match is dialed by
+	// name, out of reach of a poisoned local answer.
 	matched := false
-	if len(h.processDialers) > 0 {
-		if info, err := req.ProcessInfo(); err == nil && info != nil && info.Path != "" {
-			for _, pd := range h.processDialers {
-				if (pd.path != nil && pd.path.MatchString(info.Path)) || (pd.name != nil && pd.name.MatchString(info.Name)) {
-					dialer = pd.dialer
-					dialerName = pd.dialerName
-					disableIPv6 = pd.disableIPv6
-					preferIPv6 = pd.preferIPv6
-					matched = true
-					break
-				}
-			}
-		}
-	}
-	if !matched && len(h.domainDialers) > 0 {
+	if len(h.domainDialers) > 0 {
 		if hello, err := req.TLSClientHello(); err == nil && hello != nil && hello.ServerName != "" {
 			req.ServerName = hello.ServerName
 			serverName := strings.ToLower(hello.ServerName)
@@ -1744,6 +1742,21 @@ func (h *TunHandler) prepareDial(req *TunRequest) (context.Context, Dialer, stri
 					dialerName = dd.dialerName
 					disableIPv6 = dd.disableIPv6
 					preferIPv6 = dd.preferIPv6
+					req.dialHost = hello.ServerName
+					matched = true
+					break
+				}
+			}
+		}
+	}
+	if !matched && len(h.processDialers) > 0 {
+		if info, err := req.ProcessInfo(); err == nil && info != nil && info.Path != "" {
+			for _, pd := range h.processDialers {
+				if (pd.path != nil && pd.path.MatchString(info.Path)) || (pd.name != nil && pd.name.MatchString(info.Name)) {
+					dialer = pd.dialer
+					dialerName = pd.dialerName
+					disableIPv6 = pd.disableIPv6
+					preferIPv6 = pd.preferIPv6
 					matched = true
 					break
 				}
@@ -1821,6 +1834,7 @@ func (h *TunHandler) logForward(req TunRequest, dialerName string) {
 		Str("tun_host", req.Host).
 		Uint16("tun_port", req.Port).
 		Str("tun_server_name", req.ServerName).
+		Str("tun_dial_host", req.dialHost).
 		Str("forward_dialer_name", dialerName).
 		Msg("forward tun request")
 }

@@ -565,3 +565,54 @@ func TestTunExchangeDNSTCP(t *testing.T) {
 		t.Fatal("exchange with a closed server succeeded")
 	}
 }
+
+func TestTunPrepareDialDomainHost(t *testing.T) {
+	h := &TunHandler{
+		domainDialers: []tunDomainDialer{{
+			domain:     regexp.MustCompile(`(^|\.)example\.org$`),
+			dialer:     tunLocalDialer{},
+			dialerName: "proxy",
+		}},
+		processDialers: []tunProcessDialer{{
+			name:       regexp.MustCompile(`^app$`),
+			dialer:     tunLocalDialer{},
+			dialerName: "byproc",
+		}},
+	}
+	for _, tc := range []struct {
+		serverName string
+		process    string
+		dialHost   string
+		dialerName string
+	}{
+		{"www.example.org", "", "www.example.org", "proxy"},
+		// A domain rule wins over a process rule matching the same flow.
+		{"www.example.org", "app", "www.example.org", "proxy"},
+		{"www.example.com", "app", "", "byproc"},
+		{"www.example.com", "", "", ""},
+		{"", "", "", ""},
+	} {
+		req := TunRequest{
+			ServerAddr: netip.MustParseAddrPort("1.2.3.4:443"),
+			Port:       443,
+			TLSClientHello: func() (*tls.ClientHelloInfo, error) {
+				return &tls.ClientHelloInfo{ServerName: tc.serverName}, nil
+			},
+			ProcessInfo: func() (*ConnProcessInfo, error) {
+				if tc.process == "" {
+					return nil, nil
+				}
+				return &ConnProcessInfo{Path: "/bin/" + tc.process, Name: tc.process}, nil
+			},
+		}
+		_, _, dialerName, ok := h.prepareDial(&req)
+		if !ok {
+			t.Fatalf("prepareDial(%q, %q) failed", tc.serverName, tc.process)
+		}
+		// A matched name is dialed so the dialer resolves it; anything else
+		// keeps the address the client connected to.
+		if req.dialHost != tc.dialHost || dialerName != tc.dialerName {
+			t.Errorf("prepareDial(%q, %q) = dialHost %q dialer %q, want %q %q", tc.serverName, tc.process, req.dialHost, dialerName, tc.dialHost, tc.dialerName)
+		}
+	}
+}
