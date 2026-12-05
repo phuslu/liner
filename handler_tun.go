@@ -268,11 +268,11 @@ func (h *TunHandler) Load(ctx context.Context) error {
 				}
 				return nil
 			}
-			prefix = netip.PrefixFrom(ip, 32)
+			ip = ip.Unmap()
+			prefix = netip.PrefixFrom(ip, ip.BitLen())
 		}
-		if !prefix.Addr().Is4() {
-			return errors.ErrUnsupported
-		}
+		// IPv6 bypass routes are left to ConfigureTunInterface, which returns
+		// errors.ErrUnsupported where the platform has none.
 		if prefix = prefix.Masked(); !slices.Contains(bypassPrefixes, prefix) {
 			// log.Info().Str("tun_name", h.name).NetIPPrefix("tun_bypass_prefix", prefix).Msg("add bypass prefix")
 			bypassPrefixes = append(bypassPrefixes, prefix)
@@ -280,13 +280,20 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		return nil
 	}
 
+	isDefaultRoute := func(route string) bool {
+		route = strings.TrimSpace(route)
+		return route == "0.0.0.0/0" || route == "::/0"
+	}
 	routes := h.Config.Routes[:]
-	if slices.ContainsFunc(routes, func(route string) bool { return strings.TrimSpace(route) == "0.0.0.0/0" }) {
-		routes = make([]string, 0, len(h.Config.Routes)+1)
+	if slices.ContainsFunc(routes, isDefaultRoute) {
+		routes = make([]string, 0, len(h.Config.Routes)+2)
 		for _, route := range h.Config.Routes {
-			if strings.TrimSpace(route) == "0.0.0.0/0" {
+			switch strings.TrimSpace(route) {
+			case "0.0.0.0/0":
 				routes = append(routes, "0.0.0.0/1", "128.0.0.0/1")
-			} else {
+			case "::/0":
+				routes = append(routes, "::/1", "8000::/1")
+			default:
 				routes = append(routes, route)
 			}
 		}
@@ -312,7 +319,7 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		addRoutePrefix(netip.PrefixFrom(netip.AddrFrom4([4]byte{}), 0))
 	}
 	// has default route
-	if slices.ContainsFunc(h.Config.Routes, func(route string) bool { return strings.TrimSpace(route) == "0.0.0.0/0" }) {
+	if slices.ContainsFunc(h.Config.Routes, isDefaultRoute) {
 		if h.Config.DisableIpv6 {
 			for _, prefix := range []netip.Prefix{netip.MustParsePrefix("::/1"), netip.MustParsePrefix("8000::/1")} {
 				addRoutePrefix(prefix)
@@ -381,6 +388,12 @@ func (h *TunHandler) Load(ctx context.Context) error {
 	if resolver == nil && h.LocalDialer != nil {
 		resolver = h.LocalDialer.DnsResolver
 	}
+	// Upstream hosts need IPv6 bypass routes only when the tun forwards IPv6,
+	// and only darwin installs them; elsewhere IPv4 is enough, as before.
+	lookupNetwork := "ip4"
+	if runtime.GOOS == "darwin" && !h.Config.DisableIpv6 && slices.ContainsFunc(routePrefixes, func(prefix netip.Prefix) bool { return prefix.Addr().Is6() }) {
+		lookupNetwork = "ip"
+	}
 	lookupBypass := func(name bypassName) (retry, err error) {
 		timeout := 5 * time.Second
 		lookup := net.DefaultResolver.LookupNetIP
@@ -393,7 +406,7 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		}
 		lookupCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		ips, retry := lookup(lookupCtx, "ip4", name.host)
+		ips, retry := lookup(lookupCtx, lookupNetwork, name.host)
 		if retry != nil {
 			return retry, nil
 		}
@@ -614,7 +627,7 @@ func (h *TunHandler) Load(ctx context.Context) error {
 	h.routes = routePrefixes
 	h.bypass = bypassPrefixes
 	for _, prefix := range bypassPrefixes {
-		if prefix.Bits() == 32 && !prefix.Addr().IsLoopback() {
+		if prefix.Addr().Is4() && prefix.Bits() == 32 && !prefix.Addr().IsLoopback() {
 			h.egressAddr = prefix.Addr()
 			break
 		}

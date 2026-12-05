@@ -323,11 +323,6 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	if !addressPrefix.Addr().Is4() {
 		return nil, errors.ErrUnsupported
 	}
-	for _, prefix := range bypassPrefixes {
-		if !prefix.Addr().Is4() {
-			return nil, errors.ErrUnsupported
-		}
-	}
 
 	run := func(command string, args ...string) (string, error) {
 		data, err := exec.Command(command, args...).CombinedOutput()
@@ -340,6 +335,13 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	}
 	routeProbeAddr := func(prefix netip.Prefix) netip.Addr {
 		addr := prefix.Addr()
+		if addr.Is6() && prefix.Bits() < addr.BitLen() {
+			// The first addresses of ::/1 are loopback and ::/96, which carry
+			// their own routes, so probe the middle of the prefix instead.
+			b := addr.As16()
+			b[prefix.Bits()/8] |= 0x80 >> (prefix.Bits() % 8)
+			return netip.AddrFrom16(b)
+		}
 		if prefix.Bits() < addr.BitLen() {
 			if next := addr.Next(); next.IsValid() && prefix.Contains(next) {
 				addr = next
@@ -391,6 +393,20 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			return netip.Prefix{}, false
 		}
 		bits := addr.BitLen()
+		if addr.Is6() {
+			// route get prints ::/1 as "destination: ::" with "mask: 8000::",
+			// and the default route with "mask: default".
+			switch ip, err := netip.ParseAddr(mask); {
+			case mask == "default":
+				bits = 0
+			case err == nil && ip.Is6():
+				raw := ip.As16()
+				if ones, size := net.IPMask(raw[:]).Size(); size == 128 {
+					bits = ones
+				}
+			}
+			return netip.PrefixFrom(addr, bits).Masked(), true
+		}
 		if mask != "" && mask != "default" {
 			if ip, err := netip.ParseAddr(mask); err == nil && ip.Is4() {
 				raw := ip.As4()
@@ -424,7 +440,11 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	}
 	hasScopedRoute := func(prefix netip.Prefix, iface string) bool {
 		probeAddr := routeProbeAddr(prefix)
-		msg, err := run("route", "-n", "get", "-ifscope", iface, probeAddr.String())
+		args := []string{"-n", "get"}
+		if probeAddr.Is6() {
+			args = append(args, "-inet6")
+		}
+		msg, err := run("route", append(args, "-ifscope", iface, probeAddr.String())...)
 		if err != nil {
 			return false
 		}
@@ -546,8 +566,12 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		}
 	}
 
-	routeGet := func(target string) (gateway, iface, msg string, err error) {
-		msg, err = run("route", "-n", "get", target)
+	routeGet := func(inet6 bool, target string) (gateway, iface, msg string, err error) {
+		args := []string{"-n", "get"}
+		if inet6 {
+			args = append(args, "-inet6")
+		}
+		msg, err = run("route", append(args, target)...)
 		if err != nil {
 			return
 		}
@@ -571,45 +595,52 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	}
 	lookupRoute := func(prefix netip.Prefix) (probeAddr netip.Addr, gateway, iface, msg string, err error) {
 		probeAddr = routeProbeAddr(prefix)
-		gateway, iface, msg, err = routeGet(probeAddr.String())
+		gateway, iface, msg, err = routeGet(probeAddr.Is6(), probeAddr.String())
 		return
 	}
 	// "default" is matched exactly, so it names the physical gateway even while
-	// the tun routes cover every destination.
-	var physical struct {
+	// the tun routes cover every destination. IPv4 and IPv6 are looked up apart.
+	var physical [2]struct {
 		gateway, iface string
 		err            error
 		done           bool
 	}
-	lookupDefault := func() (string, string, error) {
-		if !physical.done {
-			physical.done = true
-			gateway, iface, msg, err := routeGet("default")
+	lookupDefault := func(inet6 bool) (string, string, error) {
+		p := &physical[btoi(inet6)]
+		if !p.done {
+			p.done = true
+			gateway, iface, msg, err := routeGet(inet6, "default")
 			switch {
 			case err != nil:
-				physical.err = fmt.Errorf("route -n get default: %w: %s", err, msg)
+				p.err = fmt.Errorf("route -n get default: %w: %s", err, msg)
 			case iface == "" || iface == name:
-				physical.err = fmt.Errorf("route -n get default: no physical default route: %s", msg)
+				p.err = fmt.Errorf("route -n get default: no physical default route: %s", msg)
 			default:
-				physical.gateway, physical.iface = gateway, iface
+				p.gateway, p.iface = gateway, iface
 			}
 		}
-		return physical.gateway, physical.iface, physical.err
+		return p.gateway, p.iface, p.err
 	}
 
 	for _, prefix := range bypassPrefixes {
 		if prefix.Addr().IsLoopback() {
 			continue
 		}
-		delargs := []string{"-n", "delete", "-host", prefix.Addr().String()}
-		if prefix.Bits() != 32 {
-			delargs = []string{"-n", "delete", "-net", prefix.Masked().String()}
+		inet6 := prefix.Addr().Is6()
+		host := prefix.Bits() == prefix.Addr().BitLen()
+		dst := []string{"-host", prefix.Addr().String()}
+		if !host {
+			dst = []string{"-net", prefix.Masked().String()}
 		}
+		if inet6 {
+			dst = append([]string{"-inet6"}, dst...)
+		}
+		delargs := append([]string{"-n", "delete"}, dst...)
 		probeAddr, gateway, iface, msg, err := lookupRoute(prefix)
 		// A static gateway route to exactly this prefix was pinned by an earlier
 		// call or run. After a network change it still names the old gateway and
 		// fails with EADDRNOTAVAIL, so drop it and look the route up again.
-		pinned := err != nil && prefix.Bits() == 32
+		pinned := err != nil && host
 		if got, ok := parseRouteGetPrefix(msg); err == nil && ok && got == prefix.Masked() && iface != name && routeHasFlags(msg, "GATEWAY", "STATIC") {
 			pinned = true
 		}
@@ -617,19 +648,22 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			run("route", delargs...)
 			probeAddr, gateway, iface, msg, err = lookupRoute(prefix)
 		}
-		if err != nil {
-			return nil, fmt.Errorf("set tun bypass route: route -n get %s: %w: %s", probeAddr, err, msg)
-		}
-		if iface == name {
+		if err == nil && iface == name {
 			// The tun routes already cover this destination.
-			if gateway, iface, err = lookupDefault(); err != nil {
-				return nil, fmt.Errorf("set tun bypass route: %w", err)
+			if gateway, iface, err = lookupDefault(inet6); err != nil {
+				msg = err.Error()
 			}
 		}
-		args = []string{"-n", "add", "-host", prefix.Addr().String()}
-		if prefix.Bits() != 32 {
-			args = []string{"-n", "add", "-net", prefix.Masked().String()}
+		if err != nil {
+			if inet6 {
+				// A network without IPv6 has no way out for it; the IPv4 routes
+				// still carry the upstream connections.
+				log.Warn().Err(err).Str("tun_name", name).Str("tun_route", prefix.String()).Str("output", msg).Msg("skip tun ipv6 bypass route")
+				continue
+			}
+			return nil, fmt.Errorf("set tun bypass route: route -n get %s: %w: %s", probeAddr, err, msg)
 		}
+		args = append([]string{"-n", "add"}, dst...)
 		if gateway != "" && !strings.HasPrefix(gateway, "link#") {
 			args = append(args, gateway)
 		} else if iface != "" {
@@ -665,10 +699,13 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		routes = append(routes, route)
 	}
 	for _, route := range routes {
+		// A network without IPv6 has no IPv6 escape routes; that must not fail a
+		// re-pin, which would stall the IPv4 traffic as well.
+		inet6 := route.Addr().Is6()
 		_, gateway, iface, _, lookupErr := lookupRoute(route)
-		if route.Addr().Is4() && lookupErr == nil && iface == name {
+		if lookupErr == nil && iface == name {
 			// Already captured by the tun, so the way out is the physical default route.
-			if gateway, iface, lookupErr = lookupDefault(); lookupErr != nil && reconf {
+			if gateway, iface, lookupErr = lookupDefault(inet6); lookupErr != nil && reconf && !inet6 {
 				return nil, fmt.Errorf("set tun scoped escape route %s: %w", route, lookupErr)
 			}
 		}
@@ -703,7 +740,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			addedRoutes = append(addedRoutes, tunRoute{route, false})
 		}
 
-		if route.Addr().Is4() && lookupErr == nil && iface != "" && iface != name {
+		if lookupErr == nil && iface != "" && iface != name {
 			if reconf && !hasScopedRoute(route, iface) {
 				// The physical interface changed; the escape routes left on the
 				// old one would keep breaking sockets bound to it.
@@ -721,7 +758,11 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			if err := deleteScopedRoute(route, iface); err != nil {
 				return nil, fmt.Errorf("delete old tun scoped escape route %s on %s: %w", route, iface, err)
 			}
-			scopedArgs := []string{"-n", "add", "-net", "-ifscope", iface, route.String()}
+			scopedArgs := []string{"-n", "add"}
+			if inet6 {
+				scopedArgs = append(scopedArgs, "-inet6")
+			}
+			scopedArgs = append(scopedArgs, "-net", "-ifscope", iface, route.String())
 			if gateway != "" && !strings.HasPrefix(gateway, "link#") {
 				scopedArgs = append(scopedArgs, gateway)
 			} else {
@@ -735,7 +776,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 					msg, err = run("route", scopedArgs...)
 				}
 				if err != nil {
-					if reconf {
+					if reconf && !inet6 {
 						return nil, fmt.Errorf("set tun scoped escape route: route %s: %w: %s", strings.Join(scopedArgs, " "), err, msg)
 					}
 					log.Warn().Err(err).Str("tun_name", name).Str("tun_route", route.String()).Str("tun_route_iface", iface).Str("tun_route_gateway", gateway).Str("command", "route "+strings.Join(scopedArgs, " ")).Str("output", msg).Msg("set tun scoped escape route failed")

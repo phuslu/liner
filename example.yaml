@@ -254,6 +254,7 @@ tun:
     routes: []
     # routes:
     #   - 0.0.0.0/0
+    #   - ::/0 # also forward IPv6 through the tun; disable_ipv6 rejects it instead
     #   - -192.168.0.0/16
     #   - -172.16.0.0/12
     #   - -10.0.0.0/8
