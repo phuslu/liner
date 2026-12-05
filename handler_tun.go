@@ -1465,42 +1465,31 @@ func (h *TunHandler) exchangeTunDNS(req TunRequest, query, response []byte) (int
 	}
 	defer cancel()
 
-	var (
-		rconn net.Conn
-		err   error
-	)
-	if client.Dialer != nil {
-		rconn, err = client.Dialer.DialContext(ctx, "udp", client.Addr)
-	} else {
-		rconn, err = (&net.Dialer{}).DialContext(ctx, "udp", client.Addr)
-	}
-	if err != nil {
-		log.Error().Err(err).Xid("trace_id", req.TraceID).Str("tun_name", h.name).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).NetIPAddrPort("req_hostport", req.ServerAddr).Str("dns_server", client.Addr).Msg("tun dns dial error")
+	// query and response may share one buffer, so the query is copied out.
+	msg := fastdns.AcquireMessage()
+	defer fastdns.ReleaseMessage(msg)
+	if err := fastdns.ParseMessage(msg, query, true); err != nil {
+		log.Error().Err(err).Xid("trace_id", req.TraceID).Str("tun_name", h.name).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).NetIPAddrPort("req_hostport", req.ServerAddr).Str("dns_server", client.Addr).Msg("tun dns parse error")
 		return 0, err
 	}
-	put := func() {
-		_ = rconn.SetDeadline(time.Time{})
-		if d, _ := client.Dialer.(interface{ Put(net.Conn) }); d != nil {
-			d.Put(rconn)
-		} else {
-			rconn.Close()
-		}
-	}
-	if client.Timeout > 0 {
-		_ = rconn.SetDeadline(time.Now().Add(client.Timeout))
-	}
-	if _, err = rconn.Write(query); err != nil {
-		put()
-		log.Error().Err(err).Xid("trace_id", req.TraceID).Str("tun_name", h.name).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).NetIPAddrPort("req_hostport", req.ServerAddr).Str("dns_server", client.Addr).Msg("tun dns write error")
+	// The answer is read straight into response, which is larger than the
+	// pooled message buffer; the pooled buffer goes back with the message.
+	resp := fastdns.AcquireMessage()
+	raw := resp.Raw
+	resp.Raw = response[:0]
+	defer func() {
+		resp.Raw = raw
+		fastdns.ReleaseMessage(resp)
+	}()
+	// Client.Exchange owns the transport details: pooled tcp and tls
+	// connections connect lazily inside Write, so a deadline set before it hits
+	// a nil conn; DoH bounds the request itself; and a failed exchange closes
+	// the stream instead of returning it to the pool.
+	if err := client.Exchange(ctx, msg, resp); err != nil {
+		log.Error().Err(err).Xid("trace_id", req.TraceID).Str("tun_name", h.name).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).NetIPAddrPort("req_hostport", req.ServerAddr).Str("dns_server", client.Addr).Msg("tun dns exchange error")
 		return 0, err
 	}
-	n, err := rconn.Read(response)
-	put()
-	if err != nil {
-		log.Error().Err(err).Xid("trace_id", req.TraceID).Str("tun_name", h.name).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).NetIPAddrPort("req_hostport", req.ServerAddr).Str("dns_server", client.Addr).Msg("tun dns read error")
-		return 0, err
-	}
-	return n, nil
+	return len(resp.Raw), nil
 }
 
 const tunCopyBufferSize = 64 * 1024

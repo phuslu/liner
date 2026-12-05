@@ -17,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/phuslu/fastdns"
 	"github.com/quic-go/quic-go"
 	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
@@ -489,5 +490,78 @@ func TestTunCloseIdleConnections(t *testing.T) {
 func TestTunLocalDialerUnavailable(t *testing.T) {
 	if _, err := (tunLocalDialer{new(TunHandler)}).DialContext(context.Background(), "tcp", "127.0.0.1:1"); err == nil {
 		t.Fatal("dial without a local dialer succeeded")
+	}
+}
+
+func TestTunExchangeDNSTCP(t *testing.T) {
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				for {
+					var size [2]byte
+					if _, err := io.ReadFull(conn, size[:]); err != nil {
+						return
+					}
+					b := make([]byte, 2+int(size[0])<<8|int(size[1]))
+					if _, err := io.ReadFull(conn, b[2:]); err != nil {
+						return
+					}
+					b[0], b[1] = size[0], size[1]
+					b[4] |= 0x80 // QR: echo the query back as its own answer
+					if _, err := conn.Write(b); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+
+	query := fastdns.AcquireMessage()
+	defer fastdns.ReleaseMessage(query)
+	query.SetRequestQuestion("example.org", fastdns.TypeA, fastdns.ClassINET)
+
+	exchange := func(addr *net.TCPAddr) (int, []byte, error) {
+		h := &TunHandler{DnsResolver: &DnsResolver{Client: &fastdns.Client{
+			Addr:    addr.String(),
+			Timeout: 2 * time.Second,
+			Dialer:  &fastdns.TCPDialer{Addr: addr, Timeout: 2 * time.Second, MaxConns: 1},
+		}}}
+		buf := make([]byte, tunCopyBufferSize)
+		n := copy(buf, query.Raw)
+		// query and response share the buffer, as in serveUDP.
+		n, err := h.exchangeTunDNS(TunRequest{}, buf[:n], buf)
+		return n, buf, err
+	}
+
+	// The pooled tcp dialer connects lazily inside Write; a deadline set before
+	// it used to dereference the nil conn.
+	for range 2 {
+		n, buf, err := exchange(ln.Addr().(*net.TCPAddr))
+		if err != nil {
+			t.Fatalf("exchange: %v", err)
+		}
+		if n != len(query.Raw) || !bytes.Equal(buf[:2], query.Raw[:2]) || !bytes.Equal(buf[3:n], query.Raw[3:]) || buf[2]&0x80 == 0 {
+			t.Fatalf("unexpected answer % x", buf[:n])
+		}
+	}
+
+	closed, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := closed.Addr().(*net.TCPAddr)
+	closed.Close()
+	if _, _, err := exchange(addr); err == nil {
+		t.Fatal("exchange with a closed server succeeded")
 	}
 }
