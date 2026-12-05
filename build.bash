@@ -129,7 +129,8 @@ EOF
 			go build -v -trimpath -ldflags="-s -w -X main.version=1.0.${REVSION}" -o build/liner
 			clang=$(test $(uname) = "Darwin" && echo clang || echo $(test "${GOARCH}" = amd64 && echo o64-clang || echo oa64-clang))
 			${clang} -x objective-c -fobjc-arc -mmacosx-version-min=11.0 -framework Cocoa -framework SystemConfiguration -framework Security liner.m -o build/liner-ui
-			cp china.pac proxy.yaml build/
+			chrometls_dir=$(go list -m -f '{{.Dir}}' github.com/phuslu/chrometls)
+			cp china.pac proxy.yaml "${chrometls_dir}/internal/bssl/chrometls-darwin-${GOARCH}.dylib" build/
 			cd build
 			tar cv * | gzip -9 >../liner_${GOOS}_${GOARCH}-${REVSION}.tar.gz
 			;;
