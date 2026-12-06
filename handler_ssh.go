@@ -274,9 +274,7 @@ func (h *SshHandler) Load(ctx context.Context) error {
 		}
 	}
 
-	_, _, _, _, inlineAuthorizedKeyErr := ssh.ParseAuthorizedKey([]byte(h.Config.AuthorizedKeys))
-	switch {
-	case inlineAuthorizedKeyErr == nil:
+	if _, _, _, _, err := ssh.ParseAuthorizedKey([]byte(h.Config.AuthorizedKeys)); err == nil {
 		pubkeys := make(map[string]bool)
 		data := []byte(h.Config.AuthorizedKeys)
 		for len(data) > 0 {
@@ -300,10 +298,9 @@ func (h *SshHandler) Load(ctx context.Context) error {
 				},
 			}, nil
 		}
-	case h.Config.AuthorizedKeys != "":
-		h.Config.AuthorizedKeys = os.ExpandEnv(h.Config.AuthorizedKeys)
+	} else if filename := os.ExpandEnv(h.Config.AuthorizedKeys); filename != "" {
 		h.keyloader = &FileLoader[[]string]{
-			Filename: h.Config.AuthorizedKeys,
+			Filename: filename,
 			Unmarshal: func(data []byte, v any) error {
 				keys, ok := v.(*[]string)
 				if !ok {
@@ -313,7 +310,7 @@ func (h *SshHandler) Load(ctx context.Context) error {
 				for len(data) > 0 {
 					pub, _, _, rest, err := ssh.ParseAuthorizedKey(data)
 					if err != nil {
-						h.Logger.Printf("parse authorized_keys %#v error: %+v", h.Config.AuthorizedKeys, err)
+						h.Logger.Printf("parse authorized_keys %#v error: %+v", filename, err)
 					}
 					if pub != nil {
 						*keys = AppendSplitLines(*keys, string(pub.Marshal()))
@@ -327,7 +324,7 @@ func (h *SshHandler) Load(ctx context.Context) error {
 			Logger:       h.Logger.Slog(),
 		}
 		if h.keyloader.Load() == nil {
-			return fmt.Errorf("load authorized_keys %q failed", h.Config.AuthorizedKeys)
+			return fmt.Errorf("load authorized_keys %q failed", filename)
 		}
 		h.sshConfig.PublicKeyCallback = func(c ssh.ConnMetadata, pub ssh.PublicKey) (*ssh.Permissions, error) {
 			records := *h.keyloader.Load()
