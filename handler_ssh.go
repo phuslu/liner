@@ -145,20 +145,20 @@ func (h *SshHandler) Load(ctx context.Context) error {
 		ServerVersion: cmp.Or(h.Config.ServerVersion, fmt.Sprintf("SSH-2.0-liner-%s", version)),
 		Config: ssh.Config{
 			KeyExchanges: []string{
-				"ecdh-sha2-nistp384",
-				// "ecdh-sha2-nistp256",
-				"ecdh-sha2-nistp521",
+				ssh.KeyExchangeMLKEM768X25519,
+				ssh.KeyExchangeECDHP384,
+				ssh.KeyExchangeECDHP521,
 			},
 			Ciphers: []string{
-				"aes256-gcm@openssh.com",
-				"aes128-gcm@openssh.com",
-				"aes256-ctr",
-				"aes128-ctr",
+				ssh.CipherAES256GCM,
+				ssh.CipherAES128GCM,
+				ssh.CipherAES256CTR,
+				ssh.CipherAES128CTR,
 			},
 			MACs: []string{
-				"hmac-sha2-384",
-				"hmac-sha2-256-etm@openssh.com",
-				"hmac-sha2-256",
+				ssh.HMACSHA512ETM,
+				ssh.HMACSHA256ETM,
+				ssh.HMACSHA256,
 			},
 		},
 		PreAuthConnCallback: func(conn ssh.ServerPreAuthConn) {
