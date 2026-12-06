@@ -313,7 +313,7 @@ func (h *SshHandler) Load(ctx context.Context) error {
 						h.Logger.Printf("parse authorized_keys %#v error: %+v", filename, err)
 					}
 					if pub != nil {
-						*keys = AppendSplitLines(*keys, string(pub.Marshal()))
+						*keys = append(*keys, string(pub.Marshal()))
 					}
 					data = rest
 				}
