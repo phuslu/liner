@@ -1288,23 +1288,19 @@ func main() {
 				os.Exit(255)
 			}
 		}
+		// The binding is a first guess taken before the tun repairs routes; a
+		// stale route left by an earlier run can point it at a gone address.
+		// The tun binds again once its routes are in place and refuses direct
+		// dials while unbound, so a failure here does not stop it.
 		localdialer := *dialer
-		ip, err := GetPreferedLocalIP("1.1.1.1")
-		if err != nil {
-			log.Error().Err(err).Str("tun_name", tunConfig.Name).Msg("tun get prefered ip error")
-			exit()
-			os.Exit(255)
-		}
-		log.Info().Str("tun_name", tunConfig.Name).NetIPAddr("tun_local_ip", ip).Msg("tun set local dialer interface ip")
-		localdialer.Interface = ip.String()
-		switch runtime.GOOS {
-		case "darwin":
-			name, err := GetNetInterfaceByLocalIP(ip)
-			if err != nil {
-				log.Error().Err(err).Str("tun_name", tunConfig.Name).NetIPAddr("tun_local_ip", ip).Msg("tun get prefered inerface error")
-				exit()
-				os.Exit(255)
-			}
+		if ip, err := GetPreferedLocalIP("1.1.1.1"); err != nil {
+			log.Warn().Err(err).Str("tun_name", tunConfig.Name).Msg("tun get prefered ip error")
+		} else if runtime.GOOS != "darwin" {
+			log.Info().Str("tun_name", tunConfig.Name).NetIPAddr("tun_local_ip", ip).Msg("tun set local dialer interface ip")
+			localdialer.Interface = ip.String()
+		} else if name, err := GetNetInterfaceByLocalIP(ip); err != nil {
+			log.Warn().Err(err).Str("tun_name", tunConfig.Name).NetIPAddr("tun_local_ip", ip).Msg("tun get prefered inerface error")
+		} else {
 			log.Info().Str("tun_name", tunConfig.Name).NetIPAddr("tun_local_ip", ip).Str("tun_local_interface", name).Msg("tun set local dialer interface ip")
 			localdialer.Interface = name
 		}

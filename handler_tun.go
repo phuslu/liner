@@ -641,7 +641,13 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		h.egressAddr = addr
 	}
 	if h.egressAddr.IsValid() {
-		h.egressIP, _ = GetPreferedLocalIP(h.egressAddr.String())
+		// The routes are repaired by now, so the egress names the interface
+		// main could not bind when an earlier run left stale routes behind.
+		if ip, iface, err := h.bindLocal(h.egressAddr.String()); err != nil {
+			log.Warn().Err(err).Str("tun_name", h.name).Str("tun_egress_addr", h.egressAddr.String()).Msg("tun bind local dialer failed, waiting for egress watch")
+		} else {
+			log.Info().Str("tun_name", h.name).NetIPAddr("tun_local_ip", ip).Str("tun_local_interface", iface).Msg("tun bind local dialer")
+		}
 	}
 	// Load's context bounds setup; returned streams live until Unload.
 	h.ctx, h.cancel = context.WithCancel(context.Background())
@@ -727,6 +733,18 @@ func (h *TunHandler) repin(addr string) (netip.Addr, string, error) {
 		return netip.Addr{}, "", err
 	}
 	h.cleanup = cleanup
+	ip, iface, err := h.bindLocal(addr)
+	if err != nil {
+		return netip.Addr{}, "", err
+	}
+	h.closeIdleConnections()
+	return ip, iface, nil
+}
+
+// bindLocal binds the local dialer to the interface the egress address
+// leaves through, so direct dials go out of the physical network and never
+// back into the tun.
+func (h *TunHandler) bindLocal(addr string) (netip.Addr, string, error) {
 	ip, err := GetPreferedLocalIP(addr)
 	if err != nil {
 		return netip.Addr{}, "", err
@@ -750,7 +768,6 @@ func (h *TunHandler) repin(addr string) (netip.Addr, string, error) {
 			h.local.Store(&d)
 		}
 	}
-	h.closeIdleConnections()
 	return ip, iface, nil
 }
 
@@ -802,6 +819,11 @@ func (d tunLocalDialer) DialContext(ctx context.Context, network, address string
 	local := cmp.Or(d.h.local.Load(), d.h.LocalDialer)
 	if local == nil {
 		return nil, errors.New("tun: local dialer unavailable")
+	}
+	// An unbound socket follows the routes back into the tun, or past it. Fail
+	// until main or the egress watch binds the physical interface.
+	if local.Interface == "" {
+		return nil, errors.New("tun: local dialer not bound to an interface yet")
 	}
 	return local.DialContext(ctx, network, address)
 }

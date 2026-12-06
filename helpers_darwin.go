@@ -491,6 +491,22 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		}
 		return nil
 	}
+	// dropEscapeRoutes deletes the scoped escape routes for route on every
+	// physical interface but keep.
+	dropEscapeRoutes := func(route netip.Prefix, keep string) {
+		ifis, err := net.Interfaces()
+		if err != nil {
+			return
+		}
+		for _, ifi := range ifis {
+			if ifi.Name == keep || ifi.Name == name || ifi.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
+				continue
+			}
+			if err := deleteScopedRoute(route, ifi.Name); err != nil {
+				log.Warn().Err(err).Str("tun_name", name).Str("tun_route", route.String()).Str("tun_route_iface", ifi.Name).Msg("delete tun scoped route failed")
+			}
+		}
+	}
 	trackScopedRoute := func(route scopedRoute) {
 		if !slices.Contains(addedScopedRoutes, route) {
 			addedScopedRoutes = append(addedScopedRoutes, route)
@@ -622,6 +638,24 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		return p.gateway, p.iface, p.err
 	}
 
+	routes := make([]netip.Prefix, 0, len(routePrefixes))
+	for _, route := range routePrefixes {
+		route = route.Masked()
+		if slices.Contains(routes, route) {
+			continue
+		}
+		routes = append(routes, route)
+	}
+	if !reconf {
+		// A run that ended without cleanup, a crash or a kill, leaves its
+		// escape routes behind, still naming the gateway of the network it ran
+		// on. Lookups below would find them and pin the gone gateway again, so
+		// drop them before any lookup.
+		for _, route := range routes {
+			dropEscapeRoutes(route, "")
+		}
+	}
+
 	for _, prefix := range bypassPrefixes {
 		if prefix.Addr().IsLoopback() {
 			continue
@@ -690,14 +724,6 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		addedBypass = append(addedBypass, args)
 	}
 
-	routes := make([]netip.Prefix, 0, len(routePrefixes))
-	for _, route := range routePrefixes {
-		route = route.Masked()
-		if slices.Contains(routes, route) {
-			continue
-		}
-		routes = append(routes, route)
-	}
 	for _, route := range routes {
 		// A network without IPv6 has no IPv6 escape routes; that must not fail a
 		// re-pin, which would stall the IPv4 traffic as well.
@@ -744,16 +770,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			if reconf && !hasScopedRoute(route, iface) {
 				// The physical interface changed; the escape routes left on the
 				// old one would keep breaking sockets bound to it.
-				if ifis, err := net.Interfaces(); err == nil {
-					for _, ifi := range ifis {
-						if ifi.Name == iface || ifi.Name == name || ifi.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
-							continue
-						}
-						if err := deleteScopedRoute(route, ifi.Name); err != nil {
-							log.Warn().Err(err).Str("tun_name", name).Str("tun_route", route.String()).Str("tun_route_iface", ifi.Name).Msg("delete tun scoped route failed")
-						}
-					}
-				}
+				dropEscapeRoutes(route, iface)
 			}
 			if err := deleteScopedRoute(route, iface); err != nil {
 				return nil, fmt.Errorf("delete old tun scoped escape route %s on %s: %w", route, iface, err)
