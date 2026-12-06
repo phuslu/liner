@@ -146,7 +146,7 @@ func (h *SshHandler) Load(ctx context.Context) error {
 		Config: ssh.Config{
 			KeyExchanges: []string{
 				"ecdh-sha2-nistp384",
-				"ecdh-sha2-nistp256",
+				// "ecdh-sha2-nistp256",
 				"ecdh-sha2-nistp521",
 			},
 			Ciphers: []string{
