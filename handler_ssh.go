@@ -274,8 +274,9 @@ func (h *SshHandler) Load(ctx context.Context) error {
 		}
 	}
 
+	_, _, _, _, inlineAuthorizedKeyErr := ssh.ParseAuthorizedKey([]byte(h.Config.AuthorizedKeys))
 	switch {
-	case strings.HasPrefix(h.Config.AuthorizedKeys, "ssh-ed25519 "):
+	case inlineAuthorizedKeyErr == nil:
 		pubkeys := make(map[string]bool)
 		data := []byte(h.Config.AuthorizedKeys)
 		for len(data) > 0 {
