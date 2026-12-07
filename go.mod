@@ -10,7 +10,7 @@ require (
 	github.com/libp2p/go-yamux/v5 v5.1.0
 	github.com/mileusna/useragent v1.3.5
 	github.com/oschwald/maxminddb-golang/v2 v2.9.1
-	github.com/phuslu/chrometls v0.0.0-20261206143201-2aac3af8e06b
+	github.com/phuslu/chrometls v0.0.0-20261207160709-f2498a9348aa
 	github.com/phuslu/fastdns v0.18.0
 	github.com/phuslu/geosite v1.0.20250901
 	github.com/phuslu/gosh v0.0.0-20261201154257-c6cf2b49ae33
