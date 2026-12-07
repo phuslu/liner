@@ -137,6 +137,15 @@ func main() {
 		log.Info().Msg("liner exited.")
 	}
 
+	var cronOptions = []cron.Option{
+		cron.WithSeconds(),
+		cron.WithLogger(cron.PrintfLogger(&log.DefaultLogger)),
+	}
+	if !config.Global.LogLocaltime {
+		cronOptions = append(cronOptions, cron.WithLocation(time.UTC))
+	}
+	runner := cron.New(cronOptions...)
+
 	// log broadcaster
 	memoryLogWriter := ringbuffer.New(8192)
 
@@ -167,33 +176,35 @@ func main() {
 	} else {
 		logDir := cmp.Or(config.Global.LogDir, filepath.Dir(must(os.Executable())))
 		logName := filename[:len(filename)-len(filepath.Ext(filename))]
+		mainLogFile := &log.FileWriter{
+			Filename:     filepath.Join(logDir, logName+".log"),
+			MaxBackups:   1,
+			MaxSize:      cmp.Or(config.Global.LogMaxsize, 10*1024*1024),
+			LocalTime:    config.Global.LogLocaltime,
+			EnsureFolder: true,
+		}
 		log.DefaultLogger = log.Logger{
 			Level:  log.ParseLevel(cmp.Or(config.Global.LogLevel, "info")),
 			Caller: 1,
 			Writer: &log.MultiEntryWriter{
-				&log.FileWriter{
-					Filename:     filepath.Join(logDir, logName+".log"),
-					MaxBackups:   1,
-					MaxSize:      cmp.Or(config.Global.LogMaxsize, 10*1024*1024),
-					LocalTime:    config.Global.LogLocaltime,
-					EnsureFolder: true,
-				},
+				mainLogFile,
 				log.IOWriter{
 					Writer: memoryLogWriter,
 				},
 			},
 		}
 		// data logger
+		dataLogFile := &log.FileWriter{
+			Filename:     filepath.Join(logDir, "data."+logName+".log"),
+			MaxBackups:   cmp.Or(config.Global.LogBackups, 2),
+			MaxSize:      cmp.Or(config.Global.LogMaxsize, 20*1024*1024),
+			LocalTime:    config.Global.LogLocaltime,
+			EnsureFolder: true,
+		}
 		dataLogger = log.Logger{
 			Writer: &log.AsyncWriter{
 				ChannelSize: cmp.Or(config.Global.LogChannelSize, 8192),
-				Writer: &log.FileWriter{
-					Filename:     filepath.Join(logDir, "data."+logName+".log"),
-					MaxBackups:   cmp.Or(config.Global.LogBackups, 2),
-					MaxSize:      cmp.Or(config.Global.LogMaxsize, 20*1024*1024),
-					LocalTime:    config.Global.LogLocaltime,
-					EnsureFolder: true,
-				},
+				Writer:      dataLogFile,
 			},
 		}
 		// stderr redirection
@@ -201,6 +212,14 @@ func main() {
 		// at exit
 		atexit["01-close-default-logger"] = log.DefaultLogger.Writer.(*log.MultiEntryWriter).Close
 		atexit["02-close-data-logger"] = dataLogger.Writer.(*log.AsyncWriter).Close
+		// log rotation
+		runner.AddFunc("0 0 0 * * *", func() { mainLogFile.Rotate() })
+		if slices.ContainsFunc(config.Http, func(c HTTPConfig) bool { return c.Forward.Log }) ||
+			slices.ContainsFunc(config.Https, func(c HTTPConfig) bool { return c.Forward.Log }) ||
+			slices.ContainsFunc(config.Tun, func(c TunConfig) bool { return (c.Enabled == nil || *c.Enabled) && c.Forward.Log }) ||
+			len(config.Dns) > 0 {
+			runner.AddFunc("0 0 0 * * *", func() { dataLogFile.Rotate() })
+		}
 	}
 
 	slog.SetDefault(log.DefaultLogger.Slog())
@@ -1339,27 +1358,6 @@ func main() {
 		}
 	}
 
-	var cronOptions = []cron.Option{
-		cron.WithSeconds(),
-		cron.WithLogger(cron.PrintfLogger(&log.DefaultLogger)),
-	}
-	if !config.Global.LogLocaltime {
-		cronOptions = append(cronOptions, cron.WithLocation(time.UTC))
-	}
-	runner := cron.New(cronOptions...)
-	if config.Global.LogLevel != "discard" && !pty.IsTerminal(os.Stderr.Fd()) {
-		runner.AddFunc("0 0 0 * * *", func() {
-			if w, ok := (*log.DefaultLogger.Writer.(*log.MultiEntryWriter))[0].(*log.FileWriter); ok {
-				w.Rotate()
-			}
-		})
-		if slices.ContainsFunc(config.Http, func(c HTTPConfig) bool { return c.Forward.Log }) ||
-			slices.ContainsFunc(config.Https, func(c HTTPConfig) bool { return c.Forward.Log }) ||
-			slices.ContainsFunc(config.Tun, func(c TunConfig) bool { return (c.Enabled == nil || *c.Enabled) && c.Forward.Log }) ||
-			len(config.Dns) > 0 {
-			runner.AddFunc("0 0 0 * * *", func() { dataLogger.Writer.(*log.AsyncWriter).Writer.(*log.FileWriter).Rotate() })
-		}
-	}
 	for _, job := range config.Cron {
 		spec, command := job.Spec, job.Command
 		runner.AddFunc(spec, func() {
