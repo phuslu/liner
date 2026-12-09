@@ -31,7 +31,7 @@ require (
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
-	gvisor.dev/gvisor v0.0.0-20261201091938-00570df3b3b0
+	gvisor.dev/gvisor v0.0.0-20261209172843-eab76aab1725
 )
 
 require (

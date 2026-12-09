@@ -603,11 +603,8 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		return fmt.Errorf("create tun stack nic: %s", err)
 	}
 	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
-		Protocol: header.IPv4ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice(addressPrefix.Addr().AsSlice()),
-			PrefixLen: addressPrefix.Bits(),
-		},
+		Protocol:          header.IPv4ProtocolNumber,
+		AddressWithPrefix: addressPrefix,
 	}, stack.AddressProperties{}); err != nil {
 		return fmt.Errorf("add tun stack address: %s", err)
 	}
@@ -1041,8 +1038,7 @@ func (h *TunHandler) Serve(ctx context.Context) {
 
 func (h *TunHandler) forwardTCP(r *tcp.ForwarderRequest) {
 	id := r.ID()
-	serverIP, _ := netip.AddrFromSlice(id.LocalAddress.AsSlice())
-	remoteIP, _ := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
+	serverIP := id.Local.Addr()
 	var tcpTimeout time.Duration
 	if timeout := cmp.Or(h.Config.Forward.TcpTimeout, 600); timeout > 0 {
 		tcpTimeout = time.Duration(timeout) * time.Second
@@ -1050,10 +1046,10 @@ func (h *TunHandler) forwardTCP(r *tcp.ForwarderRequest) {
 	req := TunRequest{
 		TunName:    h.name,
 		Network:    "tcp",
-		RemoteAddr: netip.AddrPortFrom(remoteIP, id.RemotePort),
-		ServerAddr: netip.AddrPortFrom(serverIP, id.LocalPort),
+		RemoteAddr: id.Remote,
+		ServerAddr: id.Local,
 		Host:       serverIP.String(),
-		Port:       id.LocalPort,
+		Port:       id.Local.Port(),
 		TraceID:    log.NewXID(),
 	}
 	var (
@@ -1250,15 +1246,14 @@ func (h *TunHandler) forwardTCP(r *tcp.ForwarderRequest) {
 
 func (h *TunHandler) forwardUDP(r *udp.ForwarderRequest) bool {
 	id := r.ID()
-	serverIP, _ := netip.AddrFromSlice(id.LocalAddress.AsSlice())
-	remoteIP, _ := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
+	serverIP := id.Local.Addr()
 	req := TunRequest{
 		TunName:    h.name,
 		Network:    "udp",
-		RemoteAddr: netip.AddrPortFrom(remoteIP, id.RemotePort),
-		ServerAddr: netip.AddrPortFrom(serverIP, id.LocalPort),
+		RemoteAddr: id.Remote,
+		ServerAddr: id.Local,
 		Host:       serverIP.String(),
-		Port:       id.LocalPort,
+		Port:       id.Local.Port(),
 		TraceID:    log.NewXID(),
 	}
 	addr := req.ServerAddr.Addr()

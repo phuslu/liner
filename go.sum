@@ -92,7 +92,7 @@ golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 h1:B82qJJgjvYKsXS9jeu
 golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2/go.mod h1:deeaetjYA+DHMHg+sMSMI58GrEteJUUzzw7en6TJQcI=
 golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee h1:hByBPN/P/BVzJ591rJfvNhdoL94vmBtRbnVw77QJL20=
 golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee/go.mod h1:rpwXGsirqLqN2L0JDJQlwOboGHmptD5ZD6T2VmcqhTw=
-gvisor.dev/gvisor v0.0.0-20261201091938-00570df3b3b0 h1:7/xBE+wR+mypTXs40uYax3hM1aLPlOQSM2Iyjq0gR5g=
-gvisor.dev/gvisor v0.0.0-20261201091938-00570df3b3b0/go.mod h1:AGCFHJ8yer01MsPbOE1JJtEOoLx79kr4ranU2wAm67k=
+gvisor.dev/gvisor v0.0.0-20261209172843-eab76aab1725 h1:bu13N7rEfFwfzByTTSHnPy0BQcY1wbatyOb+SIDSwbQ=
+gvisor.dev/gvisor v0.0.0-20261209172843-eab76aab1725/go.mod h1:DF/9DDr2UswU8V6tWGVj1vTc38CRPPBz0iYkjRMY7sc=
 mvdan.cc/sh/v3 v3.15.0 h1:qGePM7p8RUmyazU6Gi9meJgKEahtiYny1/+3mTyUmsA=
 mvdan.cc/sh/v3 v3.15.0/go.mod h1:aw88YuG4RsL9nGYgFX6kUamy1LoPBE6nS8enb4agjRI=
