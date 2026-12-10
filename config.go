@@ -166,17 +166,19 @@ type StreamConfig struct {
 }
 
 type TunConfig struct {
-	Enabled        *bool    `json:"enabled" yaml:"enabled"`
-	Name           string   `json:"name" yaml:"name"`
-	Address        string   `json:"address" yaml:"address"`
-	DisableIpv6    bool     `json:"disable_ipv6" yaml:"disable_ipv6"`
-	DisableUdp     bool     `json:"disable_udp" yaml:"disable_udp"`
-	Routes         []string `json:"routes" yaml:"routes"`
-	RouteMetric    int      `json:"route_metric" yaml:"route_metric"`
-	MTU            int      `json:"mtu" yaml:"mtu"`
-	StackQueueSize int      `json:"stack_queue_size" yaml:"stack_queue_size"`
-	DnsServer      string   `json:"dns_server" yaml:"dns_server"`
-	Forward        struct {
+	CaptivePortalProbeURL string   `json:"captive_portal_probe_url" yaml:"captive_portal_probe_url"`
+	Killswitch            bool     `json:"killswitch" yaml:"killswitch"`
+	Enabled               *bool    `json:"enabled" yaml:"enabled"`
+	Name                  string   `json:"name" yaml:"name"`
+	Address               string   `json:"address" yaml:"address"`
+	DisableIpv6           bool     `json:"disable_ipv6" yaml:"disable_ipv6"`
+	DisableUdp            bool     `json:"disable_udp" yaml:"disable_udp"`
+	Routes                []string `json:"routes" yaml:"routes"`
+	RouteMetric           int      `json:"route_metric" yaml:"route_metric"`
+	MTU                   int      `json:"mtu" yaml:"mtu"`
+	StackQueueSize        int      `json:"stack_queue_size" yaml:"stack_queue_size"`
+	DnsServer             string   `json:"dns_server" yaml:"dns_server"`
+	Forward               struct {
 		ProcessDialer []struct {
 			Path   string `json:"path" yaml:"path"`
 			Name   string `json:"name" yaml:"name"`

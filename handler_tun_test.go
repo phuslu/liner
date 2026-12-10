@@ -23,6 +23,22 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 )
 
+func TestTunProtectionConfigRejectedBeforeSetup(t *testing.T) {
+	for _, tc := range []struct {
+		config TunConfig
+		want   string
+	}{
+		{TunConfig{Killswitch: true, Routes: []string{"10.0.0.0/8"}}, "tun killswitch requires a default route"},
+		{TunConfig{CaptivePortalProbeURL: "file:///etc/hosts"}, "invalid tun captive_portal_probe_url"},
+		{TunConfig{CaptivePortalProbeURL: "https://user:pass@example.com/"}, "invalid tun captive_portal_probe_url"},
+	} {
+		h := TunHandler{Config: tc.config}
+		if err := h.Load(context.Background()); err == nil || err.Error() != tc.want {
+			t.Fatalf("Load returned %v, want %s", err, tc.want)
+		}
+	}
+}
+
 func tunTestTCPPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
 	t.Helper()
 	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})

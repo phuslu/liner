@@ -1444,6 +1444,10 @@ static NSString *TrimSpaces(NSString *value) {
 }
 
 - (BOOL)stopChild {
+    return [self stopChildWithSignal:SIGTERM];
+}
+
+- (BOOL)stopChildWithSignal:(int)signalNumber {
     NSTask *task = self.childProcess;
     if (!task) {
         [self updateProcessMenuState];
@@ -1453,7 +1457,7 @@ static NSString *TrimSpaces(NSString *value) {
 
     [self.expectedTerminationPIDs addObject:@(task.processIdentifier)];
     if (task.isRunning) {
-        [task terminate];
+        kill(task.processIdentifier, signalNumber);
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:ChildStopTimeout];
         while (task.isRunning && [deadline timeIntervalSinceNow] > 0) {
             [NSThread sleepForTimeInterval:0.05];
@@ -1695,7 +1699,7 @@ static NSString *TrimSpaces(NSString *value) {
 
 - (void)reload:(id)sender {
     [self showConsole:sender];
-    if (![self stopChild]) {
+    if (![self stopChildWithSignal:SIGHUP]) {
         [self appendToConsole:[NSString stringWithFormat:@"Restart aborted: %@ is still running.\n", self.childBin] color:self.ansiColors[1]];
         return;
     }

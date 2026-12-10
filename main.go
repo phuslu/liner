@@ -1286,13 +1286,36 @@ func main() {
 		}
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	shutdown := make(chan os.Signal, 1)
+	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(shutdown)
+	stopping := make(chan os.Signal, 1)
+	go func() {
+		select {
+		case sig := <-shutdown:
+			stopping <- sig
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	var fenceOwner *os.File
 
 	// tun handler
 	for _, tunConfig := range config.Tun {
 		if tunConfig.Enabled != nil && !*tunConfig.Enabled {
 			continue
+		}
+		if tunConfig.Killswitch {
+			if fenceOwner != nil {
+				log.Fatal().Msg("only one tun can own the kill switch")
+			}
+			fenceOwner, err = lockTunFence()
+			if err != nil {
+				log.Fatal().Err(err).Msg("acquire tun fence failed")
+			}
+			defer fenceOwner.Close()
 		}
 		if ctx.Err() != nil {
 			exit()
@@ -1399,4 +1422,9 @@ func main() {
 	<-ctx.Done()
 
 	exit()
+	if fenceOwner != nil && <-stopping != syscall.SIGHUP {
+		if err := tunFence("release"); err != nil {
+			log.Error().Err(err).Msg("release tun fence failed")
+		}
+	}
 }
