@@ -1272,11 +1272,12 @@ func (h *SshHandler) startShell(ctx context.Context, shellPath string, winsize p
 	if isgosh {
 		shell.Env = gosh.SetEnv(shell.Env, "GOSH", "1")
 	}
-	switch runtime.GOOS {
-	case "linux":
-		if shell.Args[0] == "bash" || strings.HasSuffix(shell.Args[0], "/bash") {
-			shell.Args[0] = "-bash"
-		}
+	// A leading dash in argv[0] starts a login shell.
+	switch name := filepath.Base(shell.Args[0]); {
+	case name == "bash" && runtime.GOOS == "linux":
+		shell.Args[0] = "-bash"
+	case name == "zsh" && runtime.GOOS != "windows":
+		shell.Args[0] = "-zsh"
 	}
 	if spa := AppendSetSidToSysProcAttr(shell.SysProcAttr, os.Geteuid(), os.Getuid()); spa != nil {
 		shell.SysProcAttr = spa
