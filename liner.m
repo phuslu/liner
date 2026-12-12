@@ -1,5 +1,6 @@
 //go:build ingore
 // Liner macOS status bar tray app
+// Usage: liner-ui [--foreground] [--auto-start] [profile.yaml]
 // Compile with: clang -x objective-c -fobjc-arc -mmacosx-version-min=11.0 -framework Cocoa -framework SystemConfiguration -framework Security liner.m -o liner-ui
 #import <Cocoa/Cocoa.h>
 #import <Security/Security.h>
@@ -314,9 +315,10 @@ static NSString *TrimSpaces(NSString *value) {
     [self setupNotifications];
     [self setupStatusItem];
     [self setupConsoleWindow];
-    [self showStartupPrompt];
-    [self showConsole:nil];
     [self installSignalHandlers];
+    if (![self startFromArguments:NSProcessInfo.processInfo.arguments]) {
+        [self showConsole:nil];
+    }
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
@@ -361,6 +363,39 @@ static NSString *TrimSpaces(NSString *value) {
     }
     path = [path stringByStandardizingPath].stringByResolvingSymlinksInPath;
     return [NSURL fileURLWithPath:path].URLByDeletingLastPathComponent;
+}
+
+- (BOOL)startFromArguments:(NSArray<NSString *> *)arguments {
+    BOOL autoStart = NO;
+    NSString *profile = nil;
+    for (NSUInteger i = 1; i < arguments.count; i++) {
+        NSString *arg = arguments[i];
+        if ([arg isEqualToString:@"--auto-start"]) {
+            autoStart = YES;
+        } else if ([arg isEqualToString:@"--foreground"] || [arg isEqualToString:@"--no-detach"] ||
+                   ([arg hasPrefix:@"-psn_"] && ![arg hasSuffix:@".yaml"])) {
+            continue;
+        } else if (!profile && [arg hasSuffix:@".yaml"]) {
+            profile = arg;
+        } else {
+            [self appendToConsole:@"Usage: liner-ui [--foreground] [--auto-start] [profile.yaml]\n" color:self.ansiColors[1]];
+            return NO;
+        }
+    }
+
+    if (profile) {
+        if (![self.profiles containsObject:profile]) {
+            self.selectedProfile = nil;
+            [self updateProfileMenuState];
+            [self appendToConsole:[NSString stringWithFormat:@"Profile not found: %@ in %@\n", profile, self.workDir] color:self.ansiColors[1]];
+            return NO;
+        }
+        [self applyProfile:profile];
+    } else if (!autoStart || self.profiles.count == 0) {
+        [self showStartupPrompt];
+        return NO;
+    }
+    return [self startChild];
 }
 
 - (void)showStartupPrompt {
