@@ -4,8 +4,10 @@ package main
 
 import (
 	"errors"
-	"golang.zx2c4.com/wireguard/tun"
+	"net/netip"
 	"os"
+
+	"golang.zx2c4.com/wireguard/tun"
 )
 
 func tunFence(string) error { return errors.ErrUnsupported }
@@ -19,3 +21,5 @@ func lockTunFence() (*os.File, error) { return nil, errors.ErrUnsupported }
 func tunNewBatchDevice(device tun.Device) tun.Device {
 	return device
 }
+
+func tunDefaultGateway() (netip.Addr, int) { return netip.Addr{}, 0 }

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"regexp"
@@ -547,15 +549,16 @@ func TestTunExchangeDNSTCP(t *testing.T) {
 	query.SetRequestQuestion("example.org", fastdns.TypeA, fastdns.ClassINET)
 
 	exchange := func(addr *net.TCPAddr) (int, []byte, error) {
-		h := &TunHandler{DnsResolver: &DnsResolver{Client: &fastdns.Client{
-			Addr:    addr.String(),
-			Timeout: 2 * time.Second,
-			Dialer:  &fastdns.TCPDialer{Addr: addr, Timeout: 2 * time.Second, MaxConns: 1},
-		}}}
+		pool := new(DnsResolverPool)
+		resolver, err := pool.Get("tcp://"+addr.String()+"?max_conns=1", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := &TunHandler{DnsResolver: resolver}
 		buf := make([]byte, tunCopyBufferSize)
 		n := copy(buf, query.Raw)
 		// query and response share the buffer, as in serveUDP.
-		n, err := h.exchangeTunDNS(TunRequest{}, buf[:n], buf)
+		n, err = h.exchangeTunDNS(TunRequest{}, buf[:n], buf)
 		return n, buf, err
 	}
 
@@ -630,5 +633,147 @@ func TestTunPrepareDialDomainHost(t *testing.T) {
 		if req.dialHost != tc.dialHost || dialerName != tc.dialerName {
 			t.Errorf("prepareDial(%q, %q) = dialHost %q dialer %q, want %q %q", tc.serverName, tc.process, req.dialHost, dialerName, tc.dialHost, tc.dialerName)
 		}
+	}
+}
+
+func TestTunDNSPoolHandoff(t *testing.T) {
+	pool := new(DnsResolverPool)
+	resolver, err := pool.Get("tls://dns.example.invalid:853?max_conns=1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := resolver.Client.Dialer.(*dnsTCPDialer)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := d.DialContext(ctx, "", ""); err == nil || d.pool.Load() != nil {
+		t.Fatal("cached an offline bootstrap")
+	}
+	d.pool.Store(&fastdns.TCPDialer{})
+	h := TunHandler{DnsResolver: resolver}
+	h.closeIdleConnections()
+	if _, err := d.DialContext(t.Context(), "", ""); err == nil {
+		t.Fatal("dialed before installing the bypass")
+	}
+	// The same resolver can recover after a bypass is installed. fastdns
+	// connects on Write, so these checkouts never dial the documentation IP.
+	ip := netip.MustParseAddr("192.0.2.1")
+	d.pool.Store(d.newPool(ip))
+	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	old, err := d.DialContext(ctx, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.closeIdleConnections()
+	fresh, err := d.DialContext(ctx, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := fresh.(*dnsTCPConn).pool
+	if p == old.(*dnsTCPConn).pool || p.TLSConfig.ServerName != d.host || p.Addr.String() != "192.0.2.1:853" {
+		t.Fatal("did not renew DoT pool with the pinned endpoint and SNI")
+	}
+	d.Put(old)
+	// Returning the old connection to the new pool would overfill it.
+	done := make(chan struct{})
+	go func() { fresh.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("lost a DNS pool slot")
+	}
+	c, err := d.DialContext(ctx, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Put(c)
+}
+
+func TestTunPortalProbe(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			t.Error("probe followed captive portal redirect")
+		}
+		if requests.Add(1) == 1 {
+			http.Redirect(w, r, "/login", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	h := &TunHandler{
+		Config:      TunConfig{CaptivePortalProbeURL: server.URL},
+		LocalDialer: &LocalDialer{Interface: "127.0.0.1", DnsResolver: &DnsResolver{}},
+	}
+	h.probeNetwork(t.Context())
+	h.probeNetwork(t.Context())
+	if requests.Load() != 2 {
+		t.Fatalf("got %d probe requests", requests.Load())
+	}
+}
+
+func TestTunDNSFailingServerResolvedAgain(t *testing.T) {
+	pool := new(DnsResolverPool)
+	resolver, err := pool.Get("tls://localhost:853?max_conns=1", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := resolver.Client.Dialer.(*dnsTCPDialer)
+	stale := d.newPool(netip.MustParseAddr("192.0.2.1"))
+	d.pool.Store(stale)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for range 3 {
+		c, err := d.DialContext(ctx, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+	}
+	// A tun resolves the host itself, together with the bypass route.
+	d.tun.Store(true)
+	c, err := d.DialContext(ctx, "", "")
+	if err != nil || d.pool.Load() != stale {
+		t.Fatal("a tun managed dialer resolved by itself")
+	}
+	c.Close()
+	d.tun.Store(false)
+	c, err = d.DialContext(ctx, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := c.(*dnsTCPConn).pool; p == stale || !p.Addr.AddrPort().Addr().Unmap().IsLoopback() || d.fails.Load() != 0 {
+		t.Fatalf("failing server not resolved again: %v fails=%d", p.Addr, d.fails.Load())
+	}
+	d.Put(c)
+}
+
+func TestResolvConfNameserver(t *testing.T) {
+	for _, tc := range []struct{ conf, want string }{
+		{"nameserver fe80::1%en0\nnameserver 192.168.1.1\n", "192.168.1.1"},
+		{"# x\nnameserver 10.0.0.1", "10.0.0.1"},
+		{"nameserver 2001:db8::1\n", ""},
+		{"", ""},
+	} {
+		if got := resolvConfNameserver([]byte(tc.conf)); got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.conf, got, tc.want)
+		}
+	}
+}
+
+func TestResolvConfDialerFollowsFile(t *testing.T) {
+	data, err := os.ReadFile("/etc/resolv.conf")
+	if err != nil || resolvConfNameserver(data) == "" {
+		t.Skip("no IPv4 nameserver in /etc/resolv.conf")
+	}
+	d := &dnsResolvConfDialer{}
+	c, err := d.DialContext(t.Context(), "udp", "192.0.2.1:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if want := net.JoinHostPort(resolvConfNameserver(data), "53"); c.RemoteAddr().String() != want {
+		t.Fatalf("dialed %s, want %s", c.RemoteAddr(), want)
 	}
 }

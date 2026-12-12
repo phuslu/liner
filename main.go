@@ -103,9 +103,10 @@ func main() {
 			filename = name
 		}
 	}
+	checkConfig := slices.Contains(os.Args[1:], "--check-config")
 	for _, arg := range slices.Backward(os.Args) {
 		switch {
-		case arg == "-version" || arg == "--version":
+		case !checkConfig && (arg == "-version" || arg == "--version"):
 			println(version)
 			return
 		case strings.HasSuffix(arg, ".yaml") || strings.HasSuffix(arg, ".json"):
@@ -121,10 +122,52 @@ func main() {
 		}
 	}
 
+	// Explicit recovery after a failed protected restart, even with a broken profile.
+	if len(os.Args) == 2 && os.Args[1] == "--release-tun-fence" {
+		owner, err := lockTunFence()
+		if err != nil {
+			log.Fatal().Err(err).Msg("acquire tun fence failed")
+		}
+		defer owner.Close()
+		if err := tunFence("release"); err != nil {
+			log.Fatal().Err(err).Msg("release tun fence failed")
+		}
+		return
+	}
+
 	config, err := NewConfig(filename)
 	if err != nil {
 		log.Fatal().Err(err).Str("filename", filename).Msg("NewConfig() error")
 		os.Exit(1)
+	}
+
+	// Protect startup before any listeners, resolver pools or tunnels start.
+	var protected bool
+	for _, tc := range config.Tun {
+		if !tc.Killswitch || tc.Enabled != nil && !*tc.Enabled {
+			continue
+		}
+		if protected {
+			log.Fatal().Msg("only one tun can own the kill switch")
+		}
+		if err := tc.checkKillswitch(); err != nil {
+			log.Fatal().Err(err).Msg("invalid tun killswitch")
+		}
+		protected = true
+	}
+	if checkConfig {
+		return
+	}
+	if protected {
+		fenceOwner, err := lockTunFence()
+		if err != nil {
+			log.Fatal().Err(err).Msg("acquire tun fence failed")
+		}
+		defer fenceOwner.Close()
+		if err := tunFence(""); err != nil {
+			log.Fatal().Err(err).Msg("lock tun fence failed")
+		}
+		log.Info().Msg("tun fence locked, restart with killswitch or use --release-tun-fence after a failed start")
 	}
 
 	// exit handlers
@@ -269,6 +312,7 @@ func main() {
 	}
 
 	// global dns resolver
+	var resolvConf bool
 	if config.Global.DnsServer == "" {
 		switch runtime.GOOS {
 		case "windows":
@@ -279,9 +323,8 @@ func main() {
 			}
 		default:
 			if data, err := os.ReadFile("/etc/resolv.conf"); err == nil {
-				if m := regexp.MustCompile(`(^|\n)\s*nameserver\s+(\S+)`).FindAllStringSubmatch(string(data), -1); len(m) != 0 {
-					config.Global.DnsServer = m[0][2]
-				}
+				config.Global.DnsServer = resolvConfNameserver(data)
+				resolvConf = config.Global.DnsServer != ""
 			}
 		}
 		if config.Global.DnsServer == "" {
@@ -292,6 +335,9 @@ func main() {
 	dnsResolver, err := dnsResolverPool.Get(config.Global.DnsServer, cmp.Or(first(time.ParseDuration(config.Global.DnsCacheDuration)), 600*time.Second))
 	if err != nil {
 		log.Fatal().Err(err).Str("dns_server", config.Global.DnsServer).Msg("NewConfig() error")
+	}
+	if resolvConf {
+		dnsResolver.Client.Dialer = &dnsResolvConfDialer{logger: dnsResolver.Logger}
 	}
 
 	// geo resolver
@@ -1291,6 +1337,21 @@ func main() {
 	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(shutdown)
+	// A log pipe whose reader is gone (a force quit UI) must not kill liner
+	// before it removes its routes. Notify would also catch child stdin pipes.
+	signal.Ignore(syscall.SIGPIPE)
+	if os.Getenv("LINER_UI_NOTIFY") == "1" {
+		// The UI holds the only write end of stdin, so EOF means the UI is
+		// gone, even after a force quit. Stop as if it had sent SIGTERM.
+		go func() {
+			io.Copy(io.Discard, os.Stdin)
+			log.Warn().Msg("liner ui stdin closed, stopping")
+			select {
+			case shutdown <- syscall.SIGTERM:
+			default:
+			}
+		}()
+	}
 	stopping := make(chan os.Signal, 1)
 	go func() {
 		select {
@@ -1300,25 +1361,23 @@ func main() {
 		case <-ctx.Done():
 		}
 	}()
-	var fenceOwner *os.File
+
+	stop := func() {
+		exit()
+		if protected && <-stopping != syscall.SIGHUP {
+			if err := tunFence("release"); err != nil {
+				log.Error().Err(err).Msg("release tun fence failed")
+			}
+		}
+	}
 
 	// tun handler
 	for _, tunConfig := range config.Tun {
 		if tunConfig.Enabled != nil && !*tunConfig.Enabled {
 			continue
 		}
-		if tunConfig.Killswitch {
-			if fenceOwner != nil {
-				log.Fatal().Msg("only one tun can own the kill switch")
-			}
-			fenceOwner, err = lockTunFence()
-			if err != nil {
-				log.Fatal().Err(err).Msg("acquire tun fence failed")
-			}
-			defer fenceOwner.Close()
-		}
 		if ctx.Err() != nil {
-			exit()
+			stop()
 			return
 		}
 		tunResolver := dnsResolver
@@ -1358,7 +1417,7 @@ func main() {
 
 		if err = h.Load(ctx); err != nil {
 			if ctx.Err() != nil {
-				exit()
+				stop()
 				return
 			}
 			log.Error().Err(err).Str("tun_name", tunConfig.Name).Msg("tun handler load error")
@@ -1379,6 +1438,10 @@ func main() {
 			<-done
 			return err
 		}
+	}
+
+	if os.Getenv("LINER_UI_NOTIFY") == "1" {
+		println("liner listeners ready")
 	}
 
 	for _, job := range config.Cron {
@@ -1420,11 +1483,5 @@ func main() {
 	}
 
 	<-ctx.Done()
-
-	exit()
-	if fenceOwner != nil && <-stopping != syscall.SIGHUP {
-		if err := tunFence("release"); err != nil {
-			log.Error().Err(err).Msg("release tun fence failed")
-		}
-	}
+	stop()
 }

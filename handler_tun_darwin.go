@@ -3,11 +3,13 @@
 package main
 
 import (
+	"net/netip"
 	"os"
 	"sync"
 	"syscall"
 	"unsafe"
 
+	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
 	"golang.zx2c4.com/wireguard/tun"
 )
@@ -176,4 +178,44 @@ func (d *tunBatchDevice) Write(bufs [][]byte, offset int) (int, error) {
 		sent += n
 	}
 	return sent, nil
+}
+
+func darwinDefaultRoute(m *route.RouteMessage) bool {
+	if m.Flags&(unix.RTF_IFSCOPE|unix.RTF_HOST) != 0 || len(m.Addrs) <= unix.RTAX_NETMASK {
+		return false
+	}
+	for _, i := range []int{unix.RTAX_DST, unix.RTAX_NETMASK} {
+		switch a := m.Addrs[i].(type) {
+		case *route.Inet4Addr:
+			if a.IP != [4]byte{} {
+				return false
+			}
+		case *route.Inet6Addr:
+			if a.IP != [16]byte{} {
+				return false
+			}
+		default:
+			if i == unix.RTAX_DST {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// A bypass host may still select the old source IP. Read the kernel's
+// unscoped default independently, including when no host has resolved yet.
+func tunDefaultGateway() (netip.Addr, int) {
+	b, err := route.FetchRIB(unix.AF_INET, unix.NET_RT_FLAGS, unix.RTF_GATEWAY)
+	if err == nil {
+		msgs, _ := route.ParseRIB(unix.NET_RT_FLAGS, b)
+		for _, msg := range msgs {
+			if m, ok := msg.(*route.RouteMessage); ok && darwinDefaultRoute(m) {
+				if gw, ok := m.Addrs[unix.RTAX_GATEWAY].(*route.Inet4Addr); ok {
+					return netip.AddrFrom4(gw.IP), m.Index
+				}
+			}
+		}
+	}
+	return netip.Addr{}, 0
 }

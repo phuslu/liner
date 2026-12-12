@@ -325,7 +325,12 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	}
 
 	run := func(command string, args ...string) (string, error) {
-		data, err := exec.Command(command, args...).CombinedOutput()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		data, err := exec.CommandContext(ctx, command, args...).CombinedOutput()
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		msg := strings.TrimSpace(string(data))
 		// route(8) exits 0 even when the routing socket refuses the request.
 		if err == nil && command == "route" && strings.Contains(msg, "writing to routing socket") {
@@ -333,6 +338,21 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		}
 		return msg, err
 	}
+	// A later call re-pins the routes that follow the physical network. The tun
+	// address and the routes into the tun are already in place then and must
+	// stay untouched, so traffic never falls back to the physical interface.
+	reconf := false
+	if ifi, err := net.InterfaceByName(name); err == nil {
+		addrs, _ := ifi.Addrs()
+		reconf = slices.ContainsFunc(addrs, func(a net.Addr) bool {
+			ipnet, ok := a.(*net.IPNet)
+			return ok && ipnet.IP.Equal(net.IP(addressPrefix.Addr().AsSlice()))
+		})
+	}
+	return darwinConfigureTunInterface(name, addressPrefix, routePrefixes, bypassPrefixes, reconf, run)
+}
+
+func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes, bypassPrefixes []netip.Prefix, reconf bool, run func(string, ...string) (string, error)) (func(), error) {
 	routeProbeAddr := func(prefix netip.Prefix) netip.Addr {
 		addr := prefix.Addr()
 		if addr.Is6() && prefix.Bits() < addr.BitLen() {
@@ -548,17 +568,6 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		}
 	}()
 
-	// A later call re-pins the routes that follow the physical network. The tun
-	// address and the routes into the tun are already in place then and must
-	// stay untouched, so traffic never falls back to the physical interface.
-	reconf := false
-	if ifi, err := net.InterfaceByName(name); err == nil {
-		addrs, _ := ifi.Addrs()
-		reconf = slices.ContainsFunc(addrs, func(a net.Addr) bool {
-			ipnet, ok := a.(*net.IPNet)
-			return ok && ipnet.IP.Equal(net.IP(addressPrefix.Addr().AsSlice()))
-		})
-	}
 	var args []string
 	if !reconf {
 		mask := net.IP(net.CIDRMask(addressPrefix.Bits(), 32)).String()
@@ -620,6 +629,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		gateway, iface string
 		err            error
 		done           bool
+		missing        bool
 	}
 	lookupDefault := func(inet6 bool) (string, string, error) {
 		p := &physical[btoi(inet6)]
@@ -628,6 +638,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			gateway, iface, msg, err := routeGet(inet6, "default")
 			switch {
 			case err != nil:
+				p.missing = strings.Contains(msg, "not in table")
 				p.err = fmt.Errorf("route -n get default: %w: %s", err, msg)
 			case iface == "" || iface == name:
 				p.err = fmt.Errorf("route -n get default: no physical default route: %s", msg)
@@ -695,6 +706,14 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 				log.Warn().Err(err).Str("tun_name", name).Str("tun_route", prefix.String()).Str("output", msg).Msg("skip tun ipv6 bypass route")
 				continue
 			}
+			// DHCP may not have installed a default yet. Capture traffic now;
+			// the egress watch pins these hosts once the gateway appears.
+			if !reconf && len(routes) != 0 && strings.Contains(msg, "not in table") {
+				lookupDefault(false)
+				if physical[0].missing {
+					continue
+				}
+			}
 			return nil, fmt.Errorf("set tun bypass route: route -n get %s: %w: %s", probeAddr, err, msg)
 		}
 		args = append([]string{"-n", "add"}, dst...)
@@ -745,7 +764,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		if !reconf {
 			delargs := append([]string(nil), args...)
 			delargs[1] = "delete"
-			exec.Command("route", delargs...).Run()
+			run("route", delargs...)
 			// Older builds added ifscoped copies; remove them to keep split defaults single.
 			if err := deleteScopedRoute(route, name); err != nil {
 				return nil, fmt.Errorf("delete old tun ifscoped route %s on %s: %w", route, name, err)
@@ -759,8 +778,9 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			if !reconf {
 				continue
 			}
-			// Still in place from the first call. A failed re-pin must not remove
-			// it, so it only joins the cleanup list once this call succeeds.
+		}
+		// Even a repaired /1 must survive a later failure in this re-pin.
+		if reconf {
 			keptRoutes = append(keptRoutes, tunRoute{route, false})
 		} else {
 			addedRoutes = append(addedRoutes, tunRoute{route, false})

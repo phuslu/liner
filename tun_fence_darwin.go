@@ -35,6 +35,10 @@ func tunFence(device string) error {
 		}
 		return string(out), nil
 	}
+	return darwinTunFence(device, run)
+}
+
+func darwinTunFence(device string, run func(string, ...string) (string, error)) error {
 	const anchor = "com.apple/liner"
 	if device == "release" {
 		_, err := run("", "-a", anchor, "-F", "rules")
@@ -49,17 +53,17 @@ pass out quick inet6 proto icmp6 icmp6-type { 133, 135, 136 } no state
 		if _, err := strconv.ParseUint(strings.TrimPrefix(device, "utun"), 10, 32); !strings.HasPrefix(device, "utun") || err != nil {
 			return fmt.Errorf("invalid utun device %q", device)
 		}
-		mainRules, err := run("", "-sr")
-		if err != nil {
-			return err
-		}
-		if !strings.Contains(mainRules, "anchor \"com.apple/*\"") {
-			return fmt.Errorf("pf missing com.apple/* anchor")
-		}
 		rules += "pass out quick on " + device + " all no state\npass out quick proto { tcp udp } from any to any user root no state\n"
 	}
-	if _, err := run(rules+"block drop out quick all\n", "-a", anchor, "-f", "-"); err != nil || device == "" {
+	if _, err := run(rules+"block drop out quick all\n", "-a", anchor, "-f", "-"); err != nil {
 		return err
+	}
+	mainRules, err := run("", "-sr")
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(mainRules, "anchor \"com.apple/*\"") {
+		return fmt.Errorf("pf missing com.apple/* anchor")
 	}
 	info, err := run("", "-s", "info")
 	if err == nil && !strings.Contains(info, "Status: Enabled") {

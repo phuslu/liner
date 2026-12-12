@@ -18,7 +18,8 @@
 
 static const NSUInteger ConsoleMaxLength = 2000000;
 static const NSUInteger ConsoleTrimExtra = 100000;
-static const NSTimeInterval ChildStopTimeout = 5.0;
+static NSString *const LogToFileKey = @"LogToFile";
+static const NSTimeInterval ChildStopTimeout = 10.0;
 static const CGFloat ConsoleBorderWidth = 3.0;
 
 static int HasArgument(int argc, const char *argv[], const char *name) {
@@ -260,6 +261,7 @@ static NSString *TrimSpaces(NSString *value) {
 @property(nonatomic, strong) NSWindow *consoleWindow;
 @property(nonatomic, strong) NSTextView *consoleView;
 @property(nonatomic, strong) NSTask *childProcess;
+@property(nonatomic, strong) NSFileHandle *childStdin;
 @property(nonatomic) AuthorizationRef authorization;
 @property(nonatomic, strong) NSMutableSet<NSNumber *> *expectedTerminationPIDs;
 @property(nonatomic) BOOL terminatingFromSignal;
@@ -274,6 +276,7 @@ static NSString *TrimSpaces(NSString *value) {
 @property(nonatomic, copy) NSString *selectedProfile;
 @property(nonatomic, strong) NSMenuItem *preferencesItem;
 @property(nonatomic, strong) NSMenuItem *idleDisplaySleepItem;
+@property(nonatomic, strong) NSMenuItem *logToFileItem;
 @property(nonatomic, strong) NSMenuItem *startStopItem;
 @property(nonatomic, strong) id idleDisplaySleepActivity;
 @property(nonatomic, copy) NSString *sudoAskpassPath;
@@ -316,7 +319,7 @@ static NSString *TrimSpaces(NSString *value) {
     [self setupStatusItem];
     [self setupConsoleWindow];
     [self installSignalHandlers];
-    if (![self startFromArguments:NSProcessInfo.processInfo.arguments]) {
+    if (![self handleStartupArguments:NSProcessInfo.processInfo.arguments]) {
         [self showConsole:nil];
     }
 }
@@ -365,7 +368,7 @@ static NSString *TrimSpaces(NSString *value) {
     return [NSURL fileURLWithPath:path].URLByDeletingLastPathComponent;
 }
 
-- (BOOL)startFromArguments:(NSArray<NSString *> *)arguments {
+- (BOOL)handleStartupArguments:(NSArray<NSString *> *)arguments {
     BOOL autoStart = NO;
     NSString *profile = nil;
     for (NSUInteger i = 1; i < arguments.count; i++) {
@@ -393,7 +396,7 @@ static NSString *TrimSpaces(NSString *value) {
         [self applyProfile:profile];
     } else if (!autoStart || self.profiles.count == 0) {
         [self showStartupPrompt];
-        return NO;
+        return self.profiles.count > 0;
     }
     return [self startChild];
 }
@@ -487,6 +490,9 @@ static NSString *TrimSpaces(NSString *value) {
     [menu addItem:self.preferencesItem];
     self.idleDisplaySleepItem = [self makeItem:@"Prevent Display Sleep" action:@selector(toggleIdleDisplaySleep:) symbol:@"display"];
     [menu addItem:self.idleDisplaySleepItem];
+    self.logToFileItem = [self makeItem:@"Log to File" action:@selector(toggleLogToFile:) symbol:@"doc.text"];
+    self.logToFileItem.state = [NSUserDefaults.standardUserDefaults boolForKey:LogToFileKey] ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:self.logToFileItem];
     [menu addItem:NSMenuItem.separatorItem];
 
     self.startStopItem = [self makeItem:@"Start" action:@selector(startChildAction:) symbol:@"play.circle"];
@@ -1158,8 +1164,12 @@ static NSString *TrimSpaces(NSString *value) {
 }
 
 - (BOOL)startChild {
+    return [self startChildRestarting:NO];
+}
+
+- (BOOL)startChildRestarting:(BOOL)restart {
     [self appendToConsole:[NSString stringWithFormat:@"Working directory: %@\n", self.workDir] color:self.ansiColors[7]];
-    if ([self isChildRunning]) {
+    if (!restart && [self isChildRunning]) {
         [self appendToConsole:[NSString stringWithFormat:@"%@ is already running.\n", self.childBin] color:self.ansiColors[3]];
         [self updateProcessMenuState];
         [self updateProxyMenuState];
@@ -1191,7 +1201,13 @@ static NSString *TrimSpaces(NSString *value) {
     }
 
     NSMutableDictionary *environment = [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
-    environment[@"LINER_LOG_TO_STDERR"] = @"1";
+    BOOL logToFile = [NSUserDefaults.standardUserDefaults boolForKey:LogToFileKey];
+    if (logToFile) {
+        [environment removeObjectForKey:@"LINER_LOG_TO_STDERR"];
+    } else {
+        environment[@"LINER_LOG_TO_STDERR"] = @"1";
+    }
+    environment[@"LINER_UI_NOTIFY"] = @"1";
 
     BOOL requiresAdmin = [self profileRequiresTunAdmin:configFile];
     if (requiresAdmin && ![self sudoCredentialsAvailable:environment]) {
@@ -1215,24 +1231,50 @@ static NSString *TrimSpaces(NSString *value) {
         }
     }
 
+    // Keep the old TUN alive throughout the authorization prompt.
+    if (restart) {
+        // Older binaries ignore --check-config. --version keeps them from starting a second server.
+        NSDictionary *check = [self runSync:command.executable arguments:@[@"--version", @"--check-config", configFile] environment:environment captureStderr:NO error:nil];
+        if (!check || [check[@"status"] intValue] != 0) {
+            [self appendToConsole:@"Profile check failed. Keeping the current process.\n" color:self.ansiColors[1]];
+            return NO;
+        }
+        if (![self stopChildWithSignal:SIGHUP]) {
+            [self appendToConsole:[NSString stringWithFormat:@"Restart aborted: %@ is still running.\n", self.childBin] color:self.ansiColors[1]];
+            return NO;
+        }
+        self.consoleView.string = @"";
+    }
+
     if (requiresAdmin) {
         [self appendToConsole:[NSString stringWithFormat:@"Starting with sudo: %@ %@\n", command.display, configFile] color:self.ansiColors[2]];
     } else {
         [self appendToConsole:[NSString stringWithFormat:@"Starting: %@ %@\n", command.display, configFile] color:self.ansiColors[2]];
     }
+    if (logToFile) {
+        // main.go names the files after the config, next to the executable unless global.log_dir is set.
+        NSString *logFile = [[command.executable stringByDeletingLastPathComponent] stringByAppendingPathComponent:[configFile.stringByDeletingPathExtension stringByAppendingPathExtension:@"log"]];
+        [self appendToConsole:[NSString stringWithFormat:@"Logging to %@ (or global.log_dir); this window stays quiet.\n", logFile] color:self.ansiColors[3]];
+    }
 
     NSTask *task = [NSTask new];
     NSPipe *stdoutPipe = [NSPipe pipe];
     NSPipe *stderrPipe = [NSPipe pipe];
+    // liner stops cleanly on EOF here, so its routes go away even when this
+    // app is force quit: only this process holds the write end.
+    NSPipe *stdinPipe = [NSPipe pipe];
     task.currentDirectoryPath = self.workDir;
     task.environment = environment;
-    task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    task.standardInput = stdinPipe;
     task.standardOutput = stdoutPipe;
     task.standardError = stderrPipe;
 
     if (requiresAdmin) {
         task.launchPath = @"/usr/bin/sudo";
-        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[@"-n", @"--", @"/usr/bin/env", @"LINER_LOG_TO_STDERR=1", command.executable]];
+        NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[@"-n", @"--", @"/usr/bin/env", @"LINER_UI_NOTIFY=1", command.executable]];
+        if (!logToFile) {
+            [args insertObject:@"LINER_LOG_TO_STDERR=1" atIndex:3];
+        }
         [args addObjectsFromArray:command.arguments];
         [args addObject:configFile];
         task.arguments = args;
@@ -1241,8 +1283,8 @@ static NSString *TrimSpaces(NSString *value) {
         task.arguments = [command.arguments arrayByAddingObject:configFile];
     }
 
-    [self startReading:stdoutPipe];
-    [self startReading:stderrPipe];
+    [self startReading:stdoutPipe task:task];
+    [self startReading:stderrPipe task:task];
     __weak typeof(self) weakSelf = self;
     task.terminationHandler = ^(NSTask *finishedTask) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1262,6 +1304,8 @@ static NSString *TrimSpaces(NSString *value) {
         [self updateProcessMenuState];
         return NO;
     }
+    [self closeChildStdin];
+    self.childStdin = stdinPipe.fileHandleForWriting;
 
     [self updateProcessMenuState];
     [self updateProxyMenuState];
@@ -1438,17 +1482,42 @@ static NSString *TrimSpaces(NSString *value) {
     }
 }
 
-- (void)startReading:(NSPipe *)pipe {
+- (void)startReading:(NSPipe *)pipe task:(NSTask *)task {
+    __weak NSTask *source = task;
     NSFileHandle *handle = pipe.fileHandleForReading;
     __weak typeof(self) weakSelf = self;
+    // The reader never waits for the main thread: output is coalesced into one
+    // pending flush and the backlog is capped, so a log burst cannot queue up
+    // minutes of main-thread work and freeze the menu.
+    NSMutableString *pending = [NSMutableString string];
+    __block BOOL scheduled = NO;
     handle.readabilityHandler = ^(NSFileHandle *readHandle) {
         NSData *data = readHandle.availableData;
         if (data.length == 0) {
             readHandle.readabilityHandler = nil;
             return;
         }
-        NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding] ?: @"";
+        NSString *chunk = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding] ?: @"";
+        @synchronized (pending) {
+            [pending appendString:chunk];
+            if (pending.length > ConsoleMaxLength) {
+                [pending deleteCharactersInRange:NSMakeRange(0, pending.length - ConsoleMaxLength)];
+            }
+            if (scheduled) {
+                return;
+            }
+            scheduled = YES;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *text;
+            @synchronized (pending) {
+                text = [pending copy];
+                [pending setString:@""];
+                scheduled = NO;
+            }
+            if (source.isRunning && weakSelf.childProcess == source && [text containsString:@"liner listeners ready\n"]) {
+                [weakSelf sendNotificationWithTitle:weakSelf.appTitle body:@"Listeners ready."];
+            }
             [weakSelf handleIncoming:text];
         });
     };
@@ -1499,6 +1568,8 @@ static NSString *TrimSpaces(NSString *value) {
         }
         if (task.isRunning) {
             [self appendToConsole:[NSString stringWithFormat:@"%@ did not exit after %ds; killing it.\n", self.childBin, (int)ChildStopTimeout] color:self.ansiColors[3]];
+            // SIGKILL reaches sudo only; EOF still stops liner behind it.
+            [self closeChildStdin];
             kill(task.processIdentifier, SIGKILL);
             NSDate *killDeadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
             while (task.isRunning && [killDeadline timeIntervalSinceNow] > 0) {
@@ -1516,12 +1587,18 @@ static NSString *TrimSpaces(NSString *value) {
     return stopped;
 }
 
+- (void)closeChildStdin {
+    [self.childStdin closeAndReturnError:nil];
+    self.childStdin = nil;
+}
+
 - (void)childDidTerminate:(NSTask *)task {
     NSNumber *pid = @(task.processIdentifier);
     BOOL expected = [self.expectedTerminationPIDs containsObject:pid];
     [self.expectedTerminationPIDs removeObject:pid];
     if (self.childProcess == task) {
         self.childProcess = nil;
+        [self closeChildStdin];
     }
     [self updateProcessMenuState];
     [self updateProxyMenuState];
@@ -1568,43 +1645,53 @@ static NSString *TrimSpaces(NSString *value) {
         [line deleteCharactersInRange:NSMakeRange(esc.location, NSMaxRange(bell) - esc.location)];
     }
 
-    NSUInteger index = 0;
-    NSMutableString *pending = [NSMutableString string];
+    // One attributed string per batch: a single append, trim and scroll.
+    NSMutableAttributedString *out = [NSMutableAttributedString new];
+    NSUInteger index = 0, start = 0;
     while (index < line.length) {
         if ([line characterAtIndex:index] == 0x1b && index + 1 < line.length && [line characterAtIndex:index + 1] == '[') {
             NSUInteger codeStart = index + 2;
             NSRange searchRange = NSMakeRange(codeStart, line.length - codeStart);
             NSRange m = [line rangeOfString:@"m" options:0 range:searchRange];
             if (m.location != NSNotFound) {
-                if (pending.length) {
-                    [self appendToConsole:pending color:self.currentColor];
-                    [pending setString:@""];
+                if (index > start) {
+                    [out appendAttributedString:[self consoleText:[line substringWithRange:NSMakeRange(start, index - start)] color:self.currentColor]];
                 }
                 [self applyANSICodes:[line substringWithRange:NSMakeRange(codeStart, m.location - codeStart)]];
-                index = NSMaxRange(m);
+                index = start = NSMaxRange(m);
                 continue;
             }
         }
-        [pending appendFormat:@"%C", [line characterAtIndex:index]];
         index++;
     }
-    if (pending.length) {
-        [self appendToConsole:pending color:self.currentColor];
+    if (index > start) {
+        [out appendAttributedString:[self consoleText:[line substringWithRange:NSMakeRange(start, index - start)] color:self.currentColor]];
     }
+    [self appendAttributedToConsole:out];
+}
+
+- (NSAttributedString *)consoleText:(NSString *)text color:(NSColor *)color {
+    return [[NSAttributedString alloc] initWithString:text attributes:@{NSForegroundColorAttributeName: color, NSFontAttributeName: self.consoleFont}];
 }
 
 - (void)appendToConsole:(NSString *)text color:(NSColor *)color {
-    if (!self.consoleView.textStorage) {
+    [self appendAttributedToConsole:[self consoleText:text color:color]];
+}
+
+- (void)appendAttributedToConsole:(NSAttributedString *)text {
+    NSTextStorage *storage = self.consoleView.textStorage;
+    if (!storage || !text.length) {
         return;
     }
     NSRect visible = self.consoleView.visibleRect;
     NSRect bounds = self.consoleView.bounds;
     BOOL shouldScroll = NSMaxY(visible) >= NSMaxY(bounds) - 20.0;
-    NSDictionary *attrs = @{NSForegroundColorAttributeName: color, NSFontAttributeName: self.consoleFont};
-    [self.consoleView.textStorage appendAttributedString:[[NSAttributedString alloc] initWithString:text attributes:attrs]];
+    [storage beginEditing];
+    [storage appendAttributedString:text];
     [self trimConsoleIfNeeded];
+    [storage endEditing];
     if (shouldScroll) {
-        [self.consoleView scrollRangeToVisible:NSMakeRange(self.consoleView.textStorage.length, 0)];
+        [self.consoleView scrollRangeToVisible:NSMakeRange(storage.length, 0)];
     }
 }
 
@@ -1676,6 +1763,15 @@ static NSString *TrimSpaces(NSString *value) {
     [self updateIdleDisplaySleepMenuState];
 }
 
+// Log to File starts liner without LINER_LOG_TO_STDERR, so liner writes its own
+// rotated log files and keeps them even when this window cannot keep up.
+- (void)toggleLogToFile:(id)sender {
+    BOOL enabled = ![NSUserDefaults.standardUserDefaults boolForKey:LogToFileKey];
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:LogToFileKey];
+    self.logToFileItem.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    [self appendToConsole:enabled ? @"Log to file enabled. Restart liner to apply.\n" : @"Log to file disabled. Restart liner to apply.\n" color:self.ansiColors[3]];
+}
+
 - (void)updateIdleDisplaySleepMenuState {
     self.idleDisplaySleepItem.state = self.idleDisplaySleepActivity ? NSControlStateValueOn : NSControlStateValueOff;
 }
@@ -1734,14 +1830,7 @@ static NSString *TrimSpaces(NSString *value) {
 
 - (void)reload:(id)sender {
     [self showConsole:sender];
-    if (![self stopChildWithSignal:SIGHUP]) {
-        [self appendToConsole:[NSString stringWithFormat:@"Restart aborted: %@ is still running.\n", self.childBin] color:self.ansiColors[1]];
-        return;
-    }
-    self.consoleView.string = @"";
-    if ([self startChild]) {
-        [self sendNotificationWithTitle:self.appTitle body:@"Restarted."];
-    } else {
+    if (![self startChildRestarting:YES]) {
         [self showConsole:nil];
         [self sendNotificationWithTitle:self.appTitle body:@"Restart failed. Check the activity log."];
     }
@@ -1749,9 +1838,7 @@ static NSString *TrimSpaces(NSString *value) {
 
 - (void)startChildAction:(id)sender {
     [self showConsole:sender];
-    if ([self startChild]) {
-        [self sendNotificationWithTitle:self.appTitle body:@"Started."];
-    } else {
+    if (![self startChild]) {
         [self showConsole:nil];
         [self sendNotificationWithTitle:self.appTitle body:@"Failed to start. Check the activity log."];
     }

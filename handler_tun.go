@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"text/template"
 	"time"
 
@@ -89,13 +90,20 @@ type TunHandler struct {
 	// The routes that carry the handler's own upstream connections name the
 	// physical gateway they were created with. watchEgress probes egressAddr
 	// and re-pins them when the network changes; mu guards cleanup against it.
-	mu          sync.Mutex
-	local       atomic.Pointer[LocalDialer]
-	routes      []netip.Prefix
-	bypass      []netip.Prefix
-	egressAddr  netip.Addr
-	egressIP    netip.Addr
-	retryBypass func(context.Context) bool
+	mu           sync.Mutex
+	local        atomic.Pointer[LocalDialer]
+	routes       []netip.Prefix
+	bypass       []netip.Prefix
+	egressAddr   netip.Addr
+	egressIP     netip.Addr
+	gateway      netip.Addr
+	gatewayIndex int
+	retryBypass  func(context.Context) bool
+	probe        chan struct{}
+	// After a short drop the pinned routes can stay unusable while address,
+	// gateway and interface all look unchanged; a dial that fails before any
+	// packet leaves is the only sign, so it asks watchEgress for a re-pin.
+	dialFailed atomic.Int64
 
 	dialer         *template.Template
 	processDialers []tunProcessDialer
@@ -127,6 +135,16 @@ type tunDomainDialer struct {
 	preferIPv6  bool
 }
 
+func (tc *TunConfig) checkKillswitch() error {
+	if tc.Killswitch && !slices.ContainsFunc(tc.Routes, func(route string) bool {
+		route = strings.TrimSpace(route)
+		return route == "0.0.0.0/0" || route == "::/0"
+	}) {
+		return errors.New("tun killswitch requires a default route")
+	}
+	return nil
+}
+
 func (h *TunHandler) Load(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -134,11 +152,8 @@ func (h *TunHandler) Load(ctx context.Context) error {
 
 	var loaded bool
 	var err error
-	if h.Config.Killswitch && !slices.ContainsFunc(h.Config.Routes, func(route string) bool {
-		route = strings.TrimSpace(route)
-		return route == "0.0.0.0/0" || route == "::/0"
-	}) {
-		return errors.New("tun killswitch requires a default route")
+	if err := h.Config.checkKillswitch(); err != nil {
+		return err
 	}
 	if target := h.Config.CaptivePortalProbeURL; target != "" {
 		u, err := url.Parse(target)
@@ -225,19 +240,6 @@ func (h *TunHandler) Load(ctx context.Context) error {
 	h.device = tunNewBatchDevice(h.device)
 	if h.name, err = h.device.Name(); err != nil {
 		h.name = cmp.Or(h.Config.Name, "tun")
-	}
-	if h.Config.Killswitch {
-		if err := tunFence(h.name); err != nil {
-			h.device.Close()
-			return err
-		}
-		defer func() {
-			if !loaded {
-				if err := tunFence(""); err != nil {
-					log.Error().Err(err).Str("tun_name", h.name).Msg("lock tun fence failed")
-				}
-			}
-		}()
 	}
 	if mtu, err := h.device.MTU(); err == nil && mtu > 0 {
 		h.mtu.Store(int64(mtu))
@@ -350,6 +352,7 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		// TUN source address. Keep it as a high-metric /0 so normal routing wins.
 		addRoutePrefix(netip.PrefixFrom(netip.AddrFrom4([4]byte{}), 0))
 	}
+	var tcpDNS []*dnsTCPDialer
 	// has default route
 	if slices.ContainsFunc(h.Config.Routes, isDefaultRoute) {
 		if h.Config.DisableIpv6 {
@@ -386,11 +389,14 @@ func (h *TunHandler) Load(ctx context.Context) error {
 			}
 		}
 		resolvers := []*DnsResolver{h.DnsResolver}
-		if h.LocalDialer != nil {
+		if h.LocalDialer != nil && h.LocalDialer.DnsResolver != h.DnsResolver {
 			resolvers = append(resolvers, h.LocalDialer.DnsResolver)
 		}
 		for _, resolver := range resolvers {
 			if resolver != nil && resolver.Client != nil {
+				if d, ok := resolver.Client.Dialer.(*dnsTCPDialer); ok && !slices.Contains(tcpDNS, d) {
+					tcpDNS = append(tcpDNS, d)
+				}
 				if err := addBypassPrefix(resolver.Client.Addr, true); err != nil {
 					return fmt.Errorf("parse tun bypass route %q: %w", resolver.Client.Addr, err)
 				}
@@ -398,6 +404,15 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		}
 	}
 
+	// Publish the exact bootstrap address only after its bypass is installed.
+	pendingDNS := make(map[*dnsTCPDialer]netip.Addr)
+	publishDNS := func() {
+		for d, ip := range pendingDNS {
+			d.pool.Store(d.newPool(ip))
+		}
+		clear(pendingDNS)
+	}
+	h.gateway, h.gatewayIndex = tunDefaultGateway()
 	var cleanup func()
 	defer func() {
 		if !loaded && cleanup != nil {
@@ -447,7 +462,94 @@ func (h *TunHandler) Load(ctx context.Context) error {
 				return nil, err
 			}
 		}
+		if name.system {
+			for _, d := range tcpDNS {
+				if d.host != name.host {
+					continue
+				}
+				for _, ip := range ips {
+					if ip = ip.Unmap(); ip.Is4() || d.network != "tcp4" {
+						pendingDNS[d] = ip
+						break
+					}
+				}
+				if !pendingDNS[d].IsValid() {
+					return &net.DNSError{Name: name.host, Err: "no usable address"}, nil
+				}
+			}
+		}
 		return nil, nil
+	}
+	// Only darwin pins a bypass route per dns server address.
+	var watchedDNS []*dnsTCPDialer
+	if runtime.GOOS == "darwin" {
+		for _, d := range tcpDNS {
+			if _, err := netip.ParseAddr(d.host); err != nil {
+				watchedDNS = append(watchedDNS, d)
+			}
+		}
+	}
+	for _, d := range tcpDNS {
+		d.tun.Store(true)
+	}
+	retries, resolves := 0, 0
+	// retryBypass runs on the egress watch. It also looks a failing dns
+	// server host up again, since a captive portal may have answered the
+	// first lookup; the new address is used once its bypass route is in.
+	retryBypass := func(ctx context.Context) bool {
+		for _, d := range watchedDNS {
+			if d.fails.Load() >= 3 && !slices.Contains(bypassNames, bypassName{d.host, true}) {
+				resolves++
+				e := log.Debug()
+				switch {
+				case resolves == 1:
+					e = log.Warn()
+				case resolves%10 == 0:
+					e = log.Info()
+				}
+				e.Str("tun_name", h.name).Str("dns_server", d.host).Int32("fails", d.fails.Load()).Int("attempt", resolves).Msg("tun dns server failing, resolving it again")
+				d.fails.Store(0)
+				d.pool.Store(&fastdns.TCPDialer{})
+				bypassNames = slices.Insert(bypassNames, 0, bypassName{d.host, true})
+			}
+		}
+		// Resolve bootstrap names before domains that need the resolver.
+		pending := bypassNames[:0]
+		for _, name := range bypassNames {
+			if ctx.Err() != nil || !name.system && len(pendingDNS) != 0 {
+				pending = append(pending, name)
+				continue
+			}
+			if retry, err := lookupBypass(ctx, name); retry != nil || err != nil {
+				pending = append(pending, name)
+				retries++
+				e := log.Debug()
+				switch {
+				case retries == 1:
+					e = log.Warn()
+				case retries%10 == 0:
+					e = log.Info()
+				}
+				e.Err(cmp.Or(err, retry)).Str("tun_name", h.name).Str("tun_host", name.host).Bool("tun_system_dns", name.system).Int("attempt", retries).Msg("tun bypass host lookup failed, retrying")
+			}
+		}
+		bypassNames = pending
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.ctx.Err() != nil {
+			return false
+		}
+		if len(h.bypass) != len(bypassPrefixes) {
+			cleanup, err := ConfigureTunInterface(h.name, h.address, h.routes, cmp.Or(h.Config.RouteMetric, 32767), bypassPrefixes)
+			if err != nil {
+				log.Warn().Err(err).Str("tun_name", h.name).Msg("refresh tun bypass routes failed")
+				return false
+			}
+			h.cleanup = cleanup
+			h.bypass = slices.Clone(bypassPrefixes)
+		}
+		publishDNS()
+		return len(bypassNames) == 0 && len(watchedDNS) == 0
 	}
 	for attempt := 1; len(bypassNames) > 0; attempt++ {
 		var lastErr error
@@ -455,6 +557,12 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		var failed [2]bool
 		pending := make([]bypassName, 0, len(bypassNames))
 		for _, name := range bypassNames {
+			// A locked PF fence permits no upstream traffic during setup.
+			// Defer DNS until Serve, when the capture routes are in place.
+			if h.Config.Killswitch && runtime.GOOS == "darwin" {
+				pending = append(pending, name)
+				continue
+			}
 			// One failure says enough about a resolver for this round.
 			if failed[btoi(name.system)] {
 				pending = append(pending, name)
@@ -479,14 +587,16 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		e := log.Debug()
-		switch {
-		case attempt == 1:
-			e = log.Warn()
-		case attempt%6 == 0:
-			e = log.Info()
+		if lastErr != nil {
+			e := log.Debug()
+			switch {
+			case attempt == 1:
+				e = log.Warn()
+			case attempt%6 == 0:
+				e = log.Info()
+			}
+			e.Err(lastErr).Str("tun_name", h.name).Str("tun_host", lastHost).Str("dns_server", lastServer).Int("attempt", attempt).Msg("tun bypass host lookup failed")
 		}
-		e.Err(lastErr).Str("tun_name", h.name).Str("tun_host", lastHost).Str("dns_server", lastServer).Int("attempt", attempt).Msg("tun bypass host lookup failed")
 		if runtime.GOOS == "darwin" {
 			// The lookup may fail only because routes left by an earlier run still
 			// name a gone gateway, or because a captive portal black-holes DoH
@@ -498,30 +608,15 @@ func (h *TunHandler) Load(ctx context.Context) error {
 			if err := configure(); err != nil {
 				return err
 			}
-			h.retryBypass = func(ctx context.Context) bool {
-				pending := bypassNames[:0]
-				for _, name := range bypassNames {
-					if retry, err := lookupBypass(ctx, name); retry != nil || err != nil {
-						pending = append(pending, name)
-					}
+			for _, d := range tcpDNS {
+				if slices.Contains(bypassNames, bypassName{d.host, true}) {
+					d.pool.Store(&fastdns.TCPDialer{})
 				}
-				bypassNames = pending
-				h.mu.Lock()
-				defer h.mu.Unlock()
-				if ctx.Err() != nil || h.ctx.Err() != nil {
-					return false
-				}
-				if len(h.bypass) != len(bypassPrefixes) {
-					cleanup, err := ConfigureTunInterface(h.name, h.address, h.routes, cmp.Or(h.Config.RouteMetric, 32767), bypassPrefixes)
-					if err != nil {
-						log.Warn().Err(err).Str("tun_name", h.name).Msg("refresh tun bypass routes failed")
-						return false
-					}
-					h.cleanup = cleanup
-					h.bypass = slices.Clone(bypassPrefixes)
-				}
-				return len(bypassNames) == 0
 			}
+			slices.SortStableFunc(bypassNames, func(a, b bypassName) int {
+				return btoi(b.system) - btoi(a.system)
+			})
+			h.retryBypass = retryBypass
 			break
 		}
 		select {
@@ -533,7 +628,11 @@ func (h *TunHandler) Load(ctx context.Context) error {
 	if err := configure(); err != nil {
 		return err
 	}
+	if len(watchedDNS) != 0 {
+		h.retryBypass = retryBypass
+	}
 
+	publishDNS()
 	log.Info().Str("tun_name", h.name).Str("tun_address", addressPrefix.String()).Msg("wait tun address update")
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -694,6 +793,14 @@ func (h *TunHandler) Load(ctx context.Context) error {
 			log.Info().Str("tun_name", h.name).NetIPAddr("tun_local_ip", ip).Str("tun_local_interface", iface).Msg("tun bind local dialer")
 		}
 	}
+	if h.Config.Killswitch {
+		if err := tunFence(h.name); err != nil {
+			if lockErr := tunFence(""); lockErr != nil {
+				log.Error().Err(lockErr).Str("tun_name", h.name).Msg("lock tun fence failed")
+			}
+			return fmt.Errorf("enable tun fence: %w", err)
+		}
+	}
 	// Load's context bounds setup; returned streams live until Unload.
 	h.ctx, h.cancel = context.WithCancel(context.Background())
 	loaded = true
@@ -705,12 +812,12 @@ func (h *TunHandler) Unload() error {
 		if h.cancel != nil {
 			h.cancel()
 		}
-		h.mu.Lock()
 		if h.Config.Killswitch {
 			if err := tunFence(""); err != nil {
 				log.Error().Err(err).Str("tun_name", h.name).Msg("lock tun fence failed")
 			}
 		}
+		h.mu.Lock()
 		if h.cleanup != nil {
 			h.cleanup()
 		}
@@ -733,17 +840,70 @@ func (h *TunHandler) Unload() error {
 // left in place meanwhile, so traffic fails until the re-pin succeeds instead
 // of falling back to the physical interface.
 func (h *TunHandler) watchEgress(ctx context.Context) {
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	attempt := 0
+	repinned := time.Now().UnixNano()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
+		}
+		timer.Reset(3 * time.Second)
+		gateway, index := tunDefaultGateway()
+		changed := gateway != h.gateway || index != h.gatewayIndex
+		// Dials that started before the last re-pin may still fail after it;
+		// the 10s floor also keeps a dead destination from re-pinning forever.
+		if failed := h.dialFailed.Load(); attempt == 0 && !changed && failed > repinned+int64(10*time.Second) {
+			log.Warn().Str("tun_name", h.name).Time("tun_dial_failed", time.Unix(0, failed)).Msg("tun egress dial failed locally, repinning")
+			changed = true
+		}
+		addr := ""
+		if h.egressAddr.IsValid() {
+			addr = h.egressAddr.String()
+		} else if gateway.IsValid() {
+			addr = gateway.String()
+		}
+		if addr != "" && attempt == 0 && !changed {
+			ip, err := GetPreferedLocalIP(addr)
+			if err == nil && ip == h.egressIP {
+				_, err = GetNetInterfaceByLocalIP(ip)
+			}
+			if err != nil || ip != h.egressIP {
+				log.Warn().Err(err).Str("tun_name", h.name).Str("tun_egress_addr", addr).NetIPAddr("tun_local_ip", h.egressIP).NetIPAddr("tun_egress_ip", ip).Msg("tun egress route lost, repinning")
+				changed = true
+			}
+		}
+		if changed || attempt != 0 {
+			attempt++
+			ip, iface, err := h.repin(addr)
+			if err != nil {
+				e := log.Debug()
+				switch {
+				case attempt == 1:
+					e = log.Warn()
+				case attempt%10 == 0:
+					e = log.Info()
+				}
+				e.Err(err).Str("tun_name", h.name).Int("attempt", attempt).Msg("tun egress route repin failed, retrying")
+				continue
+			}
+			log.Info().Str("tun_name", h.name).NetIPAddr("tun_local_ip", ip).Str("tun_local_interface", iface).Int("attempt", attempt).Msg("tun egress route repinned")
+			h.gateway, h.gatewayIndex = gateway, index
+			attempt = 0
+			repinned = time.Now().UnixNano()
+			select {
+			case h.probe <- struct{}{}:
+			default:
+			}
 		}
 		if h.retryBypass != nil {
-			if h.retryBypass(ctx) {
+			// Bound the whole round, not each outstanding name.
+			lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			done := h.retryBypass(lookupCtx)
+			cancel()
+			if done {
 				h.retryBypass = nil
 			}
 			if !h.egressAddr.IsValid() {
@@ -755,36 +915,6 @@ func (h *TunHandler) watchEgress(ctx context.Context) {
 				}
 			}
 		}
-		if !h.egressAddr.IsValid() {
-			continue
-		}
-		addr := h.egressAddr.String()
-		if attempt == 0 {
-			// A udp connect sends nothing. It makes the kernel pick the route and
-			// the source address, the two steps a route to a gone gateway fails.
-			ip, err := GetPreferedLocalIP(addr)
-			if err == nil && ip == h.egressIP {
-				if _, err = GetNetInterfaceByLocalIP(ip); err == nil {
-					continue
-				}
-			}
-			log.Warn().Err(err).Str("tun_name", h.name).Str("tun_egress_addr", addr).NetIPAddr("tun_local_ip", h.egressIP).NetIPAddr("tun_egress_ip", ip).Msg("tun egress route lost, repinning")
-		}
-		attempt++
-		ip, iface, err := h.repin(addr)
-		if err != nil {
-			e := log.Debug()
-			switch {
-			case attempt == 1:
-				e = log.Warn()
-			case attempt%10 == 0:
-				e = log.Info()
-			}
-			e.Err(err).Str("tun_name", h.name).Int("attempt", attempt).Msg("tun egress route repin failed, retrying")
-			continue
-		}
-		log.Info().Str("tun_name", h.name).NetIPAddr("tun_local_ip", ip).Str("tun_local_interface", iface).Int("attempt", attempt).Msg("tun egress route repinned")
-		attempt = 0
 	}
 }
 
@@ -799,6 +929,10 @@ func (h *TunHandler) repin(addr string) (netip.Addr, string, error) {
 		return netip.Addr{}, "", err
 	}
 	h.cleanup = cleanup
+	if addr == "" {
+		h.closeIdleConnections()
+		return netip.Addr{}, "", nil
+	}
 	ip, iface, err := h.bindLocal(addr)
 	if err != nil {
 		return netip.Addr{}, "", err
@@ -860,12 +994,17 @@ func (h *TunHandler) closeIdleConnections() {
 		}
 	}
 	resolvers := []*DnsResolver{h.DnsResolver}
-	if h.LocalDialer != nil {
+	if h.LocalDialer != nil && h.LocalDialer.DnsResolver != h.DnsResolver {
 		resolvers = append(resolvers, h.LocalDialer.DnsResolver)
 	}
 	for _, resolver := range resolvers {
 		if resolver == nil || resolver.Client == nil {
 			continue
+		}
+		if d, ok := resolver.Client.Dialer.(*dnsTCPDialer); ok {
+			if pool := d.pool.Load(); pool != nil && pool.Addr != nil {
+				d.pool.CompareAndSwap(pool, d.newPool(pool.Addr.AddrPort().Addr().Unmap()))
+			}
 		}
 		if d, ok := resolver.Client.Dialer.(*fastdns.HTTPDialer); ok {
 			if t, ok := d.Transport.(interface{ CloseIdleConnections() }); ok {
@@ -1085,25 +1224,21 @@ func (h *TunHandler) Serve(ctx context.Context) {
 		}
 	})
 
-	if h.egressAddr.IsValid() || h.retryBypass != nil {
-		wg.Go(func() { h.watchEgress(ctx) })
-	}
-	if target := h.Config.CaptivePortalProbeURL; target != "" {
+	if h.Config.CaptivePortalProbeURL != "" {
+		h.probe = make(chan struct{}, 1)
 		wg.Go(func() {
-			transport := &http.Transport{DialContext: tunLocalDialer{h}.DialContext, DisableKeepAlives: true}
-			client := &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-			if err != nil {
-				return
+			for {
+				h.probeNetwork(ctx)
+				select {
+				case <-ctx.Done():
+					return
+				case <-h.probe:
+				}
 			}
-			resp, err := client.Do(req)
-			if err != nil {
-				log.Warn().Str("tun_name", h.name).Msg("tun physical network probe unavailable")
-				return
-			}
-			resp.Body.Close()
-			log.Info().Str("tun_name", h.name).Int("status", resp.StatusCode).Msg("tun physical network probe response")
 		})
+	}
+	if h.egressAddr.IsValid() || h.retryBypass != nil || runtime.GOOS == "darwin" && len(h.routes) > 0 {
+		wg.Go(func() { h.watchEgress(ctx) })
 	}
 
 	select {
@@ -1119,6 +1254,24 @@ func (h *TunHandler) Serve(ctx context.Context) {
 	wg.Wait()
 	if h.stack != nil {
 		h.stack.Wait()
+	}
+}
+
+func (h *TunHandler) probeNetwork(ctx context.Context) {
+	if target := h.Config.CaptivePortalProbeURL; target != "" {
+		transport := &http.Transport{DialContext: tunLocalDialer{h}.DialContext, DisableKeepAlives: true}
+		client := &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			return
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Warn().Str("tun_name", h.name).Msg("tun physical network probe unavailable")
+			return
+		}
+		resp.Body.Close()
+		log.Info().Str("tun_name", h.name).Int("status", resp.StatusCode).Msg("tun physical network probe response")
 	}
 }
 
@@ -1300,6 +1453,10 @@ func (h *TunHandler) forwardTCP(r *tcp.ForwarderRequest) {
 	rconn, err := dialer.DialContext(dialCtx, "tcp", dialAddr)
 	dialCancel()
 	if err != nil {
+		var oe *net.OpError
+		if errors.As(err, &oe) && AddrPortFromNetAddr(oe.Addr).Addr().Unmap().Is4() && (errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.ENETUNREACH)) {
+			h.dialFailed.Store(time.Now().UnixNano())
+		}
 		log.Error().Err(err).Xid("trace_id", req.TraceID).Str("tun_name", h.name).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).NetIPAddrPort("req_hostport", req.ServerAddr).Str("tun_host", req.Host).Uint16("tun_port", req.Port).Str("tun_dial_addr", dialAddr).Str("forward_dialer_name", dialerName).Msg("tun tcp dial error")
 		if !completed {
 			r.Complete(true)

@@ -250,7 +250,7 @@ tun:
   - enabled: true # omitted also enables TUN; false skips device and route setup
     name: utun53
     # killswitch: true # macOS, single instance, requires a default route
-    # captive_portal_probe_url: https://example.com/ # optional physical path check on startup
+    # captive_portal_probe_url: https://example.com/ # optional physical path check on startup and after re-pinning
     address: 198.18.0.1/15
     disable_udp: false
     routes: []
