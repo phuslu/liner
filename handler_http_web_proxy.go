@@ -489,6 +489,14 @@ func (h *HTTPWebProxyHandler) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 		}
 		rw.WriteHeader(resp.StatusCode)
 		defer resp.Body.Close()
+		mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+		if strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream") {
+			rc := http.NewResponseController(rw)
+			if err := rc.Flush(); err != nil {
+				return
+			}
+			rw = HTTPFlushWriter{rw, rc}
+		}
 		io.Copy(rw, resp.Body)
 	}
 }
