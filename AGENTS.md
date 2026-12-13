@@ -243,7 +243,11 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   options) need manual validation; do not claim coverage from `go test` alone.
 - `ConfigureTunInterface` is called again when the physical network changes.
   A repeated call re-pins only the routes that name the physical gateway
-  (bypass routes, and on macOS the scoped escape routes). It must never remove
+  (bypass routes and macOS scoped exits). For split defaults on macOS, keep
+  both capture halves on utun and one scoped default per physical address
+  family. Only reclaim scoped defaults marked STATIC, PROTO1 and PROTO2.
+  An unscoped route query can still return that scoped entry, so verify the
+  physical gateway against the unscoped routing table. Rebinding must never remove
   the routes into the tun, not even when it fails: traffic may stall during a
   network change, it must not fall back to the physical interface.
 - Keep c-shared entry points and build constraints in `liner-dll.go` and

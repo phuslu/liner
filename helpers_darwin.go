@@ -349,10 +349,14 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 			return ok && ipnet.IP.Equal(net.IP(addressPrefix.Addr().AsSlice()))
 		})
 	}
-	return darwinConfigureTunInterface(name, addressPrefix, routePrefixes, bypassPrefixes, reconf, run)
+	ifis, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list tun route interfaces: %w", err)
+	}
+	return darwinConfigureTunInterface(name, addressPrefix, routePrefixes, bypassPrefixes, reconf, ifis, run)
 }
 
-func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes, bypassPrefixes []netip.Prefix, reconf bool, run func(string, ...string) (string, error)) (func(), error) {
+func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes, bypassPrefixes []netip.Prefix, reconf bool, ifis []net.Interface, run func(string, ...string) (string, error)) (func(), error) {
 	routeProbeAddr := func(prefix netip.Prefix) netip.Addr {
 		addr := prefix.Addr()
 		if addr.Is6() && prefix.Bits() < addr.BitLen() {
@@ -449,8 +453,9 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 			if !ok || strings.TrimSpace(key) != "flags" {
 				continue
 			}
+			value = "," + strings.Trim(strings.TrimSpace(value), "<>") + ","
 			for _, flag := range flags {
-				if !strings.Contains(value, flag) {
+				if !strings.Contains(value, ","+flag+",") {
 					return false
 				}
 			}
@@ -464,7 +469,11 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 		if probeAddr.Is6() {
 			args = append(args, "-inet6")
 		}
-		msg, err := run("route", append(args, "-ifscope", iface, probeAddr.String())...)
+		target := probeAddr.String()
+		if prefix.Bits() == 0 {
+			target = "default"
+		}
+		msg, err := run("route", append(args, "-ifscope", iface, target)...)
 		if err != nil {
 			return false
 		}
@@ -490,7 +499,15 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 			return false
 		}
 		got, ok := parseRouteGetPrefix(msg)
-		return ok && got == prefix.Masked()
+		if !ok || got != prefix.Masked() || !routeHasFlags(msg, "IFSCOPE") {
+			return false
+		}
+		// A scoped default can also belong to macOS. Only remove our tagged
+		// static entries, never a system default or an unscoped fallback.
+		if prefix.Bits() == 0 {
+			return routeHasFlags(msg, "STATIC", "PROTO1", "PROTO2")
+		}
+		return routeHasFlags(msg, "STATIC")
 	}
 	deleteScopedRoute := func(prefix netip.Prefix, iface string) error {
 		for range 8 {
@@ -501,7 +518,11 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 			if prefix.Addr().Is6() {
 				args = append(args, "-inet6")
 			}
-			args = append(args, "-net", "-ifscope", iface, prefix.Masked().String())
+			target := prefix.Masked().String()
+			if prefix.Bits() == 0 {
+				target = "default"
+			}
+			args = append(args, "-net", "-ifscope", iface, target)
 			if msg, err := run("route", args...); err != nil && hasScopedRoute(prefix, iface) {
 				return fmt.Errorf("route %s: %w: %s", strings.Join(args, " "), err, msg)
 			}
@@ -514,10 +535,6 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 	// dropEscapeRoutes deletes the scoped escape routes for route on every
 	// physical interface but keep.
 	dropEscapeRoutes := func(route netip.Prefix, keep string) {
-		ifis, err := net.Interfaces()
-		if err != nil {
-			return
-		}
 		for _, ifi := range ifis {
 			if ifi.Name == keep || ifi.Name == name || ifi.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
 				continue
@@ -623,8 +640,7 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 		gateway, iface, msg, err = routeGet(probeAddr.Is6(), probeAddr.String())
 		return
 	}
-	// "default" is matched exactly, so it names the physical gateway even while
-	// the tun routes cover every destination. IPv4 and IPv6 are looked up apart.
+	// Read the physical gateway once per family, even during a re-pin.
 	var physical [2]struct {
 		gateway, iface string
 		err            error
@@ -636,6 +652,31 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 		if !p.done {
 			p.done = true
 			gateway, iface, msg, err := routeGet(inet6, "default")
+			if err == nil && routeHasFlags(msg, "IFSCOPE") {
+				// Even an unscoped RTM_GET can return our old scoped default.
+				// Read the unscoped row instead of re-pinning the old gateway.
+				family := "inet"
+				if inet6 {
+					family = "inet6"
+				}
+				table, e := run("netstat", "-nr", "-f", family)
+				if e != nil {
+					p.err = fmt.Errorf("netstat -nr -f %s: %w", family, e)
+					return "", "", p.err
+				}
+				gateway, iface = "", ""
+				for line := range strings.Lines(table) {
+					if !strings.HasPrefix(line, "default ") {
+						continue
+					}
+					fields := strings.Fields(line)
+					if len(fields) >= 4 && !strings.Contains(fields[2], "I") {
+						gateway, iface = fields[1], fields[3]
+						break
+					}
+				}
+				p.missing = iface == ""
+			}
 			switch {
 			case err != nil:
 				p.missing = strings.Contains(msg, "not in table")
@@ -649,6 +690,7 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 		return p.gateway, p.iface, p.err
 	}
 
+	var split [2]int
 	routes := make([]netip.Prefix, 0, len(routePrefixes))
 	for _, route := range routePrefixes {
 		route = route.Masked()
@@ -656,14 +698,39 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 			continue
 		}
 		routes = append(routes, route)
+		if route.Bits() == 1 {
+			split[btoi(route.Addr().Is6())]++
+		}
 	}
-	if !reconf {
+	if !reconf && len(routes) != 0 {
 		// A run that ended without cleanup, a crash or a kill, leaves its
 		// escape routes behind, still naming the gateway of the network it ran
 		// on. Lookups below would find them and pin the gone gateway again, so
 		// drop them before any lookup.
 		for _, route := range routes {
 			dropEscapeRoutes(route, "")
+		}
+		// A previous run may have captured a different address family. For
+		// unconfigured families only migrate a complete legacy pair.
+		for family, pair := range [][2]string{{"0.0.0.0/1", "128.0.0.0/1"}, {"::/1", "8000::/1"}} {
+			lo, hi := netip.MustParsePrefix(pair[0]), netip.MustParsePrefix(pair[1])
+			dropEscapeRoutes(netip.PrefixFrom(lo.Addr(), 0), "")
+			if split[family] != 0 {
+				continue
+			}
+			for _, ifi := range ifis {
+				if ifi.Name == name || ifi.Flags&(net.FlagPointToPoint|net.FlagLoopback) != 0 {
+					continue
+				}
+				if !hasScopedRoute(lo, ifi.Name) || !hasScopedRoute(hi, ifi.Name) {
+					continue
+				}
+				for _, prefix := range []netip.Prefix{lo, hi} {
+					if err := deleteScopedRoute(prefix, ifi.Name); err != nil {
+						log.Warn().Err(err).Str("tun_name", name).Str("tun_route", prefix.String()).Str("tun_route_iface", ifi.Name).Msg("delete tun scoped route failed")
+					}
+				}
+			}
 		}
 	}
 
@@ -682,19 +749,24 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 		}
 		delargs := append([]string{"-n", "delete"}, dst...)
 		probeAddr, gateway, iface, msg, err := lookupRoute(prefix)
-		// A static gateway route to exactly this prefix was pinned by an earlier
-		// call or run. After a network change it still names the old gateway and
-		// fails with EADDRNOTAVAIL, so drop it and look the route up again.
+		// An exact static gateway route on a physical interface is treated
+		// as a pin from an earlier run. After a network change the old
+		// gateway fails with EADDRNOTAVAIL, so look the route up again.
 		pinned := err != nil && host
-		if got, ok := parseRouteGetPrefix(msg); err == nil && ok && got == prefix.Masked() && iface != name && routeHasFlags(msg, "GATEWAY", "STATIC") {
-			pinned = true
+		if got, ok := parseRouteGetPrefix(msg); err == nil && ok && got == prefix.Masked() && iface != name {
+			if !slices.ContainsFunc(ifis, func(ifi net.Interface) bool {
+				return ifi.Name == iface && ifi.Flags&(net.FlagPointToPoint|net.FlagLoopback) == 0
+			}) {
+				continue
+			}
+			pinned = routeHasFlags(msg, "GATEWAY", "STATIC")
 		}
 		if pinned {
 			run("route", delargs...)
 			probeAddr, gateway, iface, msg, err = lookupRoute(prefix)
 		}
-		if err == nil && iface == name {
-			// The tun routes already cover this destination.
+		if err == nil && (iface == name || routeHasFlags(msg, "IFSCOPE", "PROTO1", "PROTO2")) {
+			// The tun or a cloned escape route hides the physical gateway.
 			if gateway, iface, err = lookupDefault(inet6); err != nil {
 				msg = err.Error()
 			}
@@ -734,21 +806,39 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 		} else {
 			return nil, fmt.Errorf("set tun bypass route: route to %s has no gateway or interface: %s", probeAddr, msg)
 		}
-		// An existing route is most likely ours from an earlier call; keep it on
-		// the cleanup list as before.
-		if msg, err := run("route", args...); err != nil && !strings.Contains(msg, "File exists") {
-			return nil, fmt.Errorf("set tun bypass route: route %s: %w: %s", strings.Join(args, " "), err, msg)
+		if msg, err := run("route", args...); err != nil {
+			if !strings.Contains(msg, "File exists") {
+				return nil, fmt.Errorf("set tun bypass route: route %s: %w: %s", strings.Join(args, " "), err, msg)
+			}
+			// A connected subnet or a cloned neighbor belongs to the system.
+			_, gw, dev, existing, err := lookupRoute(prefix)
+			got, found := parseRouteGetPrefix(existing)
+			if err != nil || !found || got != prefix.Masked() || dev != iface || gw != gateway ||
+				!routeHasFlags(existing, "GATEWAY", "STATIC") || routeHasFlags(existing, "CLONING") ||
+				routeHasFlags(existing, "WASCLONED") || routeHasFlags(existing, "LLINFO") {
+				continue
+			}
 		}
 		args[1] = "delete"
 		addedBypass = append(addedBypass, args)
 	}
 
+	var handled [2]bool
 	for _, route := range routes {
 		// A network without IPv6 has no IPv6 escape routes; that must not fail a
 		// re-pin, which would stall the IPv4 traffic as well.
 		inet6 := route.Addr().Is6()
-		_, gateway, iface, _, lookupErr := lookupRoute(route)
-		if lookupErr == nil && iface == name {
+		family := btoi(inet6)
+		// A scoped 128/1 overrides even the connected LAN on the primary
+		// interface. Keep both capture halves, but use one scoped default
+		// for IP_BOUND_IF sockets, which otherwise fail with ENETUNREACH.
+		useDefault := route.Bits() == 1 && split[family] == 2
+		var gateway, iface string
+		var lookupErr error
+		if !useDefault {
+			_, gateway, iface, _, lookupErr = lookupRoute(route)
+		}
+		if useDefault || (lookupErr == nil && iface == name) {
 			// Already captured by the tun, so the way out is the physical default route.
 			if gateway, iface, lookupErr = lookupDefault(inet6); lookupErr != nil && reconf && !inet6 {
 				return nil, fmt.Errorf("set tun scoped escape route %s: %w", route, lookupErr)
@@ -786,6 +876,17 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 			addedRoutes = append(addedRoutes, tunRoute{route, false})
 		}
 
+		if useDefault {
+			if handled[family] {
+				continue
+			}
+			route = netip.PrefixFrom(route.Addr(), 0).Masked()
+			if reconf && lookupErr != nil && physical[family].missing {
+				// IPv6 disappeared. The next cleanup will no longer own its exit.
+				dropEscapeRoutes(route, "")
+				handled[family] = true
+			}
+		}
 		if lookupErr == nil && iface != "" && iface != name {
 			if reconf && !hasScopedRoute(route, iface) {
 				// The physical interface changed; the escape routes left on the
@@ -799,7 +900,12 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 			if inet6 {
 				scopedArgs = append(scopedArgs, "-inet6")
 			}
-			scopedArgs = append(scopedArgs, "-net", "-ifscope", iface, route.String())
+			scopedArgs = append(scopedArgs, "-net", "-ifscope", iface)
+			if useDefault {
+				scopedArgs = append(scopedArgs, "-proto1", "-proto2", "default")
+			} else {
+				scopedArgs = append(scopedArgs, route.String())
+			}
 			if gateway != "" && !strings.HasPrefix(gateway, "link#") {
 				scopedArgs = append(scopedArgs, gateway)
 			} else {
@@ -807,6 +913,11 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 			}
 			if msg, err := run("route", scopedArgs...); err != nil {
 				if strings.Contains(msg, "File exists") {
+					if useDefault {
+						// Leave an existing system scoped default in place.
+						handled[family] = true
+						continue
+					}
 					if err := deleteScopedRoute(route, iface); err != nil {
 						return nil, fmt.Errorf("delete existing tun scoped escape route %s on %s: %w", route, iface, err)
 					}
@@ -819,6 +930,9 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 					log.Warn().Err(err).Str("tun_name", name).Str("tun_route", route.String()).Str("tun_route_iface", iface).Str("tun_route_gateway", gateway).Str("command", "route "+strings.Join(scopedArgs, " ")).Str("output", msg).Msg("set tun scoped escape route failed")
 					continue
 				}
+			}
+			if useDefault {
+				handled[family] = true
 			}
 			trackScopedRoute(scopedRoute{route, iface})
 		}

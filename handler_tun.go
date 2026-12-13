@@ -602,8 +602,8 @@ func (h *TunHandler) Load(ctx context.Context) error {
 			// name a gone gateway, or because a captive portal black-holes DoH
 			// until authorized. Configuring what is known replaces those routes
 			// and takes over traffic, so the wait is an outage instead of a leak.
-			// Sockets scoped to the physical interface keep a way out through
-			// the escape routes. Other platforms have no such routes and keep
+			// With split capture, sockets bound to the physical interface use
+			// a scoped default. Other platforms have no such routes and keep
 			// waiting with no tun route installed.
 			if err := configure(); err != nil {
 				return err
