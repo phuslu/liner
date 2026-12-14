@@ -14,7 +14,7 @@ require (
 	github.com/phuslu/fastdns v0.18.0
 	github.com/phuslu/geosite v1.0.20250901
 	github.com/phuslu/gosh v0.0.0-20261201154257-c6cf2b49ae33
-	github.com/phuslu/log v1.0.138
+	github.com/phuslu/log v1.0.140-0.20261214141750-55bfef51f68b
 	github.com/phuslu/lru v1.0.25
 	github.com/phuslu/pamtester v0.0.0-20261111084113-667a9a515123
 	github.com/phuslu/pty v0.0.0-20260904123709-7bfbeb22b99f

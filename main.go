@@ -232,16 +232,25 @@ func main() {
 		}
 		appendLogs := os.Getenv("LINER_LOG_APPEND") == "1"
 		errorLogFlag := os.O_TRUNC
+		resume := func(prefix string) func(string) bool {
+			return func(name string) bool {
+				now := time.Now()
+				if !config.Global.LogLocaltime {
+					now = now.UTC()
+				}
+				return strings.HasPrefix(name, prefix+"."+now.Format(time.DateOnly)+"T")
+			}
+		}
 		if appendLogs {
 			errorLogFlag = os.O_APPEND
 			mainLogFile.MaxBackups = cmp.Or(config.Global.LogBackups, 2)
+			mainLogFile.Resume = resume(logName)
 		}
-		mainWriter, rotateMain := resumeLogFile(mainLogFile, appendLogs)
 		log.DefaultLogger = log.Logger{
 			Level:  log.ParseLevel(cmp.Or(config.Global.LogLevel, "info")),
 			Caller: 1,
 			Writer: &log.MultiEntryWriter{
-				mainWriter,
+				mainLogFile,
 				log.IOWriter{
 					Writer: memoryLogWriter,
 				},
@@ -255,30 +264,27 @@ func main() {
 			LocalTime:    config.Global.LogLocaltime,
 			EnsureFolder: true,
 		}
-		dataWriter, rotateData := resumeLogFile(dataLogFile, appendLogs)
+		if appendLogs {
+			dataLogFile.Resume = resume("data." + logName)
+		}
 		dataLogger = log.Logger{
 			Writer: &log.AsyncWriter{
 				ChannelSize: cmp.Or(config.Global.LogChannelSize, 8192),
-				Writer:      dataWriter,
+				Writer:      dataLogFile,
 			},
 		}
 		// stderr redirection
 		RedirectOutputToFile(filepath.Join(logDir, logName+".error.log"), errorLogFlag)
 		// at exit
-		if appendLogs {
-			// Writing exit messages after Close would open another timestamped file.
-			closeMainLog = log.DefaultLogger.Writer.(*log.MultiEntryWriter).Close
-		} else {
-			atexit["01-close-default-logger"] = log.DefaultLogger.Writer.(*log.MultiEntryWriter).Close
-		}
+		closeMainLog = log.DefaultLogger.Writer.(*log.MultiEntryWriter).Close
 		atexit["02-close-data-logger"] = dataLogger.Writer.(*log.AsyncWriter).Close
 		// log rotation
-		runner.AddFunc("0 0 0 * * *", func() { rotateMain() })
+		runner.AddFunc("0 0 0 * * *", func() { mainLogFile.Rotate() })
 		if slices.ContainsFunc(config.Http, func(c HTTPConfig) bool { return c.Forward.Log }) ||
 			slices.ContainsFunc(config.Https, func(c HTTPConfig) bool { return c.Forward.Log }) ||
 			slices.ContainsFunc(config.Tun, func(c TunConfig) bool { return (c.Enabled == nil || *c.Enabled) && c.Forward.Log }) ||
 			len(config.Dns) > 0 {
-			runner.AddFunc("0 0 0 * * *", func() { rotateData() })
+			runner.AddFunc("0 0 0 * * *", func() { dataLogFile.Rotate() })
 		}
 	}
 
