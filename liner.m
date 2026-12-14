@@ -18,7 +18,6 @@
 
 static const NSUInteger ConsoleMaxLength = 2000000;
 static const NSUInteger ConsoleTrimExtra = 100000;
-static NSString *const LogToFileKey = @"LogToFile";
 static const NSTimeInterval ChildStopTimeout = 10.0;
 static const CGFloat ConsoleBorderWidth = 3.0;
 
@@ -491,7 +490,6 @@ static NSString *TrimSpaces(NSString *value) {
     self.idleDisplaySleepItem = [self makeItem:@"Prevent Display Sleep" action:@selector(toggleIdleDisplaySleep:) symbol:@"display"];
     [menu addItem:self.idleDisplaySleepItem];
     self.logToFileItem = [self makeItem:@"Log to File" action:@selector(toggleLogToFile:) symbol:@"doc.text"];
-    self.logToFileItem.state = [NSUserDefaults.standardUserDefaults boolForKey:LogToFileKey] ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:self.logToFileItem];
     [menu addItem:NSMenuItem.separatorItem];
 
@@ -1201,10 +1199,12 @@ static NSString *TrimSpaces(NSString *value) {
     }
 
     NSMutableDictionary *environment = [NSMutableDictionary dictionaryWithDictionary:NSProcessInfo.processInfo.environment];
-    BOOL logToFile = [NSUserDefaults.standardUserDefaults boolForKey:LogToFileKey];
+    BOOL logToFile = self.logToFileItem.state == NSControlStateValueOn;
     if (logToFile) {
         [environment removeObjectForKey:@"LINER_LOG_TO_STDERR"];
+        environment[@"LINER_LOG_APPEND"] = @"1";
     } else {
+        [environment removeObjectForKey:@"LINER_LOG_APPEND"];
         environment[@"LINER_LOG_TO_STDERR"] = @"1";
     }
     environment[@"LINER_UI_NOTIFY"] = @"1";
@@ -1272,9 +1272,7 @@ static NSString *TrimSpaces(NSString *value) {
     if (requiresAdmin) {
         task.launchPath = @"/usr/bin/sudo";
         NSMutableArray<NSString *> *args = [NSMutableArray arrayWithArray:@[@"-n", @"--", @"/usr/bin/env", @"LINER_UI_NOTIFY=1", command.executable]];
-        if (!logToFile) {
-            [args insertObject:@"LINER_LOG_TO_STDERR=1" atIndex:3];
-        }
+        [args insertObject:(logToFile ? @"LINER_LOG_APPEND=1" : @"LINER_LOG_TO_STDERR=1") atIndex:3];
         [args addObjectsFromArray:command.arguments];
         [args addObject:configFile];
         task.arguments = args;
@@ -1766,8 +1764,8 @@ static NSString *TrimSpaces(NSString *value) {
 // Log to File starts liner without LINER_LOG_TO_STDERR, so liner writes its own
 // rotated log files and keeps them even when this window cannot keep up.
 - (void)toggleLogToFile:(id)sender {
-    BOOL enabled = ![NSUserDefaults.standardUserDefaults boolForKey:LogToFileKey];
-    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:LogToFileKey];
+    // Keep the selection across child restarts only for this app session.
+    BOOL enabled = self.logToFileItem.state != NSControlStateValueOn;
     self.logToFileItem.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
     [self appendToConsole:enabled ? @"Log to file enabled. Restart liner to apply.\n" : @"Log to file disabled. Restart liner to apply.\n" color:self.ansiColors[3]];
 }

@@ -355,8 +355,8 @@ func KillPid(pid int, sig syscall.Signal) error {
 	return syscall.Kill(pid, sig)
 }
 
-func RedirectOutputToFile(filename string) error {
-	file, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+func RedirectOutputToFile(filename string, flag int) error {
+	file, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|flag, 0644)
 	if err != nil {
 		return err
 	}

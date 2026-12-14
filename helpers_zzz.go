@@ -93,7 +93,7 @@ func KillPid(pid int, sig syscall.Signal) error {
 	return errors.ErrUnsupported
 }
 
-func RedirectOutputToFile(filename string) error {
+func RedirectOutputToFile(filename string, flag int) error {
 	return errors.ErrUnsupported
 }
 

@@ -172,12 +172,16 @@ func main() {
 
 	// exit handlers
 	atexit := map[string]func() error{}
+	var closeMainLog func() error
 	exit := func() {
 		log.Info().Msg("liner start exiting...")
 		for _, name := range slices.Backward(slices.Sorted(maps.Keys(atexit))) {
 			log.Info().Str("exit_name", name).Err(atexit[name]()).Msg("liner exit")
 		}
 		log.Info().Msg("liner exited.")
+		if closeMainLog != nil {
+			closeMainLog()
+		}
 	}
 
 	var cronOptions = []cron.Option{
@@ -226,11 +230,18 @@ func main() {
 			LocalTime:    config.Global.LogLocaltime,
 			EnsureFolder: true,
 		}
+		appendLogs := os.Getenv("LINER_LOG_APPEND") == "1"
+		errorLogFlag := os.O_TRUNC
+		if appendLogs {
+			errorLogFlag = os.O_APPEND
+			mainLogFile.MaxBackups = cmp.Or(config.Global.LogBackups, 2)
+		}
+		mainWriter, rotateMain := resumeLogFile(mainLogFile, appendLogs)
 		log.DefaultLogger = log.Logger{
 			Level:  log.ParseLevel(cmp.Or(config.Global.LogLevel, "info")),
 			Caller: 1,
 			Writer: &log.MultiEntryWriter{
-				mainLogFile,
+				mainWriter,
 				log.IOWriter{
 					Writer: memoryLogWriter,
 				},
@@ -244,24 +255,30 @@ func main() {
 			LocalTime:    config.Global.LogLocaltime,
 			EnsureFolder: true,
 		}
+		dataWriter, rotateData := resumeLogFile(dataLogFile, appendLogs)
 		dataLogger = log.Logger{
 			Writer: &log.AsyncWriter{
 				ChannelSize: cmp.Or(config.Global.LogChannelSize, 8192),
-				Writer:      dataLogFile,
+				Writer:      dataWriter,
 			},
 		}
 		// stderr redirection
-		RedirectOutputToFile(filepath.Join(logDir, logName+".error.log"))
+		RedirectOutputToFile(filepath.Join(logDir, logName+".error.log"), errorLogFlag)
 		// at exit
-		atexit["01-close-default-logger"] = log.DefaultLogger.Writer.(*log.MultiEntryWriter).Close
+		if appendLogs {
+			// Writing exit messages after Close would open another timestamped file.
+			closeMainLog = log.DefaultLogger.Writer.(*log.MultiEntryWriter).Close
+		} else {
+			atexit["01-close-default-logger"] = log.DefaultLogger.Writer.(*log.MultiEntryWriter).Close
+		}
 		atexit["02-close-data-logger"] = dataLogger.Writer.(*log.AsyncWriter).Close
 		// log rotation
-		runner.AddFunc("0 0 0 * * *", func() { mainLogFile.Rotate() })
+		runner.AddFunc("0 0 0 * * *", func() { rotateMain() })
 		if slices.ContainsFunc(config.Http, func(c HTTPConfig) bool { return c.Forward.Log }) ||
 			slices.ContainsFunc(config.Https, func(c HTTPConfig) bool { return c.Forward.Log }) ||
 			slices.ContainsFunc(config.Tun, func(c TunConfig) bool { return (c.Enabled == nil || *c.Enabled) && c.Forward.Log }) ||
 			len(config.Dns) > 0 {
-			runner.AddFunc("0 0 0 * * *", func() { dataLogFile.Rotate() })
+			runner.AddFunc("0 0 0 * * *", func() { rotateData() })
 		}
 	}
 
