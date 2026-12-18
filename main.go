@@ -124,12 +124,12 @@ func main() {
 
 	// Explicit recovery after a failed protected restart, even with a broken profile.
 	if len(os.Args) == 1 && os.Getenv("LINER_RELEASE_TUN_FENCE") == "1" {
-		owner, err := lockTunFence()
+		owner, err := acquireTunFence()
 		if err != nil {
 			log.Fatal().Err(err).Msg("acquire tun fence failed")
 		}
 		defer owner.Close()
-		if err := tunFence("release", nil); err != nil {
+		if err := tunFence("release"); err != nil {
 			log.Fatal().Err(err).Msg("release tun fence failed")
 		}
 		return
@@ -160,7 +160,7 @@ func main() {
 	}
 	var notify *os.File
 	if os.Getenv("LINER_UI_NOTIFY") == "1" {
-		notify, err = uiNotifyFile()
+		notify, err = GetLinerUINotifyFile()
 		if err != nil {
 			log.Fatal().Err(err).Msg("duplicate ui notify pipe failed")
 		}
@@ -168,12 +168,12 @@ func main() {
 		defer runtime.KeepAlive(notify)
 	}
 	if protected {
-		fenceOwner, err := lockTunFence()
+		fenceOwner, err := acquireTunFence()
 		if err != nil {
 			log.Fatal().Err(err).Msg("acquire tun fence failed")
 		}
 		defer fenceOwner.Close()
-		if err := tunFence("", nil); err != nil {
+		if err := tunFence(""); err != nil {
 			log.Fatal().Err(err).Msg("lock tun fence failed")
 		}
 		if notify != nil {
@@ -1400,7 +1400,7 @@ func main() {
 	stop := func() {
 		exit()
 		if protected && <-stopping != syscall.SIGHUP {
-			if err := tunFence("release", nil); err != nil {
+			if err := tunFence("release"); err != nil {
 				log.Error().Err(err).Msg("release tun fence failed")
 			}
 		}

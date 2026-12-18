@@ -93,6 +93,10 @@ func KillPid(pid int, sig syscall.Signal) error {
 	return errors.ErrUnsupported
 }
 
+func GetLinerUINotifyFile() (*os.File, error) {
+	return nil, errors.ErrUnsupported
+}
+
 func RedirectOutputToFile(filename string, flag int) error {
 	return errors.ErrUnsupported
 }

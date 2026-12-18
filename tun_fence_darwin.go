@@ -12,19 +12,19 @@ import (
 	"time"
 )
 
-func lockTunFence() (*os.File, error) {
+func acquireTunFence() (*os.File, error) {
 	owner, err := os.OpenFile("/var/run/liner-tun-fence.lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}
 	if err := syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		owner.Close()
-		return nil, fmt.Errorf("lock tun fence: %w", err)
+		return nil, fmt.Errorf("acquire tun fence: %w", err)
 	}
 	return owner, nil
 }
 
-func tunFence(device string, exclude []string) error {
+func tunFence(device string, routes ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	run := func(rules string, args ...string) (string, error) {
@@ -36,10 +36,10 @@ func tunFence(device string, exclude []string) error {
 		}
 		return string(out), nil
 	}
-	return darwinTunFence(device, exclude, run)
+	return darwinTunFence(device, routes, run)
 }
 
-func darwinTunFence(device string, exclude []string, run func(string, ...string) (string, error)) error {
+func darwinTunFence(device string, routes []string, run func(string, ...string) (string, error)) error {
 	const anchor = "com.apple/liner"
 	if device == "release" {
 		_, err := run("", "-a", anchor, "-F", "rules")
@@ -63,7 +63,7 @@ pass out quick inet6 proto icmp6 icmp6-type { 133, 135, 136 } no state
 			netip.MustParsePrefix("fc00::/7"), netip.MustParsePrefix("fe80::/10"),
 		}
 		seen := make(map[netip.Prefix]bool)
-		for _, route := range exclude {
+		for _, route := range routes {
 			literal, ok := strings.CutPrefix(strings.TrimSpace(route), "-")
 			if !ok {
 				continue

@@ -195,10 +195,10 @@ static NSString *TrimSpaces(NSString *value) {
 @property(nonatomic, copy) NSString *executable;
 @property(nonatomic, copy) NSArray<NSString *> *arguments;
 @property(nonatomic, copy) NSString *display;
-@property(nonatomic, strong) NSFileHandle *childStdin;
+@property(nonatomic, strong) NSFileHandle *stdinHandle;
 @property(nonatomic, strong) dispatch_group_t pipes;
 @property(atomic) BOOL fenceLocked;
-@property(nonatomic) BOOL previousProtected;
+@property(nonatomic) BOOL inheritedFence;
 @property(atomic) BOOL ready;
 + (instancetype)commandWithExecutable:(NSString *)executable arguments:(NSArray<NSString *> *)arguments display:(NSString *)display;
 @end
@@ -1237,7 +1237,7 @@ static NSString *TrimSpaces(NSString *value) {
     }
 
     // Keep the old TUN alive throughout the authorization prompt.
-    BOOL previousProtected = NO;
+    BOOL inheritedFence = NO;
     if (restart) {
         // Older binaries ignore --check-config. --version keeps them from starting a second server.
         NSDictionary *check = [self runSync:command.executable arguments:@[@"--version", @"--check-config", configFile] environment:environment captureStderr:NO error:nil];
@@ -1249,7 +1249,7 @@ static NSString *TrimSpaces(NSString *value) {
             if (![self stopChildWithSignal:SIGHUP]) {
                 return NO;
             }
-            previousProtected = self.lastCommand.fenceLocked || self.lastCommand.previousProtected;
+            inheritedFence = self.lastCommand.fenceLocked || self.lastCommand.inheritedFence;
         }
         self.consoleView.string = @"";
     }
@@ -1295,7 +1295,7 @@ static NSString *TrimSpaces(NSString *value) {
 
     dispatch_group_t pipes = dispatch_group_create();
     command.pipes = pipes;
-    command.previousProtected = previousProtected;
+    command.inheritedFence = inheritedFence;
     self.lastCommand = command;
     dispatch_group_enter(pipes);
     dispatch_group_enter(pipes);
@@ -1316,14 +1316,14 @@ static NSString *TrimSpaces(NSString *value) {
         dispatch_group_leave(pipes);
         [self appendToConsole:[NSString stringWithFormat:@"Failed to start %@: %@\n", self.childBin, error.localizedDescription] color:self.ansiColors[1]];
         [self updateProcessMenuState];
-        if (previousProtected) {
+        if (inheritedFence) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf promptReleaseFence:nil];
             });
         }
         return NO;
     }
-    command.childStdin = stdinPipe.fileHandleForWriting;
+    command.stdinHandle = stdinPipe.fileHandleForWriting;
     [self startReading:stdoutPipe task:task parseControl:NO];
     [self startReading:stderrPipe task:task parseControl:YES];
 
@@ -1503,27 +1503,15 @@ static NSString *TrimSpaces(NSString *value) {
 
 - (void)promptReleaseFence:(NSTask *)runningTask {
     ChildCommand *command = self.lastCommand;
-    BOOL (^canPrompt)(void) = ^BOOL{
-        if (!command || self.lastCommand != command) {
-            return NO;
-        }
-        if (runningTask) {
-            return self.childProcess == runningTask && runningTask.isRunning && !command.fenceLocked;
-        }
-        return self.childProcess == nil;
-    };
     BOOL (^canRelease)(void) = ^BOOL{
-        if (!command || self.lastCommand != command) {
-            return NO;
-        }
-        if (runningTask) {
-            return !command.fenceLocked && (self.childProcess == runningTask || self.childProcess == nil);
-        }
-        return self.childProcess == nil;
+        return command && self.lastCommand == command &&
+            (runningTask ? (!command.fenceLocked && (self.childProcess == runningTask || !self.childProcess))
+                         : !self.childProcess);
     };
-    if (!canPrompt()) {
+    if (!canRelease() || (runningTask && (self.childProcess != runningTask || !runningTask.isRunning))) {
         return;
     }
+
     NSAlert *alert = [NSAlert new];
     alert.messageText = runningTask
         ? @"Kill switch is still active from the previous profile."
@@ -1535,7 +1523,7 @@ static NSString *TrimSpaces(NSString *value) {
     [alert addButtonWithTitle:@"Keep"];
     [NSApp activateIgnoringOtherApps:YES];
     if ([alert runModal] != NSAlertFirstButtonReturn) {
-        command.previousProtected = NO;
+        command.inheritedFence = NO;
         return;
     }
     if (!canRelease()) {
@@ -1546,30 +1534,20 @@ static NSString *TrimSpaces(NSString *value) {
     NSArray *args = @[@"-n", @"--", @"/usr/bin/env", @"LINER_RELEASE_TUN_FENCE=1", command.executable];
     NSError *error = nil;
     NSDictionary *result = [self runSync:@"/usr/bin/sudo" arguments:args environment:environment captureStderr:YES error:&error];
-    if (result && [result[@"status"] intValue] != 0 && canRelease() && ![self sudoCredentialsAvailable:environment]) {
+    if (result && [result[@"status"] intValue] != 0 && ![self sudoCredentialsAvailable:environment]) {
         NSDictionary *auth = [self authorizeSudo:environment reason:@"release the TUN kill switch"];
         if (![auth[@"ok"] boolValue]) {
             NSString *message = auth[@"message"];
             [self showConsole:nil];
-            if (message.length) {
-                [self appendToConsole:[NSString stringWithFormat:@"Administrator authorization failed: %@\n", message] color:self.ansiColors[1]];
-            } else {
-                [self appendToConsole:@"Administrator authorization failed.\n" color:self.ansiColors[1]];
-            }
-            return;
-        }
-        if (!canRelease()) {
+            [self appendToConsole:(message.length ? [NSString stringWithFormat:@"Administrator authorization failed: %@\n", message] : @"Administrator authorization failed.\n") color:self.ansiColors[1]];
             return;
         }
         result = [self runSync:@"/usr/bin/sudo" arguments:args environment:environment captureStderr:YES error:&error];
     }
-    if (!canRelease()) {
-        return;
-    }
     [self showConsole:nil];
     if (result && [result[@"status"] intValue] == 0) {
         command.fenceLocked = NO;
-        command.previousProtected = NO;
+        command.inheritedFence = NO;
         [self appendToConsole:@"TUN kill switch released.\n" color:self.ansiColors[2]];
     } else {
         NSString *message = result ? result[@"stderr"] : error.localizedDescription;
@@ -1605,7 +1583,7 @@ static NSString *TrimSpaces(NSString *value) {
                 const uint8_t *nl = memchr(p, '\n', (size_t)(end - p));
                 NSUInteger chunkLen = (NSUInteger)((nl ? nl : end) - p);
                 if (!lineOverflow) {
-                    if (line.length + chunkLen <= 4096) {
+                    if (line.length + chunkLen <= 64) {
                         [line appendBytes:p length:chunkLen];
                     } else {
                         lineOverflow = YES;
@@ -1620,21 +1598,13 @@ static NSString *TrimSpaces(NSString *value) {
                         dispatch_async(dispatch_get_main_queue(), ^{
                             if (source.isRunning && weakSelf.childProcess == source) {
                                 [weakSelf sendNotificationWithTitle:weakSelf.appTitle body:@"Listeners ready."];
-                                if (command.previousProtected && !command.fenceLocked) {
+                                if (command.inheritedFence && !command.fenceLocked) {
                                     [weakSelf promptReleaseFence:source];
                                 }
                             }
                         });
-                    } else if (!command.fenceLocked) {
-                        if ([line isEqualToData:fenceLocked]) {
-                            command.fenceLocked = YES;
-                        } else if (line.length > 0 && ((const uint8_t *)line.bytes)[0] == '{') {
-                            id entry = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
-                            id message = [entry isKindOfClass:NSDictionary.class] ? entry[@"message"] : nil;
-                            if ([message isKindOfClass:NSString.class] && [message hasPrefix:@"tun fence locked"]) {
-                                command.fenceLocked = YES;
-                            }
-                        }
+                    } else if (!command.fenceLocked && [line isEqualToData:fenceLocked]) {
+                        command.fenceLocked = YES;
                     }
                 }
                 line.length = 0;
@@ -1719,8 +1689,8 @@ static NSString *TrimSpaces(NSString *value) {
         [self appendToConsole:[NSString stringWithFormat:@"%@ did not exit after %ds; killing it.\n", self.childBin, (int)ChildStopTimeout] color:self.ansiColors[3]];
         // SIGKILL reaches sudo only; EOF still stops liner behind it. A stop
         // releases the fence anyway, unlike a SIGHUP handover.
-        [self.lastCommand.childStdin closeAndReturnError:nil];
-        self.lastCommand.childStdin = nil;
+        [self.lastCommand.stdinHandle closeAndReturnError:nil];
+        self.lastCommand.stdinHandle = nil;
         if (kill(task.processIdentifier, SIGKILL) != 0) {
             [self appendToConsole:[NSString stringWithFormat:@"Failed to kill %@: %s\n", self.childBin, strerror(errno)] color:self.ansiColors[1]];
         }
@@ -1750,8 +1720,8 @@ static NSString *TrimSpaces(NSString *value) {
     BOOL expected = [self.expectedTerminationPIDs containsObject:pid];
     [self.expectedTerminationPIDs removeObject:pid];
     self.childProcess = nil;
-    [self.lastCommand.childStdin closeAndReturnError:nil];
-    self.lastCommand.childStdin = nil;
+    [self.lastCommand.stdinHandle closeAndReturnError:nil];
+    self.lastCommand.stdinHandle = nil;
     [self updateProcessMenuState];
     [self updateProxyMenuState];
     if (expected) {
@@ -1765,7 +1735,7 @@ static NSString *TrimSpaces(NSString *value) {
     self.statusItem.button.toolTip = [NSString stringWithFormat:@"%@ stopped: %@", self.appTitle, reason];
     [self showConsole:nil];
     [self sendNotificationWithTitle:self.appTitle body:[NSString stringWithFormat:@"%@ stopped: %@", self.childBin, reason]];
-    if (self.lastCommand.fenceLocked || self.lastCommand.previousProtected) {
+    if (self.lastCommand.fenceLocked || self.lastCommand.inheritedFence) {
         [self promptReleaseFence:nil];
     }
 }

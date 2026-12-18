@@ -508,6 +508,10 @@ func KillPid(pid int, sig syscall.Signal) error {
 	return p.Kill()
 }
 
+func GetLinerUINotifyFile() (*os.File, error) {
+	return nil, errors.ErrUnsupported
+}
+
 func RedirectOutputToFile(filename string, flag int) error {
 	file, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|flag, 0644)
 	if err != nil {

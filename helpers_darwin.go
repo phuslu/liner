@@ -967,7 +967,7 @@ func KillPid(pid int, sig syscall.Signal) error {
 	return syscall.Kill(pid, sig)
 }
 
-func uiNotifyFile() (*os.File, error) {
+func GetLinerUINotifyFile() (*os.File, error) {
 	fd, err := unix.FcntlInt(2, unix.F_DUPFD_CLOEXEC, 3)
 	if err != nil {
 		return nil, err
