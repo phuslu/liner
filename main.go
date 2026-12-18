@@ -123,7 +123,7 @@ func main() {
 	}
 
 	// Explicit recovery after a failed protected restart, even with a broken profile.
-	if len(os.Args) == 2 && os.Args[1] == "--release-tun-fence" {
+	if len(os.Args) == 1 && os.Getenv("LINER_RELEASE_TUN_FENCE") == "1" {
 		owner, err := lockTunFence()
 		if err != nil {
 			log.Fatal().Err(err).Msg("acquire tun fence failed")
@@ -179,7 +179,7 @@ func main() {
 		if notify != nil {
 			notify.WriteString("liner tun fence locked\n")
 		}
-		log.Info().Msg("tun fence locked, restart with killswitch or use --release-tun-fence after a failed start")
+		log.Info().Msg("tun fence locked, restart with killswitch or run sudo env LINER_RELEASE_TUN_FENCE=1 liner after a failed start")
 	}
 
 	// exit handlers

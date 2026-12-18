@@ -259,7 +259,7 @@ tun:
     # If system DNS enters utun (e.g. after DHCP changes), add -<DNS IP> to routes
     # or pin the DoT host in /etc/hosts. Use an IP for UDP dns_server under
     # killswitch (udp://hostname is unsupported).
-    # After a crash or failed start, run sudo liner --release-tun-fence.
+    # After a crash or failed start, run sudo env LINER_RELEASE_TUN_FENCE=1 liner.
     # captive_portal_probe_url: https://example.com/ # optional physical path check on startup and after re-pinning
     address: 198.18.0.1/15
     disable_udp: false

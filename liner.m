@@ -1543,7 +1543,7 @@ static NSString *TrimSpaces(NSString *value) {
     }
 
     NSDictionary *environment = NSProcessInfo.processInfo.environment;
-    NSArray *args = @[@"-n", @"--", command.executable, @"--release-tun-fence"];
+    NSArray *args = @[@"-n", @"--", @"/usr/bin/env", @"LINER_RELEASE_TUN_FENCE=1", command.executable];
     NSError *error = nil;
     NSDictionary *result = [self runSync:@"/usr/bin/sudo" arguments:args environment:environment captureStderr:YES error:&error];
     if (result && [result[@"status"] intValue] != 0 && canRelease() && ![self sudoCredentialsAvailable:environment]) {
