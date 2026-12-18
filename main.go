@@ -176,6 +176,9 @@ func main() {
 		if err := tunFence("", nil); err != nil {
 			log.Fatal().Err(err).Msg("lock tun fence failed")
 		}
+		if notify != nil {
+			notify.WriteString("liner tun fence locked\n")
+		}
 		log.Info().Msg("tun fence locked, restart with killswitch or use --release-tun-fence after a failed start")
 	}
 

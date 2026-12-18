@@ -64,7 +64,7 @@ pass out quick inet6 proto icmp6 icmp6-type { 133, 135, 136 } no state
 		}
 		seen := make(map[netip.Prefix]bool)
 		for _, route := range exclude {
-			literal, ok := strings.CutPrefix(route, "-")
+			literal, ok := strings.CutPrefix(strings.TrimSpace(route), "-")
 			if !ok {
 				continue
 			}
