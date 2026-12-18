@@ -124,7 +124,7 @@ func main() {
 
 	// Explicit recovery after a failed protected restart, even with a broken profile.
 	if len(os.Args) == 1 && os.Getenv("LINER_RELEASE_TUN_FENCE") == "1" {
-		owner, err := acquireTunFence()
+		owner, err := tunAcquireFence()
 		if err != nil {
 			log.Fatal().Err(err).Msg("acquire tun fence failed")
 		}
@@ -168,7 +168,7 @@ func main() {
 		defer runtime.KeepAlive(notify)
 	}
 	if protected {
-		fenceOwner, err := acquireTunFence()
+		fenceOwner, err := tunAcquireFence()
 		if err != nil {
 			log.Fatal().Err(err).Msg("acquire tun fence failed")
 		}

@@ -12,7 +12,7 @@ import (
 
 func tunFence(string, ...string) error { return errors.ErrUnsupported }
 
-func acquireTunFence() (*os.File, error) { return nil, errors.ErrUnsupported }
+func tunAcquireFence() (*os.File, error) { return nil, errors.ErrUnsupported }
 
 // tunNewBatchDevice returns the device unchanged; batched tun io is a
 // darwin-only workaround for the BatchSize()==1 utun device. On linux the
