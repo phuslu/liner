@@ -226,7 +226,9 @@ func tunDefaultGateway() (netip.Addr, int) {
 	return netip.Addr{}, 0
 }
 
-func tunAcquireFence() (*os.File, error) {
+const tunFenceAnchor = "com.apple/liner"
+
+func tunAcquireFenceLock() (*os.File, error) {
 	owner, err := os.OpenFile("/var/run/liner-tun-fence.lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
@@ -238,7 +240,22 @@ func tunAcquireFence() (*os.File, error) {
 	return owner, nil
 }
 
-func tunFence(device string, routes ...string) error {
+func tunApplyFence(ctx context.Context, device string, routes ...string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	run := func(rules string, args ...string) (string, error) {
+		cmd := exec.CommandContext(ctx, "/sbin/pfctl", args...)
+		cmd.Stdin = strings.NewReader(rules)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("pfctl %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+		return string(out), nil
+	}
+	return darwinTunApplyFence(device, routes, run)
+}
+
+func tunReleaseFence() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	run := func(rules string, args ...string) (string, error) {
@@ -250,15 +267,10 @@ func tunFence(device string, routes ...string) error {
 		}
 		return string(out), nil
 	}
-	return darwinTunFence(device, routes, run)
+	return darwinTunReleaseFence(run)
 }
 
-func darwinTunFence(device string, routes []string, run func(string, ...string) (string, error)) error {
-	const anchor = "com.apple/liner"
-	if device == "release" {
-		_, err := run("", "-a", anchor, "-F", "rules")
-		return err
-	}
+func darwinTunApplyFence(device string, routes []string, run func(string, ...string) (string, error)) error {
 	var rules strings.Builder
 	rules.WriteString(`pass out quick on lo0 all no state
 pass out quick inet proto udp from any port 68 to any port 67 no state
@@ -307,7 +319,7 @@ pass out quick inet6 proto icmp6 icmp6-type { 133, 135, 136 } no state
 		rules.WriteString("pass out quick on " + device + " all no state\npass out quick proto { tcp udp } from any to any user root no state\n")
 	}
 	rules.WriteString("block drop out quick all\n")
-	if _, err := run(rules.String(), "-a", anchor, "-f", "-"); err != nil {
+	if _, err := run(rules.String(), "-a", tunFenceAnchor, "-f", "-"); err != nil {
 		return err
 	}
 	mainRules, err := run("", "-sr")
@@ -321,5 +333,10 @@ pass out quick inet6 proto icmp6 icmp6-type { 133, 135, 136 } no state
 	if err == nil && !strings.Contains(info, "Status: Enabled") {
 		_, err = run("", "-e")
 	}
+	return err
+}
+
+func darwinTunReleaseFence(run func(string, ...string) (string, error)) error {
+	_, err := run("", "-a", tunFenceAnchor, "-F", "rules")
 	return err
 }

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"os"
@@ -10,9 +11,11 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-func tunFence(string, ...string) error { return errors.ErrUnsupported }
+func tunApplyFence(context.Context, string, ...string) error { return errors.ErrUnsupported }
 
-func tunAcquireFence() (*os.File, error) { return nil, errors.ErrUnsupported }
+func tunReleaseFence() error { return errors.ErrUnsupported }
+
+func tunAcquireFenceLock() (*os.File, error) { return nil, errors.ErrUnsupported }
 
 // tunNewBatchDevice returns the device unchanged; batched tun io is a
 // darwin-only workaround for the BatchSize()==1 utun device. On linux the

@@ -152,7 +152,7 @@ pass out quick inet6 proto icmp6 icmp6-type { 133, 135, 136 } no state
 		"-224.0.1.0/24", "-fe00::/8", "-fec0::1",
 	}
 	for _, device := range []string{"", "utun53", "", "", "utun54", ""} {
-		if err := darwinTunFence(device, exclude, run); err != nil {
+		if err := darwinTunApplyFence(device, exclude, run); err != nil {
 			t.Fatal(err)
 		}
 		want := base
@@ -177,10 +177,10 @@ pass out quick proto { tcp udp } from any to any user root no state
 	}
 	locked := rules
 	failed = true
-	if err := darwinTunFence("utun55", nil, run); err == nil || rules != locked {
+	if err := darwinTunApplyFence("utun55", nil, run); err == nil || rules != locked {
 		t.Fatal("failed restart released PF")
 	}
-	if err := darwinTunFence("release", exclude, run); err != nil || rules != "" {
+	if err := darwinTunReleaseFence(run); err != nil || rules != "" {
 		t.Fatal("explicit release failed")
 	}
 }
