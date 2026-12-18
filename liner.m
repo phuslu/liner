@@ -195,6 +195,10 @@ static NSString *TrimSpaces(NSString *value) {
 @property(nonatomic, copy) NSString *executable;
 @property(nonatomic, copy) NSArray<NSString *> *arguments;
 @property(nonatomic, copy) NSString *display;
+@property(nonatomic, strong) NSFileHandle *childStdin;
+@property(nonatomic, strong) dispatch_group_t pipes;
+@property(nonatomic) BOOL fenceLocked;
+@property(atomic) BOOL ready;
 + (instancetype)commandWithExecutable:(NSString *)executable arguments:(NSArray<NSString *> *)arguments display:(NSString *)display;
 @end
 
@@ -260,7 +264,7 @@ static NSString *TrimSpaces(NSString *value) {
 @property(nonatomic, strong) NSWindow *consoleWindow;
 @property(nonatomic, strong) NSTextView *consoleView;
 @property(nonatomic, strong) NSTask *childProcess;
-@property(nonatomic, strong) NSFileHandle *childStdin;
+@property(nonatomic, strong) ChildCommand *lastCommand;
 @property(nonatomic) AuthorizationRef authorization;
 @property(nonatomic, strong) NSMutableSet<NSNumber *> *expectedTerminationPIDs;
 @property(nonatomic) BOOL terminatingFromSignal;
@@ -1232,6 +1236,7 @@ static NSString *TrimSpaces(NSString *value) {
     }
 
     // Keep the old TUN alive throughout the authorization prompt.
+    BOOL previousProtected = NO;
     if (restart) {
         // Older binaries ignore --check-config. --version keeps them from starting a second server.
         NSDictionary *check = [self runSync:command.executable arguments:@[@"--version", @"--check-config", configFile] environment:environment captureStderr:NO error:nil];
@@ -1239,11 +1244,17 @@ static NSString *TrimSpaces(NSString *value) {
             [self appendToConsole:@"Profile check failed. Keeping the current process.\n" color:self.ansiColors[1]];
             return NO;
         }
-        if (![self stopChildWithSignal:SIGHUP]) {
-            [self appendToConsole:[NSString stringWithFormat:@"Restart aborted: %@ is still running.\n", self.childBin] color:self.ansiColors[1]];
-            return NO;
+        if (self.childProcess) {
+            if (![self stopChildWithSignal:SIGHUP]) {
+                return NO;
+            }
+            previousProtected = self.lastCommand.fenceLocked;
         }
         self.consoleView.string = @"";
+    }
+    if (self.childProcess) {
+        [self appendToConsole:@"旧进程状态未知，已取消启动。\n" color:self.ansiColors[1]];
+        return NO;
     }
 
     if (requiresAdmin) {
@@ -1281,11 +1292,14 @@ static NSString *TrimSpaces(NSString *value) {
         task.arguments = [command.arguments arrayByAddingObject:configFile];
     }
 
-    [self startReading:stdoutPipe task:task];
-    [self startReading:stderrPipe task:task];
+    dispatch_group_t pipes = dispatch_group_create();
+    command.pipes = pipes;
+    self.lastCommand = command;
+    dispatch_group_enter(pipes);
+    dispatch_group_enter(pipes);
     __weak typeof(self) weakSelf = self;
     task.terminationHandler = ^(NSTask *finishedTask) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_group_notify(pipes, dispatch_get_main_queue(), ^{
             [weakSelf childDidTerminate:finishedTask];
         });
     };
@@ -1296,14 +1310,15 @@ static NSString *TrimSpaces(NSString *value) {
         if (self.childProcess == task) {
             self.childProcess = nil;
         }
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil;
-        stderrPipe.fileHandleForReading.readabilityHandler = nil;
+        dispatch_group_leave(pipes);
+        dispatch_group_leave(pipes);
         [self appendToConsole:[NSString stringWithFormat:@"Failed to start %@: %@\n", self.childBin, error.localizedDescription] color:self.ansiColors[1]];
         [self updateProcessMenuState];
         return NO;
     }
-    [self closeChildStdin];
-    self.childStdin = stdinPipe.fileHandleForWriting;
+    command.childStdin = stdinPipe.fileHandleForWriting;
+    [self startReading:stdoutPipe task:task previousProtected:previousProtected];
+    [self startReading:stderrPipe task:task previousProtected:previousProtected];
 
     [self updateProcessMenuState];
     [self updateProxyMenuState];
@@ -1329,13 +1344,12 @@ static NSString *TrimSpaces(NSString *value) {
     if (![task launchAndReturnError:error]) {
         return nil;
     }
-    [task waitUntilExit];
-
     NSString *stderrText = @"";
     if (stderrPipe) {
         NSData *data = [stderrPipe.fileHandleForReading readDataToEndOfFile];
         stderrText = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
     }
+    [task waitUntilExit];
     return @{@"status": @(task.terminationStatus), @"stderr": stderrText};
 }
 
@@ -1480,10 +1494,53 @@ static NSString *TrimSpaces(NSString *value) {
     }
 }
 
-- (void)startReading:(NSPipe *)pipe task:(NSTask *)task {
+- (void)promptReleaseFence:(NSTask *)runningTask {
+    ChildCommand *command = self.lastCommand;
+    BOOL (^current)(void) = ^BOOL{
+        return self.lastCommand == command && self.childProcess == runningTask &&
+            (!runningTask || (runningTask.isRunning && !command.fenceLocked));
+    };
+    if (!current()) {
+        return;
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = runningTask ? @"上一个配置开启了断网保护，当前配置没有开启。是否解除断网保护？"
+                                    : @"开启了断网保护的 liner 异常退出。是否解除断网保护？";
+    [alert addButtonWithTitle:@"解除"];
+    [alert addButtonWithTitle:@"保留"];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([alert runModal] != NSAlertFirstButtonReturn || !current()) {
+        return;
+    }
+
+    NSDictionary *environment = NSProcessInfo.processInfo.environment;
+    NSArray *args = @[@"-n", @"--", command.executable, @"--release-tun-fence"];
+    NSError *error = nil;
+    NSDictionary *result = [self runSync:@"/usr/bin/sudo" arguments:args environment:environment captureStderr:YES error:&error];
+    if (result && [result[@"status"] intValue] != 0 && current() && ![self sudoCredentialsAvailable:environment]) {
+        NSDictionary *auth = [self authorizeSudo:environment];
+        if (![auth[@"ok"] boolValue]) {
+            [self appendToConsole:[NSString stringWithFormat:@"%@\n", auth[@"message"]] color:self.ansiColors[1]];
+        } else if (current()) {
+            result = [self runSync:@"/usr/bin/sudo" arguments:args environment:environment captureStderr:YES error:&error];
+        }
+    }
+    [self showConsole:nil];
+    if (result && [result[@"status"] intValue] == 0) {
+        [self appendToConsole:@"断网保护已解除。\n" color:self.ansiColors[2]];
+    } else {
+        NSString *message = result ? result[@"stderr"] : error.localizedDescription;
+        [self appendToConsole:[NSString stringWithFormat:@"解除断网保护失败。\n%@\n", message] color:self.ansiColors[1]];
+    }
+}
+
+- (void)startReading:(NSPipe *)pipe task:(NSTask *)task previousProtected:(BOOL)previousProtected {
     __weak NSTask *source = task;
     NSFileHandle *handle = pipe.fileHandleForReading;
     __weak typeof(self) weakSelf = self;
+    ChildCommand *command = self.lastCommand;
+    NSMutableData *line = [NSMutableData data];
+    NSData *ready = [@"liner listeners ready" dataUsingEncoding:NSUTF8StringEncoding];
     // The reader never waits for the main thread: output is coalesced into one
     // pending flush and the backlog is capped, so a log burst cannot queue up
     // minutes of main-thread work and freeze the menu.
@@ -1493,7 +1550,40 @@ static NSString *TrimSpaces(NSString *value) {
         NSData *data = readHandle.availableData;
         if (data.length == 0) {
             readHandle.readabilityHandler = nil;
+            // The main thread may be waiting for sudo and both pipes.
+            dispatch_group_leave(command.pipes);
             return;
+        }
+        if (!command.ready) {
+            @synchronized (command) {
+                const uint8_t *p = data.bytes, *end = p + data.length;
+                while (p < end && !command.ready) {
+                    const uint8_t *nl = memchr(p, '\n', end - p);
+                    [line appendBytes:p length:(nl ?: end) - p];
+                    if (!nl) {
+                        break;
+                    }
+                    if ([line isEqualToData:ready]) {
+                        command.ready = YES;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (source.isRunning && weakSelf.childProcess == source) {
+                                [weakSelf sendNotificationWithTitle:weakSelf.appTitle body:@"Listeners ready."];
+                                if (previousProtected && !command.fenceLocked) {
+                                    [weakSelf promptReleaseFence:source];
+                                }
+                            }
+                        });
+                    } else if (!command.fenceLocked) {
+                        id entry = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
+                        id message = [entry isKindOfClass:NSDictionary.class] ? entry[@"message"] : nil;
+                        if ([message isKindOfClass:NSString.class] && [message hasPrefix:@"tun fence locked"]) {
+                            command.fenceLocked = YES;
+                        }
+                    }
+                    line.length = 0;
+                    p = nl + 1;
+                }
+            }
         }
         NSString *chunk = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding] ?: @"";
         @synchronized (pending) {
@@ -1512,9 +1602,6 @@ static NSString *TrimSpaces(NSString *value) {
                 text = [pending copy];
                 [pending setString:@""];
                 scheduled = NO;
-            }
-            if (source.isRunning && weakSelf.childProcess == source && [text containsString:@"liner listeners ready\n"]) {
-                [weakSelf sendNotificationWithTitle:weakSelf.appTitle body:@"Listeners ready."];
             }
             [weakSelf handleIncoming:text];
         });
@@ -1557,47 +1644,57 @@ static NSString *TrimSpaces(NSString *value) {
         return YES;
     }
 
-    [self.expectedTerminationPIDs addObject:@(task.processIdentifier)];
-    if (task.isRunning) {
-        kill(task.processIdentifier, signalNumber);
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:ChildStopTimeout];
+    NSNumber *pid = @(task.processIdentifier);
+    if (!task.isRunning) {
+        [self appendToConsole:@"旧进程状态未知，已取消操作。\n" color:self.ansiColors[1]];
+        return NO;
+    }
+    if (kill(task.processIdentifier, signalNumber) != 0) {
+        [self appendToConsole:[NSString stringWithFormat:@"Failed to signal %@: %s\n", self.childBin, strerror(errno)] color:self.ansiColors[1]];
+        return NO;
+    }
+    [self.expectedTerminationPIDs addObject:pid];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:ChildStopTimeout];
+    while (task.isRunning && [deadline timeIntervalSinceNow] > 0) {
+        [NSThread sleepForTimeInterval:0.05];
+    }
+    if (task.isRunning && signalNumber != SIGHUP) {
+        [self appendToConsole:[NSString stringWithFormat:@"%@ did not exit after %ds; killing it.\n", self.childBin, (int)ChildStopTimeout] color:self.ansiColors[3]];
+        // SIGKILL reaches sudo only; EOF still stops liner behind it. A stop
+        // releases the fence anyway, unlike a SIGHUP handover.
+        [self.lastCommand.childStdin closeAndReturnError:nil];
+        self.lastCommand.childStdin = nil;
+        if (kill(task.processIdentifier, SIGKILL) != 0) {
+            [self appendToConsole:[NSString stringWithFormat:@"Failed to kill %@: %s\n", self.childBin, strerror(errno)] color:self.ansiColors[1]];
+        }
+        deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
         while (task.isRunning && [deadline timeIntervalSinceNow] > 0) {
             [NSThread sleepForTimeInterval:0.05];
         }
-        if (task.isRunning) {
-            [self appendToConsole:[NSString stringWithFormat:@"%@ did not exit after %ds; killing it.\n", self.childBin, (int)ChildStopTimeout] color:self.ansiColors[3]];
-            // SIGKILL reaches sudo only; EOF still stops liner behind it.
-            [self closeChildStdin];
-            kill(task.processIdentifier, SIGKILL);
-            NSDate *killDeadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
-            while (task.isRunning && [killDeadline timeIntervalSinceNow] > 0) {
-                [NSThread sleepForTimeInterval:0.05];
-            }
+    }
+
+    NSTimeInterval remaining = MAX(0, deadline.timeIntervalSinceNow);
+    if (task.isRunning || dispatch_group_wait(self.lastCommand.pipes, dispatch_time(DISPATCH_TIME_NOW, remaining * NSEC_PER_SEC)) != 0) {
+        if (signalNumber == SIGHUP) {
+            [self.expectedTerminationPIDs removeObject:pid];
         }
+        [self appendToConsole:@"等待退出超时，旧进程状态未知，已取消操作。\n" color:self.ansiColors[1]];
+        return NO;
     }
-
-    BOOL stopped = !task.isRunning;
-    if (self.childProcess == task && stopped) {
-        self.childProcess = nil;
-    }
-    [self updateProcessMenuState];
-    [self updateProxyMenuState];
-    return stopped;
-}
-
-- (void)closeChildStdin {
-    [self.childStdin closeAndReturnError:nil];
-    self.childStdin = nil;
+    [self childDidTerminate:task];
+    return YES;
 }
 
 - (void)childDidTerminate:(NSTask *)task {
+    if (self.childProcess != task) {
+        return;
+    }
     NSNumber *pid = @(task.processIdentifier);
     BOOL expected = [self.expectedTerminationPIDs containsObject:pid];
     [self.expectedTerminationPIDs removeObject:pid];
-    if (self.childProcess == task) {
-        self.childProcess = nil;
-        [self closeChildStdin];
-    }
+    self.childProcess = nil;
+    [self.lastCommand.childStdin closeAndReturnError:nil];
+    self.lastCommand.childStdin = nil;
     [self updateProcessMenuState];
     [self updateProxyMenuState];
     if (expected) {
@@ -1611,6 +1708,9 @@ static NSString *TrimSpaces(NSString *value) {
     self.statusItem.button.toolTip = [NSString stringWithFormat:@"%@ stopped: %@", self.appTitle, reason];
     [self showConsole:nil];
     [self sendNotificationWithTitle:self.appTitle body:[NSString stringWithFormat:@"%@ stopped: %@", self.childBin, reason]];
+    if (self.lastCommand.fenceLocked && self.lastCommand.ready) {
+        [self promptReleaseFence:nil];
+    }
 }
 
 - (void)applyANSICodes:(NSString *)codeString {

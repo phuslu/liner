@@ -794,8 +794,8 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		}
 	}
 	if h.Config.Killswitch {
-		if err := tunFence(h.name); err != nil {
-			if lockErr := tunFence(""); lockErr != nil {
+		if err := tunFence(h.name, h.Config.Routes); err != nil {
+			if lockErr := tunFence("", nil); lockErr != nil {
 				log.Error().Err(lockErr).Str("tun_name", h.name).Msg("lock tun fence failed")
 			}
 			return fmt.Errorf("enable tun fence: %w", err)
@@ -813,7 +813,7 @@ func (h *TunHandler) Unload() error {
 			h.cancel()
 		}
 		if h.Config.Killswitch {
-			if err := tunFence(""); err != nil {
+			if err := tunFence("", nil); err != nil {
 				log.Error().Err(err).Str("tun_name", h.name).Msg("lock tun fence failed")
 			}
 		}

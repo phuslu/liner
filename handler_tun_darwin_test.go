@@ -137,21 +137,50 @@ func TestTunDarwinFenceHandoff(t *testing.T) {
 		}
 		return "", nil
 	}
+	const base = `pass out quick on lo0 all no state
+pass out quick inet proto udp from any port 68 to any port 67 no state
+pass out quick inet6 proto udp from any port 546 to any port 547 no state
+pass out quick inet6 proto icmp6 icmp6-type { 133, 135, 136 } no state
+`
+	const block = "block drop out quick all\n"
+	exclude := []string{
+		"- 10.2.3.4/8 ", "-10.0.0.0/8", "-172.31.255.255", "-192.168.1.2/24",
+		"-100.64.0.0/10", "-169.254.10.1", "-224.0.0.255", "-fd12::1/7", "-fe80::1",
+		"-::ffff:10.1.2.3", "-10.1.2.3/32", "-::ffff:10.1.2.4/128", "-::ffff:10.1.2.5%en0",
+		"10.2.3.4", "-example.org", "-fe80::2%en0", "-fe80::3%en0/128", "-8.8.8.0/24",
+		"-0.0.0.0/0", "-::/0", "-10.0.0.0/7", "-172.32.0.0/12", "-100.128.0.0",
+		"-224.0.1.0/24", "-fe00::/8", "-fec0::1",
+	}
 	for _, device := range []string{"", "utun53", "", "", "utun54", ""} {
-		if err := darwinTunFence(device, run); err != nil {
+		if err := darwinTunFence(device, exclude, run); err != nil {
 			t.Fatal(err)
 		}
-		if !enabled || !strings.HasSuffix(rules, "block drop out quick all\n") ||
-			strings.Contains(rules, "user root") != (device != "") || strings.Contains(rules, "on utun") != (device != "") {
-			t.Fatal(rules)
+		want := base
+		if device != "" {
+			want += `pass out quick proto { tcp udp } from any to any port 53 user _mdnsresponder no state
+pass out quick from any to 10.0.0.0/8 no state
+pass out quick from any to 172.31.255.255/32 no state
+pass out quick from any to 192.168.1.0/24 no state
+pass out quick from any to 100.64.0.0/10 no state
+pass out quick from any to 169.254.10.1/32 no state
+pass out quick from any to 224.0.0.255/32 no state
+pass out quick from any to fc00::/7 no state
+pass out quick from any to fe80::1/128 no state
+pass out quick from any to 10.1.2.3/32 no state
+pass out quick on ` + device + ` all no state
+pass out quick proto { tcp udp } from any to any user root no state
+`
+		}
+		if !enabled || rules != want+block {
+			t.Fatalf("device %q: enabled=%t, rules:\n%s", device, enabled, rules)
 		}
 	}
 	locked := rules
 	failed = true
-	if err := darwinTunFence("utun55", run); err == nil || rules != locked {
+	if err := darwinTunFence("utun55", nil, run); err == nil || rules != locked {
 		t.Fatal("failed restart released PF")
 	}
-	if err := darwinTunFence("release", run); err != nil || rules != "" {
+	if err := darwinTunFence("release", exclude, run); err != nil || rules != "" {
 		t.Fatal("explicit release failed")
 	}
 }

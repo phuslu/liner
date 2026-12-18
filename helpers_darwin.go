@@ -967,6 +967,14 @@ func KillPid(pid int, sig syscall.Signal) error {
 	return syscall.Kill(pid, sig)
 }
 
+func uiNotifyFile() (*os.File, error) {
+	fd, err := unix.FcntlInt(2, unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), "liner-ui-notify"), nil
+}
+
 func RedirectOutputToFile(filename string, flag int) error {
 	file, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|flag, 0644)
 	if err != nil {

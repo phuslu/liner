@@ -129,7 +129,7 @@ func main() {
 			log.Fatal().Err(err).Msg("acquire tun fence failed")
 		}
 		defer owner.Close()
-		if err := tunFence("release"); err != nil {
+		if err := tunFence("release", nil); err != nil {
 			log.Fatal().Err(err).Msg("release tun fence failed")
 		}
 		return
@@ -158,13 +158,22 @@ func main() {
 	if checkConfig {
 		return
 	}
+	var notify *os.File
+	if os.Getenv("LINER_UI_NOTIFY") == "1" {
+		notify, err = uiNotifyFile()
+		if err != nil {
+			log.Fatal().Err(err).Msg("duplicate ui notify pipe failed")
+		}
+		// The UI waits for EOF even when stderr is redirected to a file.
+		defer runtime.KeepAlive(notify)
+	}
 	if protected {
 		fenceOwner, err := lockTunFence()
 		if err != nil {
 			log.Fatal().Err(err).Msg("acquire tun fence failed")
 		}
 		defer fenceOwner.Close()
-		if err := tunFence(""); err != nil {
+		if err := tunFence("", nil); err != nil {
 			log.Fatal().Err(err).Msg("lock tun fence failed")
 		}
 		log.Info().Msg("tun fence locked, restart with killswitch or use --release-tun-fence after a failed start")
@@ -1363,7 +1372,7 @@ func main() {
 	// A log pipe whose reader is gone (a force quit UI) must not kill liner
 	// before it removes its routes. Notify would also catch child stdin pipes.
 	signal.Ignore(syscall.SIGPIPE)
-	if os.Getenv("LINER_UI_NOTIFY") == "1" {
+	if notify != nil {
 		// The UI holds the only write end of stdin, so EOF means the UI is
 		// gone, even after a force quit. Stop as if it had sent SIGTERM.
 		go func() {
@@ -1388,7 +1397,7 @@ func main() {
 	stop := func() {
 		exit()
 		if protected && <-stopping != syscall.SIGHUP {
-			if err := tunFence("release"); err != nil {
+			if err := tunFence("release", nil); err != nil {
 				log.Error().Err(err).Msg("release tun fence failed")
 			}
 		}
@@ -1463,8 +1472,8 @@ func main() {
 		}
 	}
 
-	if os.Getenv("LINER_UI_NOTIFY") == "1" {
-		println("liner listeners ready")
+	if notify != nil {
+		notify.WriteString("liner listeners ready\n")
 	}
 
 	for _, job := range config.Cron {

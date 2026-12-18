@@ -10,7 +10,7 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-func tunFence(string) error { return errors.ErrUnsupported }
+func tunFence(string, []string) error { return errors.ErrUnsupported }
 
 func lockTunFence() (*os.File, error) { return nil, errors.ErrUnsupported }
 
