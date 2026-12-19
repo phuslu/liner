@@ -38,7 +38,7 @@ type HTTPDialer struct {
 	IdleTimeout time.Duration
 	Headers     []string
 	Dialer      Dialer
-	TLSCache    chrometls.SessionCache
+	TLSCache    chrometls.ClientSessionCache
 	Logger      *slog.Logger
 	DnsResolver *DnsResolver
 

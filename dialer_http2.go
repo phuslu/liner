@@ -36,7 +36,7 @@ type HTTP2Dialer struct {
 	IdleTimeout time.Duration
 
 	Logger   *slog.Logger
-	TLSCache chrometls.SessionCache
+	TLSCache chrometls.ClientSessionCache
 	Dialer   Dialer
 
 	mu        sync.Mutex
