@@ -504,6 +504,40 @@ type TinyAuthUserInfo struct {
 	} `json:"tailscale"`
 }
 
+// Only the original web middleware displays the response body on failure.
+func queryTinyAuth(ctx context.Context, transport *http.Transport, host, cookie string, limit int64) (*TinyAuthUserInfo, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://%s/api/context/user", host), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	req.Header.Add("Cookie", cookie)
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invaild tinyauth response: %w", err)
+	}
+	defer resp.Body.Close()
+	var body io.Reader = resp.Body
+	if limit > 0 {
+		body = io.LimitReader(body, limit+1)
+	}
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invaild tinyauth response: %w", err)
+	}
+	if limit > 0 && int64(len(data)) > limit {
+		return nil, nil, fmt.Errorf("tinyauth response exceeds %d bytes", limit)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, data, fmt.Errorf("invalid tinyauth status: %d", resp.StatusCode)
+	}
+	info := new(TinyAuthUserInfo)
+	err = json.Unmarshal(data, info)
+	if err != nil {
+		return nil, data, fmt.Errorf("invalid tinyauth JSON")
+	}
+	return info, nil, nil
+}
+
 func (m *HTTPWebMiddlewareTinyAuth) Load(ctx context.Context) error {
 	m.prefix = strings.TrimSuffix(m.Location, "/") + "/"
 	m.userinfo = lru.NewTTLCache[string, *TinyAuthUserInfo](2048)
@@ -531,27 +565,12 @@ func (m *HTTPWebMiddlewareTinyAuth) ServeHTTP(rw http.ResponseWriter, req *http.
 			return
 		}
 		info, err, _ := m.userinfo.GetOrLoad(req.Context(), cookie, func(ctx context.Context, cookie string) (*TinyAuthUserInfo, time.Duration, error) {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://%s/api/context/user", m.TinyAuth), nil)
+			info, body, err := queryTinyAuth(ctx, m.Transport, m.TinyAuth, cookie, 0)
 			if err != nil {
+				if body != nil {
+					return nil, 0, fmt.Errorf("invaild tinyauth response: %s", body)
+				}
 				return nil, 0, err
-			}
-			req.Header.Add("Cookie", cookie)
-			resp, err := m.Transport.RoundTrip(req)
-			if err != nil {
-				return nil, 0, fmt.Errorf("invaild tinyauth response: %w", err)
-			}
-			defer resp.Body.Close()
-			data, err := io.ReadAll(resp.Body)
-			if err != nil {
-				return nil, 0, fmt.Errorf("invaild tinyauth response: %w", err)
-			}
-			if resp.StatusCode != http.StatusOK {
-				return nil, 0, fmt.Errorf("invaild tinyauth response: %s", data)
-			}
-			info := new(TinyAuthUserInfo)
-			err = json.Unmarshal(data, info)
-			if err != nil {
-				return nil, 0, fmt.Errorf("invaild tinyauth response: %s", data)
 			}
 			return info, 15 * time.Minute, nil
 		})
