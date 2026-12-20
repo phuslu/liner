@@ -137,6 +137,22 @@ type netDevice struct {
 	recent      *atomic.Pointer[netAuth]
 }
 
+func (src *netDevice) allows(dst *netDevice) bool {
+	for _, allow := range src.allowNames {
+		if group, ok := strings.CutPrefix(allow, "@"); ok {
+			if group == "own" {
+				group = src.group
+			}
+			if group == dst.group {
+				return true
+			}
+		} else if allow == "*" || allow == dst.name {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *netDevice) hasExit() bool {
 	return d.exitNode || len(d.routes) != 0
 }
@@ -860,6 +876,8 @@ type netAuth struct {
 	ip netip.Addr
 }
 
+const netNameTTL = 30 // seconds
+
 type netState struct {
 	groups                map[string]netGroup
 	admins                map[string]netAdmin
@@ -869,7 +887,9 @@ type netState struct {
 	services              *xsync.Map[string, *netRegistration]
 	exits                 *xsync.Map[string, *netRegistration]
 
-	writeMu  sync.Mutex // Management writers take this before mu.
+	writeMu    sync.Mutex               // Management writers take this before mu.
+	reuseAfter map[netip.Addr]time.Time // LAN addresses, protected by writeMu
+
 	mu       sync.Mutex
 	accounts map[string]*netAccount
 	pending  map[string]*netRegistration
@@ -1094,6 +1114,25 @@ func (s *netState) publish(next *netSnapshot, info os.FileInfo) {
 	s.deviceFile = info
 	s.snapshot.Store(next)
 	s.mu.Unlock()
+
+	// Start the hold after publication, even if the last port was withdrawn
+	// before the device moved. Readers may still have its previous DNS answer.
+	if old != nil && len(old.lans) != 0 {
+		now := time.Now()
+		for addr, until := range s.reuseAfter {
+			if !now.Before(until) {
+				delete(s.reuseAfter, addr)
+			}
+		}
+		for addr, d := range old.byAddr {
+			if next.byAddr[addr] == nil && s.groups[d.group].lan.IsValid() {
+				if s.reuseAfter == nil {
+					s.reuseAfter = make(map[netip.Addr]time.Time)
+				}
+				s.reuseAfter[addr] = now.Add(netNameTTL * time.Second)
+			}
+		}
+	}
 }
 
 type netRegistration struct {
@@ -1951,37 +1990,27 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 		}
 		exit.device = dst.name
 	}
-	for _, allow := range src.allowNames {
-		if group, ok := strings.CutPrefix(allow, "@"); ok {
-			if group == "own" {
-				group = src.group
-			}
-			if group != dst.group {
-				continue
-			}
-		} else if allow != "*" && allow != dst.name {
-			continue
-		}
-		var r *netRegistration
-		if exit.device != "" {
-			r, _ = s.exits.Load(dst.name)
-		} else {
-			r, _ = s.services.Load(key)
-		}
-		if r == nil || r.name != dst.name || r.generation.Load() != dst.generation {
-			return nil, exit, "offline"
-		}
-		if target.IsValid() {
-			// Translate only on the authorized exit. Never route the restored IP again.
-			if real, ok := snap.realByAlias[exit.route]; ok {
-				ip := replaceNetPrefix(target.Addr(), exit.route, real)
-				target = netip.AddrPortFrom(ip, target.Port())
-			}
-			exit.target = target.String()
-		}
-		return r, exit, ""
+	if !src.allows(dst) {
+		return nil, exit, "outside allow_names"
 	}
-	return nil, exit, "outside allow_names"
+	var r *netRegistration
+	if exit.device != "" {
+		r, _ = s.exits.Load(dst.name)
+	} else {
+		r, _ = s.services.Load(key)
+	}
+	if r == nil || r.name != dst.name || r.generation.Load() != dst.generation {
+		return nil, exit, "offline"
+	}
+	if target.IsValid() {
+		// Translate only on the authorized exit. Never route the restored IP again.
+		if real, ok := snap.realByAlias[exit.route]; ok {
+			ip := replaceNetPrefix(target.Addr(), exit.route, real)
+			target = netip.AddrPortFrom(ip, target.Port())
+		}
+		exit.target = target.String()
+	}
+	return r, exit, ""
 }
 
 func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {

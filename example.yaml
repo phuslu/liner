@@ -204,6 +204,11 @@ https:
           subnet: 240.128.0.0/16
           # Optional LAN prefix for the default group. Keep the same prefix
           # length as subnet and avoid local networks and exit routes.
+          # GET /console/api/names uses device Basic auth. Access devices
+          # see allowed services with a LAN address, even while offline.
+          # Cache in memory for at most 30s from request start. Released
+          # LAN addresses are held for 30s. Restart clears this hold, so
+          # let old answers expire before reassigning addresses on restart.
           # lan: 10.200.0.0/16
           groups:
             # Set expose: true only to share services with all legacy paths

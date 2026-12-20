@@ -125,6 +125,16 @@ type consoleList[T any] struct {
 	Forcing int `json:"forcing,omitempty"`
 }
 
+type consoleName struct {
+	Name    string     `json:"name"`
+	Address netip.Addr `json:"address"`
+}
+
+type consoleNames struct {
+	TTL   int           `json:"ttl"`
+	Items []consoleName `json:"items"`
+}
+
 type consoleErrorResponse struct {
 	Error struct {
 		Code       string `json:"code"`
@@ -384,6 +394,15 @@ func (h *HTTPWebConsoleHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 	case !api:
 		consoleError(w, 404, 0)
 		return
+	case req.Method == "GET" && action == "names":
+		if req.TLS == nil || !req.TLS.HandshakeComplete {
+			consoleError(w, 425, 0)
+			return
+		}
+		if len(req.Header.Values("Authorization")) != 1 {
+			consoleError(w, 401, 0)
+			return
+		}
 	case req.Method == "GET" && (poll && id != "" && !strings.Contains(id, "/") ||
 		slices.Contains([]string{"self", "devices", "services", "routes", "pending", "groups", "keys"}, action)):
 	case req.Method == "POST" && slices.Contains([]string{"join", "approve", "deny", "revoke", "set", "keys", "keys/revoke"}, action):
@@ -403,17 +422,26 @@ func (h *HTTPWebConsoleHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if poll || action == "join" || action == "self" {
+	deviceQuery := action == "self" || action == "names"
+	if poll || action == "join" || deviceQuery {
 		ri := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo)
 		ip := ri.RemoteAddr.Addr()
-		if action == "self" {
+		if deviceQuery {
 			snap := h.State.snapshot.Load()
 			d := snap.authenticate(&ri.AuthUserInfo, ip)
 			if d == nil {
 				consoleError(w, 401, 0)
 				return
 			}
-			json.NewEncoder(w).Encode(consoleResult[consoleJoinResult]{h.approved(snap, d)})
+			if action == "self" {
+				json.NewEncoder(w).Encode(consoleResult[consoleJoinResult]{h.approved(snap, d)})
+				return
+			}
+			if !d.allowProxy {
+				consoleError(w, 403, 0)
+				return
+			}
+			json.NewEncoder(w).Encode(h.names(snap, d))
 			return
 		}
 		if !poll {
@@ -1023,6 +1051,22 @@ func (d *netDevice) grant(aliases map[netip.Prefix]netip.Prefix) ConsoleGrant {
 	return g
 }
 
+func (h *HTTPWebConsoleHandler) names(snap *netSnapshot, d *netDevice) consoleNames {
+	out := consoleNames{TTL: netNameTTL, Items: []consoleName{}}
+	for _, dst := range snap.byAddr {
+		g := h.State.groups[dst.group]
+		if !dst.allowTunnel || len(dst.ports) == 0 || !g.lan.IsValid() || !d.allows(dst) {
+			continue
+		}
+		out.Items = append(out.Items, consoleName{
+			Name:    dst.name + ".liner",
+			Address: replaceNetPrefix(dst.address, g.subnet, g.lan),
+		})
+	}
+	slices.SortFunc(out.Items, func(a, b consoleName) int { return cmp.Compare(a.Name, b.Name) })
+	return out
+}
+
 func (h *HTTPWebConsoleHandler) approved(snap *netSnapshot, d *netDevice) consoleJoinResult {
 	g := d.grant(nil)
 	out := consoleJoinResult{Status: "approved", ConsoleGrant: &g}
@@ -1033,8 +1077,7 @@ func (h *HTTPWebConsoleHandler) approved(snap *netSnapshot, d *netDevice) consol
 		out.AvailableRoutes = []string{}
 		for _, r := range snap.routes {
 			dst := snap.byAddr[r.address]
-			if slices.Contains(d.allowNames, "*") || slices.Contains(d.allowNames, dst.name) ||
-				slices.Contains(d.allowNames, "@"+dst.group) || d.group == dst.group && slices.Contains(d.allowNames, "@own") {
+			if d.allows(dst) {
 				out.AvailableRoutes = append(out.AvailableRoutes, r.prefix.String())
 			}
 		}
@@ -1092,6 +1135,7 @@ func (h *HTTPWebConsoleHandler) allocate(snap *netSnapshot, d *netDevice, reques
 	if !ok {
 		return 400
 	}
+	now := time.Now()
 	reserved := g.reserved[d.name]
 	if reserved.IsValid() {
 		if requested != "" && requested != reserved.String() {
@@ -1110,7 +1154,7 @@ func (h *HTTPWebConsoleHandler) allocate(snap *netSnapshot, d *netDevice, reques
 		s.mu.Lock()
 		busy := s.occupied[addr] != 0
 		s.mu.Unlock()
-		if busy || snap.byAddr[addr] != nil || g.owners[addr] != "" && addr != reserved ||
+		if busy || snap.byAddr[addr] != nil || now.Before(s.reuseAfter[addr]) || g.owners[addr] != "" && addr != reserved ||
 			h.held[addr] != nil && h.held[addr] != key {
 			return 409
 		}
@@ -1118,7 +1162,7 @@ func (h *HTTPWebConsoleHandler) allocate(snap *netSnapshot, d *netDevice, reques
 		return 0
 	}
 	for addr := g.subnet.Addr().Next(); g.host(addr); addr = addr.Next() {
-		if g.owners[addr] != "" || snap.byAddr[addr] != nil || h.held[addr] != nil {
+		if g.owners[addr] != "" || snap.byAddr[addr] != nil || h.held[addr] != nil || now.Before(s.reuseAfter[addr]) {
 			continue
 		}
 		s.mu.Lock()

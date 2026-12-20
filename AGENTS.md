@@ -186,8 +186,13 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   in `HTTPTunnelHandler`, sharing the trust boundary with HTTP/1.1 and HTTP/2.
 - Authenticate mesh devices against the device snapshot, never through
   `auth_user.go`, comparing SHA-256 digests in constant time. Devices send
-  `Authorization` for registration and `/console/api/self`, and
-  `Proxy-Authorization` for access.
+  `Authorization` for registration, `/console/api/self` and `/console/api/names`,
+  and `Proxy-Authorization` for access.
+- Serve names from the same snapshot used for device authentication. Require
+  access and apply the same allow_names check as forwarding. Only include LAN
+  addresses of devices with approved service ports, including offline devices.
+  Bound the in-memory name cache by netNameTTL from request start. Hold freed
+  LAN addresses for that interval under writeMu after publishing the change.
 - Only administrators assign exit route aliases (`real via alias`). Keep
   gateway declarations and exit policies in real addresses. Advertise the
   visible prefix to access clients. Authorize the selected gateway before
