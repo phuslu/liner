@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/phuslu/log"
+	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
 )
 
@@ -319,24 +320,128 @@ func (ci *ConnOps) setTcpMaxPacingRate(rate int) error {
 	return errors.ErrUnsupported
 }
 
-func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes []netip.Prefix, metric int, bypassPrefixes []netip.Prefix) (func(), error) {
+func darwinTunRun(command string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	data, err := exec.CommandContext(ctx, command, args...).CombinedOutput()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	msg := strings.TrimSpace(string(data))
+	// route(8) exits 0 even when the routing socket refuses the request.
+	if err == nil && command == "route" && strings.Contains(msg, "writing to routing socket") {
+		err = errors.New("routing socket refused the request")
+	}
+	return msg, err
+}
+
+func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
+	ifis, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list tun mesh bypass interfaces: %w", err)
+	}
+	return darwinTunMeshBypass(name, ip, ifis, func() ([]route.Message, error) {
+		b, err := route.FetchRIB(unix.AF_INET, unix.NET_RT_DUMP, 0)
+		if err != nil {
+			return nil, err
+		}
+		return route.ParseRIB(unix.NET_RT_DUMP, b)
+	}, darwinTunRun)
+}
+
+func darwinTunMeshBypass(name string, ip netip.Addr, ifis []net.Interface, table func() ([]route.Message, error), run func(string, ...string) (string, error)) (func() error, error) {
+	if !ip.Is4() {
+		return nil, fmt.Errorf("tun mesh bypass requires IPv4: %s", ip)
+	}
+	// A destination lookup can hit the tun or an old scoped exit. Read the
+	// unscoped default and check for conflicts in the same IPv4 snapshot.
+	host := func(m *route.RouteMessage) bool {
+		// Ignore ephemeral host clones of a covering route.
+		if len(m.Addrs) == 0 || (m.Flags&unix.RTF_WASCLONED != 0 && m.Flags&unix.RTF_STATIC == 0) {
+			return false
+		}
+		dst, ok := m.Addrs[unix.RTAX_DST].(*route.Inet4Addr)
+		if !ok || dst.IP != ip.As4() {
+			return false
+		}
+		if m.Flags&unix.RTF_HOST != 0 {
+			return true
+		}
+		if len(m.Addrs) <= unix.RTAX_NETMASK {
+			return false
+		}
+		mask, ok := m.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr)
+		return ok && mask.IP == [4]byte{255, 255, 255, 255}
+	}
+	msgs, err := table()
+	if err != nil {
+		return nil, fmt.Errorf("read tun mesh bypass routes: %w", err)
+	}
+	var gateway netip.Addr
+	var iface net.Interface
+	for _, msg := range msgs {
+		m, ok := msg.(*route.RouteMessage)
+		if !ok {
+			continue
+		}
+		if host(m) {
+			return nil, fmt.Errorf("tun mesh bypass %s/32: route already exists", ip)
+		}
+		if gateway.IsValid() || !darwinDefaultRoute(m) || m.Flags&unix.RTF_GATEWAY == 0 || m.Flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE) != 0 {
+			continue
+		}
+		gw, ok := m.Addrs[unix.RTAX_GATEWAY].(*route.Inet4Addr)
+		if !ok {
+			continue
+		}
+		for _, ifi := range ifis {
+			if ifi.Index == m.Index && ifi.Name != name && ifi.Flags&(net.FlagLoopback|net.FlagPointToPoint) == 0 {
+				gateway, iface = netip.AddrFrom4(gw.IP), ifi
+				break
+			}
+		}
+	}
+	if !gateway.Is4() || gateway.IsUnspecified() {
+		return nil, fmt.Errorf("tun mesh bypass %s: no physical IPv4 default gateway", ip)
+	}
+	if msg, err := run("route", "-n", "add", "-host", "-proto1", "-proto2", ip.String(), gateway.String(), "-ifp", iface.Name); err != nil {
+		return nil, fmt.Errorf("add tun mesh bypass %s: %w: %s", ip, err, msg)
+	}
+	done := false
+	return func() error {
+		if done {
+			return nil
+		}
+		msgs, err := table()
+		if err != nil {
+			return fmt.Errorf("read tun mesh bypass routes: %w", err)
+		}
+		for _, msg := range msgs {
+			m, ok := msg.(*route.RouteMessage)
+			if !ok || m.Flags&unix.RTF_IFSCOPE != 0 || !host(m) {
+				continue
+			}
+			const own = unix.RTF_HOST | unix.RTF_GATEWAY | unix.RTF_STATIC | unix.RTF_PROTO1 | unix.RTF_PROTO2
+			if m.Index != iface.Index || m.Flags&own != own || m.Flags&unix.RTF_WASCLONED != 0 || len(m.Addrs) <= unix.RTAX_GATEWAY {
+				continue
+			}
+			gw, ok := m.Addrs[unix.RTAX_GATEWAY].(*route.Inet4Addr)
+			if !ok || gw.IP != gateway.As4() {
+				continue
+			}
+			if out, err := run("route", "-n", "delete", "-host", ip.String(), gateway.String()); err != nil && !strings.Contains(out, "not in table") {
+				return fmt.Errorf("delete tun mesh bypass %s: %w: %s", ip, err, out)
+			}
+			break
+		}
+		done = true
+		return nil
+	}, nil
+}
+
+func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes []netip.Prefix, metric int, bypassPrefixes []netip.Prefix, meshRoutes ...netip.Prefix) (func(), error) {
 	if !addressPrefix.Addr().Is4() {
 		return nil, errors.ErrUnsupported
-	}
-
-	run := func(command string, args ...string) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		data, err := exec.CommandContext(ctx, command, args...).CombinedOutput()
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		msg := strings.TrimSpace(string(data))
-		// route(8) exits 0 even when the routing socket refuses the request.
-		if err == nil && command == "route" && strings.Contains(msg, "writing to routing socket") {
-			err = errors.New("routing socket refused the request")
-		}
-		return msg, err
 	}
 	// A later call re-pins the routes that follow the physical network. The tun
 	// address and the routes into the tun are already in place then and must
@@ -353,10 +458,10 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	if err != nil {
 		return nil, fmt.Errorf("list tun route interfaces: %w", err)
 	}
-	return darwinConfigureTunInterface(name, addressPrefix, routePrefixes, bypassPrefixes, reconf, ifis, run)
+	return darwinConfigureTunInterface(name, addressPrefix, routePrefixes, bypassPrefixes, reconf, ifis, darwinTunRun, meshRoutes...)
 }
 
-func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes, bypassPrefixes []netip.Prefix, reconf bool, ifis []net.Interface, run func(string, ...string) (string, error)) (func(), error) {
+func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes, bypassPrefixes []netip.Prefix, reconf bool, ifis []net.Interface, run func(string, ...string) (string, error), meshRoutes ...netip.Prefix) (func(), error) {
 	routeProbeAddr := func(prefix netip.Prefix) netip.Addr {
 		addr := prefix.Addr()
 		if addr.Is6() && prefix.Bits() < addr.BitLen() {
@@ -692,22 +797,27 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 
 	var split [2]int
 	routes := make([]netip.Prefix, 0, len(routePrefixes))
+	var escapes []netip.Prefix
 	for _, route := range routePrefixes {
 		route = route.Masked()
 		if slices.Contains(routes, route) {
 			continue
 		}
 		routes = append(routes, route)
+		if slices.Contains(meshRoutes, route) {
+			continue
+		}
+		escapes = append(escapes, route)
 		if route.Bits() == 1 {
 			split[btoi(route.Addr().Is6())]++
 		}
 	}
-	if !reconf && len(routes) != 0 {
+	if !reconf && len(escapes) != 0 {
 		// A run that ended without cleanup, a crash or a kill, leaves its
 		// escape routes behind, still naming the gateway of the network it ran
 		// on. Lookups below would find them and pin the gone gateway again, so
 		// drop them before any lookup.
-		for _, route := range routes {
+		for _, route := range escapes {
 			dropEscapeRoutes(route, "")
 		}
 		// A previous run may have captured a different address family. For
@@ -715,7 +825,7 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 		for family, pair := range [][2]string{{"0.0.0.0/1", "128.0.0.0/1"}, {"::/1", "8000::/1"}} {
 			lo, hi := netip.MustParsePrefix(pair[0]), netip.MustParsePrefix(pair[1])
 			dropEscapeRoutes(netip.PrefixFrom(lo.Addr(), 0), "")
-			if split[family] != 0 {
+			if split[family] != 0 || slices.Contains(meshRoutes, lo) || slices.Contains(meshRoutes, hi) {
 				continue
 			}
 			for _, ifi := range ifis {
@@ -829,13 +939,14 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 		// re-pin, which would stall the IPv4 traffic as well.
 		inet6 := route.Addr().Is6()
 		family := btoi(inet6)
+		mesh := slices.Contains(meshRoutes, route)
 		// A scoped 128/1 overrides even the connected LAN on the primary
 		// interface. Keep both capture halves, but use one scoped default
 		// for IP_BOUND_IF sockets, which otherwise fail with ENETUNREACH.
 		useDefault := route.Bits() == 1 && split[family] == 2
 		var gateway, iface string
 		var lookupErr error
-		if !useDefault {
+		if !mesh && !useDefault {
 			_, gateway, iface, _, lookupErr = lookupRoute(route)
 		}
 		if useDefault || (lookupErr == nil && iface == name) {
@@ -851,7 +962,7 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 		}
 		args = append(args, "-net", route.String(), "-interface", name)
 
-		if !reconf {
+		if !reconf && !mesh {
 			delargs := append([]string(nil), args...)
 			delargs[1] = "delete"
 			run("route", delargs...)
@@ -862,7 +973,7 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 		}
 
 		if msg, err := run("route", args...); err != nil {
-			if !strings.Contains(msg, "File exists") {
+			if mesh && !reconf || !strings.Contains(msg, "File exists") {
 				return nil, fmt.Errorf("set tun route: route %s: %w: %s", strings.Join(args, " "), err, msg)
 			}
 			if !reconf {
@@ -874,6 +985,9 @@ func darwinConfigureTunInterface(name string, addressPrefix netip.Prefix, routeP
 			keptRoutes = append(keptRoutes, tunRoute{route, false})
 		} else {
 			addedRoutes = append(addedRoutes, tunRoute{route, false})
+		}
+		if mesh {
+			continue
 		}
 
 		if useDefault {

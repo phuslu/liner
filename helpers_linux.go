@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -399,7 +400,117 @@ func SetProcessName(name string) error {
 	return err
 }
 
-func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes []netip.Prefix, metric int, bypassPrefixes []netip.Prefix) (func(), error) {
+func linuxRunIP(args ...string) (string, error) {
+	data, err := exec.Command("ip", args...).CombinedOutput()
+	return strings.TrimSpace(string(data)), err
+}
+
+func linuxParseRoute(line string) (via, dev, proto, metric string) {
+	fields := strings.Fields(line)
+	for i := 0; i+1 < len(fields); i++ {
+		switch fields[i] {
+		case "via":
+			via = fields[i+1]
+		case "dev":
+			dev = fields[i+1]
+		case "proto":
+			proto = fields[i+1]
+		case "metric":
+			metric = fields[i+1]
+		default:
+			continue
+		}
+		i++
+	}
+	return
+}
+
+func linuxTunNextHop(name string, ip netip.Addr, run func(...string) (string, error)) (via, dev string, err error) {
+	msg, err := run("-4", "route", "get", ip.String())
+	if err != nil {
+		return "", "", fmt.Errorf("ip -4 route get %s: %w: %s", ip, err, msg)
+	}
+	via, dev, _, _ = linuxParseRoute(msg)
+	if dev == "" {
+		return "", "", fmt.Errorf("route to %s has no device: %s", ip, msg)
+	}
+	if dev != name {
+		return via, dev, nil
+	}
+	// The default route names the physical gateway even while the tun routes
+	// cover every destination.
+	msg, err = run("-4", "route", "show", "default")
+	if err != nil {
+		return "", "", fmt.Errorf("ip -4 route show default: %w: %s", err, msg)
+	}
+	for line := range strings.Lines(msg) {
+		if strings.Contains(" "+strings.TrimSpace(line)+" ", " linkdown ") {
+			continue
+		}
+		if via, dev, _, _ = linuxParseRoute(line); dev != "" && dev != name {
+			return via, dev, nil
+		}
+	}
+	return "", "", fmt.Errorf("ip -4 route show default: no physical default route: %s", msg)
+}
+
+func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
+	return linuxTunMeshBypass(name, ip, linuxRunIP)
+}
+
+func linuxTunMeshBypass(name string, ip netip.Addr, run func(...string) (string, error)) (func() error, error) {
+	if !ip.Is4() {
+		return nil, fmt.Errorf("mesh bypass requires IPv4: %s", ip)
+	}
+	dst := netip.PrefixFrom(ip, 32).String()
+	if msg, err := run("-4", "route", "show", "table", "all", "exact", dst); err != nil {
+		return nil, fmt.Errorf("check mesh bypass %s: %w: %s", dst, err, msg)
+	} else if msg != "" {
+		return nil, fmt.Errorf("mesh bypass %s conflicts with existing route: %s", dst, msg)
+	}
+	via, dev, err := linuxTunNextHop(name, ip, run)
+	if err != nil {
+		return nil, fmt.Errorf("set mesh bypass %s: %w", dst, err)
+	}
+	// A nonzero metric identifies this installation even across same-gateway rebinds.
+	metric := strconv.Itoa(1 + rand.IntN(1<<30))
+	args := []string{"-4", "route", "add", dst}
+	if via != "" {
+		args = append(args, "via", via)
+	}
+	args = append(args, "dev", dev, "proto", "static", "metric", metric)
+	if msg, err := run(args...); err != nil {
+		return nil, fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, msg)
+	}
+	args[2] = "delete"
+	owned := func() (bool, error) {
+		msg, err := run("-4", "route", "show", "exact", dst)
+		if err != nil {
+			return false, fmt.Errorf("check mesh bypass %s: %w: %s", dst, err, msg)
+		}
+		for line := range strings.Lines(msg) {
+			gw, iface, proto, m := linuxParseRoute(line)
+			if gw == via && iface == dev && proto == "static" && m == metric {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	return func() error {
+		if ok, err := owned(); !ok {
+			return err
+		}
+		if msg, err := run(args...); err != nil {
+			// The interface may have disappeared between show and delete.
+			if ok, checkErr := owned(); checkErr != nil || ok {
+				return fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, msg)
+			}
+		}
+		return nil
+	}, nil
+}
+
+func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes []netip.Prefix, metric int, bypassPrefixes []netip.Prefix, meshRoutes ...netip.Prefix) (func(), error) {
 	if !addressPrefix.Addr().Is4() {
 		return nil, errors.ErrUnsupported
 	}
@@ -560,55 +671,16 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	}
 
 	if len(bypassPrefixes) > 0 {
-		run := func(args ...string) (string, error) {
-			data, err := exec.Command("ip", args...).CombinedOutput()
-			return strings.TrimSpace(string(data)), err
-		}
-		parseRoute := func(line string) (via, dev string) {
-			fields := strings.Fields(line)
-			for i := 0; i+1 < len(fields); i++ {
-				switch fields[i] {
-				case "via":
-					via = fields[i+1]
-				case "dev":
-					dev = fields[i+1]
-				}
-			}
-			return
-		}
-		// The default route names the physical gateway even while the tun routes
-		// cover every destination.
-		lookupDefault := func() (via, dev string, err error) {
-			msg, err := run("-4", "route", "show", "default")
-			if err != nil {
-				return "", "", fmt.Errorf("ip -4 route show default: %w: %s", err, msg)
-			}
-			for line := range strings.Lines(msg) {
-				if via, dev = parseRoute(line); dev != "" && dev != name {
-					return via, dev, nil
-				}
-			}
-			return "", "", fmt.Errorf("ip -4 route show default: no physical default route: %s", msg)
-		}
+		run := linuxRunIP
 		for _, prefix := range bypassPrefixes {
 			// A gateway route to exactly this prefix was pinned by an earlier call
 			// or run and may name a gateway the network no longer has.
 			if msg, err := run("-4", "route", "show", "exact", prefix.Masked().String()); err == nil && strings.Contains(msg, " via ") {
 				run("-4", "route", "delete", prefix.Masked().String())
 			}
-			msg, err := run("-4", "route", "get", prefix.Addr().String())
+			via, dev, err := linuxTunNextHop(name, prefix.Addr(), run)
 			if err != nil {
-				return nil, fmt.Errorf("set tun bypass route: ip -4 route get %s: %w: %s", prefix.Addr(), err, msg)
-			}
-			via, dev := parseRoute(msg)
-			if dev == name {
-				// The tun routes already cover this destination.
-				if via, dev, err = lookupDefault(); err != nil {
-					return nil, fmt.Errorf("set tun bypass route: %w", err)
-				}
-			}
-			if dev == "" {
-				return nil, fmt.Errorf("set tun bypass route: route to %s has no device: %s", prefix.Addr(), msg)
+				return nil, fmt.Errorf("set tun bypass route: %w", err)
 			}
 			args := []string{"-4", "route", "replace", prefix.Masked().String()}
 			if via != "" {

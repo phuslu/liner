@@ -81,7 +81,11 @@ func (ci *ConnOps) setTcpMaxPacingRate(rate int) error {
 	return errors.ErrUnsupported
 }
 
-func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes []netip.Prefix, metric int, bypassPrefixes []netip.Prefix) (func(), error) {
+func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
+	return nil, errors.ErrUnsupported
+}
+
+func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes []netip.Prefix, metric int, bypassPrefixes []netip.Prefix, meshRoutes ...netip.Prefix) (func(), error) {
 	return nil, errors.ErrUnsupported
 }
 

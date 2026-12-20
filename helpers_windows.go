@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -287,7 +288,156 @@ func (ci *ConnOps) setTcpMaxPacingRate(rate int) error {
 	return errors.ErrUnsupported
 }
 
-func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes []netip.Prefix, metric int, bypassPrefixes []netip.Prefix) (func(), error) {
+type windowsIPv4Route struct {
+	prefix                         netip.Prefix
+	next                           netip.Addr
+	index, metric, interfaceMetric uint32
+	name, adapter                  string
+	up                             bool
+}
+
+func windowsIPv4Routes() ([]windowsIPv4Route, error) {
+	size := uint32(15 * 1024)
+	adapters := make(map[uint32]*windows.IpAdapterAddresses)
+	for {
+		buf := make([]byte, size)
+		adapter := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
+		err := windows.GetAdaptersAddresses(syscall.AF_INET, windows.GAA_FLAG_INCLUDE_PREFIX, 0, adapter, &size)
+		if err == nil {
+			for aa := adapter; aa != nil; aa = aa.Next {
+				if aa.IfIndex != 0 {
+					adapters[aa.IfIndex] = aa
+				}
+			}
+			break
+		}
+		if err != syscall.ERROR_BUFFER_OVERFLOW {
+			return nil, os.NewSyscallError("GetAdaptersAddresses", err)
+		}
+	}
+
+	var table *windows.MibIpForwardTable2
+	if err := windows.GetIpForwardTable2(syscall.AF_INET, &table); err != nil {
+		return nil, os.NewSyscallError("GetIpForwardTable2", err)
+	}
+	defer windows.FreeMibTable(unsafe.Pointer(table))
+
+	addrFromSockaddr := func(sa windows.RawSockaddrInet) netip.Addr {
+		if sa.Family != syscall.AF_INET {
+			return netip.Addr{}
+		}
+		raw := (*windows.RawSockaddrInet4)(unsafe.Pointer(&sa))
+		return netip.AddrFrom4(raw.Addr)
+	}
+	routes := make([]windowsIPv4Route, 0, len(table.Rows()))
+	for _, row := range table.Rows() {
+		dst := addrFromSockaddr(row.DestinationPrefix.Prefix)
+		if !dst.IsValid() || row.DestinationPrefix.PrefixLength > 32 {
+			continue
+		}
+		r := windowsIPv4Route{
+			prefix: netip.PrefixFrom(dst, int(row.DestinationPrefix.PrefixLength)).Masked(),
+			next:   addrFromSockaddr(row.NextHop),
+			index:  row.InterfaceIndex,
+			metric: row.Metric,
+		}
+		if row.NextHop.Family == 0 {
+			r.next = netip.IPv4Unspecified()
+		}
+		if aa := adapters[r.index]; aa != nil {
+			r.name = windows.UTF16PtrToString(aa.FriendlyName)
+			r.adapter = windows.BytePtrToString(aa.AdapterName)
+			r.interfaceMetric = aa.Ipv4Metric
+			r.up = aa.OperStatus == windows.IfOperStatusUp
+		}
+		routes = append(routes, r)
+	}
+	return routes, nil
+}
+
+func windowsNetsh(args ...string) (string, error) {
+	data, err := exec.Command("netsh", args...).CombinedOutput()
+	return strings.TrimSpace(string(data)), err
+}
+
+func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
+	return windowsTunMeshBypass(name, ip, windowsIPv4Routes, windowsNetsh)
+}
+
+func windowsTunMeshBypass(name string, ip netip.Addr, routes func() ([]windowsIPv4Route, error), run func(...string) (string, error)) (func() error, error) {
+	if !ip.Is4() {
+		return nil, errors.ErrUnsupported
+	}
+	prefix := netip.PrefixFrom(ip, 32)
+	rows, err := routes()
+	if err != nil {
+		return nil, err
+	}
+	var best windowsIPv4Route
+	bestMetric := ^uint64(0)
+	for _, r := range rows {
+		if r.prefix == prefix {
+			return nil, fmt.Errorf("mesh bypass route %s already exists on interface %d", prefix, r.index)
+		}
+		if r.prefix.Bits() != 0 || !r.up || !r.next.Is4() || r.next.IsUnspecified() {
+			continue
+		}
+		if r.name == "" || r.adapter == "" || strings.EqualFold(r.name, name) || strings.EqualFold(r.adapter, name) {
+			continue
+		}
+		if m := uint64(r.metric) + uint64(r.interfaceMetric); m < bestMetric {
+			best, bestMetric = r, m
+		}
+	}
+	if best.index == 0 {
+		return nil, fmt.Errorf("no physical IPv4 default gateway for mesh bypass %s", prefix)
+	}
+
+	// A unique /32 wins by prefix length. Vary the metric to distinguish a
+	// replacement on the same adapter and gateway before issuing delete.
+	metric := 1000 + rand.Uint32N(9000)
+	args := []string{"interface", "ipv4", "add", "route", "prefix=" + prefix.String(), fmt.Sprintf("interface=%d", best.index), "nexthop=" + best.next.String(), "store=active"}
+	if msg, err := run(append(args, fmt.Sprintf("metric=%d", metric))...); err != nil {
+		return nil, fmt.Errorf("add mesh bypass %s: %w: %s", prefix, err, msg)
+	}
+	owned := func() (bool, error) {
+		rows, err := routes()
+		if err != nil {
+			return false, err
+		}
+		for _, r := range rows {
+			if r.prefix != prefix || r.index != best.index || r.next != best.next || r.metric != metric {
+				continue
+			}
+			if r.adapter == "" {
+				return false, fmt.Errorf("cannot verify interface %d for mesh bypass %s", r.index, prefix)
+			}
+			return r.adapter == best.adapter, nil
+		}
+		return false, nil
+	}
+	args[2] = "delete"
+	return func() error {
+		if args == nil {
+			return nil
+		}
+		ok, err := owned()
+		if err != nil {
+			return err
+		}
+		if ok {
+			if msg, err := run(args...); err != nil {
+				if exists, checkErr := owned(); checkErr != nil || exists {
+					return fmt.Errorf("delete mesh bypass %s: %w: %s", prefix, err, msg)
+				}
+			}
+		}
+		args = nil
+		return nil
+	}, nil
+}
+
+func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixes []netip.Prefix, metric int, bypassPrefixes []netip.Prefix, meshRoutes ...netip.Prefix) (func(), error) {
 	if !addressPrefix.Addr().Is4() {
 		return nil, errors.ErrUnsupported
 	}
@@ -297,10 +447,7 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 		}
 	}
 
-	run := func(args ...string) (string, error) {
-		data, err := exec.Command("netsh", args...).CombinedOutput()
-		return strings.TrimSpace(string(data)), err
-	}
+	run := windowsNetsh
 	var addedBypass [][]string
 	var addedRoutes []netip.Prefix
 	var keptRoutes []netip.Prefix
@@ -361,75 +508,30 @@ func ConfigureTunInterface(name string, addressPrefix netip.Prefix, routePrefixe
 	}
 
 	if len(bypassPrefixes) > 0 {
-		size := uint32(15 * 1024)
-		names := make(map[uint32]string)
-		metrics := make(map[uint32]uint32)
-		for {
-			buf := make([]byte, size)
-			adapter := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
-			err := windows.GetAdaptersAddresses(syscall.AF_INET, windows.GAA_FLAG_INCLUDE_PREFIX, 0, adapter, &size)
-			if err == nil {
-				for aa := adapter; aa != nil; aa = aa.Next {
-					if aa.IfIndex != 0 {
-						names[aa.IfIndex] = windows.UTF16PtrToString(aa.FriendlyName)
-						metrics[aa.IfIndex] = aa.Ipv4Metric
-					}
-				}
-				break
-			}
-			if err != syscall.ERROR_BUFFER_OVERFLOW {
-				return nil, os.NewSyscallError("GetAdaptersAddresses", err)
-			}
-		}
-
-		var table *windows.MibIpForwardTable2
-		if err := windows.GetIpForwardTable2(syscall.AF_INET, &table); err != nil {
-			return nil, os.NewSyscallError("GetIpForwardTable2", err)
-		}
-		defer windows.FreeMibTable(unsafe.Pointer(table))
-
-		addrFromSockaddr := func(sa windows.RawSockaddrInet, allowUnspecified bool) (netip.Addr, bool) {
-			if sa.Family == 0 && allowUnspecified {
-				return netip.AddrFrom4([4]byte{}), true
-			}
-			if sa.Family != syscall.AF_INET {
-				return netip.Addr{}, false
-			}
-			raw := (*windows.RawSockaddrInet4)(unsafe.Pointer(&sa))
-			return netip.AddrFrom4(raw.Addr), true
+		rows, err := windowsIPv4Routes()
+		if err != nil {
+			return nil, err
 		}
 		routeTo := func(prefix netip.Prefix) (iface, gateway string, pinned []string, ok bool) {
 			bestBits := -1
 			bestMetric := ^uint64(0)
-			for _, row := range table.Rows() {
-				if row.DestinationPrefix.PrefixLength > 32 || strings.EqualFold(names[row.InterfaceIndex], name) {
+			for _, r := range rows {
+				if strings.EqualFold(r.name, name) || !r.prefix.Contains(prefix.Addr()) || !r.next.IsValid() {
 					continue
 				}
-				dst, ok := addrFromSockaddr(row.DestinationPrefix.Prefix, false)
-				if !ok {
-					continue
-				}
-				route := netip.PrefixFrom(dst, int(row.DestinationPrefix.PrefixLength)).Masked()
-				if !route.Contains(prefix.Addr()) {
-					continue
-				}
-				next, ok := addrFromSockaddr(row.NextHop, true)
-				if !ok {
-					continue
-				}
-				if route == prefix.Masked() && !next.IsUnspecified() {
+				if r.prefix == prefix.Masked() && !r.next.IsUnspecified() {
 					// A gateway route to exactly this prefix was pinned by an earlier
 					// call or run and may name a gateway the network no longer has.
-					pinned = append(pinned, cmp.Or(names[row.InterfaceIndex], fmt.Sprint(row.InterfaceIndex)))
+					pinned = append(pinned, cmp.Or(r.name, fmt.Sprint(r.index)))
 					continue
 				}
-				bits := int(row.DestinationPrefix.PrefixLength)
-				metric := uint64(row.Metric) + uint64(metrics[row.InterfaceIndex])
+				bits := r.prefix.Bits()
+				metric := uint64(r.metric) + uint64(r.interfaceMetric)
 				if bits < bestBits || bits == bestBits && metric >= bestMetric {
 					continue
 				}
-				iface = cmp.Or(names[row.InterfaceIndex], fmt.Sprint(row.InterfaceIndex))
-				gateway = next.String()
+				iface = cmp.Or(r.name, fmt.Sprint(r.index))
+				gateway = r.next.String()
 				bestBits = bits
 				bestMetric = metric
 			}
