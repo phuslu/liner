@@ -1470,6 +1470,11 @@ func main() {
 			Functions:   functions,
 		}
 
+		if tunConfig.Mesh {
+			if err = h.setupMeshSelf(config.Dialer["net"], config.Tunnel); err != nil {
+				log.Fatal().Err(err).Msg("tun mesh entry setup error")
+			}
+		}
 		if err = h.Load(ctx); err != nil {
 			if ctx.Err() != nil {
 				stop()

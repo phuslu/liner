@@ -64,7 +64,8 @@ type TunRequest struct {
 	// dialHost is the server name a domain rule matched. tcp dials it instead
 	// of ServerAddr, so the dialer resolves the name, remotely for a proxy,
 	// rather than reusing an address the client may have got poisoned.
-	dialHost string
+	dialHost  string
+	meshProxy netip.AddrPort
 }
 
 type TunHandler struct {
@@ -90,17 +91,23 @@ type TunHandler struct {
 	// The routes that carry the handler's own upstream connections name the
 	// physical gateway they were created with. watchEgress probes egressAddr
 	// and re-pins them when the network changes; mu guards cleanup against it.
-	mu           sync.Mutex
-	local        atomic.Pointer[LocalDialer]
-	routes       []netip.Prefix
-	meshRoutes   []netip.Prefix
-	bypass       []netip.Prefix
-	egressAddr   netip.Addr
-	egressIP     netip.Addr
-	gateway      netip.Addr
-	gatewayIndex int
-	retryBypass  func(context.Context) bool
-	probe        chan struct{}
+	mu             sync.Mutex
+	local          atomic.Pointer[LocalDialer]
+	routes         []netip.Prefix
+	meshRoutes     []netip.Prefix
+	meshClient     *http.Client
+	meshEntry      *url.URL
+	meshTunnels    []TunnelConfig
+	meshSelf       atomic.Pointer[tunMeshSelf]
+	meshSelfMu     sync.Mutex
+	meshRetryAfter time.Time
+	bypass         []netip.Prefix
+	egressAddr     netip.Addr
+	egressIP       netip.Addr
+	gateway        netip.Addr
+	gatewayIndex   int
+	retryBypass    func(context.Context) bool
+	probe          chan struct{}
 	// After a short drop the pinned routes can stay unusable while address,
 	// gateway and interface all look unchanged; a dial that fails before any
 	// packet leaves is the only sign, so it asks watchEgress for a re-pin.
@@ -199,6 +206,158 @@ func (h *TunHandler) loadMeshRoutes() error {
 	h.static.DisableIPv6 = h.Config.Forward.DisableIpv6
 	h.static.PreferIPv6 = h.Config.Forward.PreferIpv6
 	return nil
+}
+
+type tunMeshSelf struct {
+	address netip.Addr
+	ports   map[uint16]netip.AddrPort
+	expires time.Time
+}
+
+func (h *TunHandler) setupMeshSelf(raw string, tunnels []TunnelConfig) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil || u.Scheme != "https" && u.Scheme != "http3" ||
+		u.Path != "" || u.RawQuery != "" || u.Fragment != "" || ctlEndpoint(u) == "" {
+		return errors.New("tun mesh requires a verified net dialer")
+	}
+	name, ok := strings.CutSuffix(u.User.Username(), ".liner")
+	token, _ := u.User.Password()
+	if _, valid := netTokenDigest(token); !valid || !ok || !validNetDeviceName(name) {
+		return errors.New("invalid tun mesh device credentials")
+	}
+	u.Scheme, u.Host, u.Path, u.RawQuery = "https", ctlEndpoint(u), "/console/api/self", "tun=1"
+	h.meshEntry, h.meshTunnels = u, tunnels
+	h.meshClient = &http.Client{
+		Transport:     &http.Transport{DialContext: tunLocalDialer{h}.DialContext, DisableKeepAlives: true},
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return nil
+}
+
+func (h *TunHandler) meshGrant(j consoleJoinResult) (*tunMeshSelf, error) {
+	if _, ok := ctlGrantCapabilities(j.ConsoleGrant); !ok || j.Status != "approved" ||
+		j.Name+".liner" != h.meshEntry.User.Username() || !slices.Contains(j.Roles, "access") ||
+		j.TunRoutes == nil || !validNetLabel(j.Group) {
+		return nil, errors.New("invalid tun mesh self grant")
+	}
+	addr, err := netip.ParseAddr(j.Address)
+	var group netGroup
+	for _, g := range j.Groups {
+		if g.Name != j.Group {
+			continue
+		}
+		p, parseErr := netip.ParsePrefix(g.Subnet)
+		if group.subnet.IsValid() || parseErr != nil || !p.Addr().Is4() || !IsMemoryAddress(p.Addr()) ||
+			p != p.Masked() || p.Bits() < 8 || p.Bits() > 30 {
+			return nil, errors.New("invalid tun mesh self group")
+		}
+		group.subnet = p
+		group.lan, parseErr = parseNetLAN(g.LAN, p)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+	}
+	if err != nil || !group.subnet.IsValid() || !group.host(addr) {
+		return nil, errors.New("invalid tun mesh self address")
+	}
+	self := new(tunMeshSelf)
+	if !group.lan.IsValid() {
+		return self, nil
+	}
+	if !slices.Contains(h.meshRoutes, group.lan) {
+		return nil, errors.New("tun mesh self LAN changed, refresh configuration")
+	}
+	self.address = replaceNetPrefix(addr, group.subnet, group.lan)
+	d := netDevice{name: j.Name, group: j.Group, allowNames: strings.Split(j.Allow, "|")}
+	if !slices.Contains(j.Roles, "service") || !d.allows(&d) {
+		return self, nil
+	}
+	self.ports = make(map[uint16]netip.AddrPort)
+	seen := make(map[uint16]bool)
+	for _, t := range h.meshTunnels {
+		if t.Dialer != "net" || len(t.RemoteListen) != 1 {
+			continue
+		}
+		host, port, err := net.SplitHostPort(t.RemoteListen[0])
+		if err != nil || t.RemoteListen[0][0] == '[' || host != ".liner" && host != h.meshEntry.User.Username() {
+			continue
+		}
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 || strconv.Itoa(int(n)) != port || !slices.Contains(j.Ports, uint16(n)) {
+			continue
+		}
+		// An ambiguous or non-loopback target disables only this port.
+		p := uint16(n)
+		if seen[p] {
+			delete(self.ports, p)
+			continue
+		}
+		seen[p] = true
+		dst, err := netip.ParseAddrPort(t.ProxyPass)
+		if err == nil && dst.Addr().IsLoopback() && dst.Addr().Zone() == "" && dst.Port() != 0 {
+			self.ports[p] = dst
+		}
+	}
+	return self, nil
+}
+
+// Only a fresh entry grant can authorize a local shortcut. Never reuse an
+// expired address after a timeout, revoke or failed refresh.
+func (h *TunHandler) currentMeshSelf(ctx context.Context) (self *tunMeshSelf) {
+	self = h.meshSelf.Load()
+	if self != nil && time.Now().Before(self.expires) {
+		return self
+	}
+	h.meshSelfMu.Lock()
+	defer h.meshSelfMu.Unlock()
+	if self = h.meshSelf.Load(); self != nil && time.Now().Before(self.expires) {
+		return self
+	}
+	start := time.Now()
+	if start.Before(h.meshRetryAfter) || ctx.Err() != nil {
+		return nil
+	}
+	defer func() {
+		if self == nil && ctx.Err() == nil {
+			// Do not serialize a full HTTPS timeout for every queued connection.
+			h.meshRetryAfter = time.Now().Add(time.Second)
+			log.Warn().Str("tun_name", h.name).Msg("tun mesh self refresh failed")
+		}
+	}()
+	u := *h.meshEntry
+	user := u.User
+	u.User = nil
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil
+	}
+	token, _ := user.Password()
+	req.SetBasicAuth(user.Username(), token)
+	res, err := h.meshClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil
+	}
+	const limit = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	var reply consoleResult[consoleJoinResult]
+	if err != nil || len(body) > limit || json.Unmarshal(body, &reply) != nil {
+		return nil
+	}
+	self, err = h.meshGrant(reply.Result)
+	if err != nil {
+		return nil
+	}
+	self.expires = start.Add(netNameTTL * time.Second)
+	if ctx.Err() != nil || !time.Now().Before(self.expires) {
+		return nil
+	}
+	h.meshSelf.Store(self)
+	return self
 }
 
 func (h *TunHandler) meshTarget(addr netip.Addr) bool {
@@ -1521,7 +1680,9 @@ func (h *TunHandler) forwardTCP(r *tcp.ForwarderRequest) {
 	}
 
 	dialAddr := req.ServerAddr.String()
-	if req.dialHost != "" {
+	if req.meshProxy.IsValid() {
+		dialAddr = req.meshProxy.String()
+	} else if req.dialHost != "" {
 		dialAddr = net.JoinHostPort(req.dialHost, strconv.Itoa(int(req.Port)))
 	}
 	dialCtx, dialCancel := h.forwardDialContext(ctx)
@@ -2044,6 +2205,7 @@ func (h *TunHandler) parseForwardDialer(dialerValue string) (Dialer, string, boo
 }
 
 func (h *TunHandler) prepareDial(req *TunRequest) (context.Context, Dialer, string, bool) {
+	req.meshProxy = netip.AddrPort{}
 	addr := req.ServerAddr.Addr()
 	mesh := h.meshTarget(addr)
 	if mesh && req.Network != "tcp" {
@@ -2059,6 +2221,22 @@ func (h *TunHandler) prepareDial(req *TunRequest) (context.Context, Dialer, stri
 		}
 		if mesh {
 			req.dialHost = ""
+			if h.meshEntry != nil {
+				self := h.currentMeshSelf(ctx)
+				if self == nil {
+					return nil, nil, "", false
+				}
+				if addr == self.address {
+					dst, ok := self.ports[req.ServerAddr.Port()]
+					if !ok || h.LocalDialer == nil {
+						return nil, nil, "", false
+					}
+					local := *h.LocalDialer
+					local.Interface = ""
+					req.meshProxy = dst
+					return ctx, &local, "loopback", true
+				}
+			}
 			return ctx, h.static.Dialer, h.static.DialerName, true
 		}
 		return ctx, tunLocalDialer{h}, "direct", true

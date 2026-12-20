@@ -267,6 +267,10 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   address, process, domain and DNS handling. Pass the original TCP address
   to net and drop UDP for those prefixes. Never add default-route halves or
   physical bypass routes to the mesh prefix set.
+- For a mesh LAN self-address, require a fresh in-memory device grant,
+  access to self under allow_names and a matching fixed net tunnel. Only
+  dial its loopback proxy_pass via a copy of LocalDialer with Interface
+  cleared. Preserve local address restrictions and the original log target.
 - TUN throughput choices (gVisor stack with gVisor GSO, high default MTU,
   batched I/O, buffer and headroom reuse) are deliberate. Do not reduce
   defaults as cleanup. TUN dial timeouts are setup-only.
