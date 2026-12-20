@@ -79,6 +79,10 @@ func main() {
 		return
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == "ctl" {
+		os.Exit(ctl(os.Args[2:]))
+	}
+
 	if runtime.GOOS == "windows" && len(os.Args) == 1 {
 		if _, err := os.Stat("liner.cmd"); err == nil {
 			println("No arguments provided. On Windows, please run liner.cmd instead.")
