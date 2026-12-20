@@ -283,6 +283,12 @@ tproxy:
       log: true
       udp_timeout: 120
       dialer: proxy1
+# Preview mesh routes in a separate generated file with
+#   liner ctl join https://net.example.org laptop.yaml --tun
+#   liner ctl join --refresh https://net.example.org laptop.yaml --tun=false
+# The first command keeps the local proxy and stages a disabled mesh TUN
+# when routes are available. The second removes the preview on refresh.
+# Keep mesh TUN disabled until entry bypass and split DNS are supported.
 tun:
   - enabled: true # omitted also enables TUN; false skips device and route setup
     name: utun53

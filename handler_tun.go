@@ -93,6 +93,7 @@ type TunHandler struct {
 	mu           sync.Mutex
 	local        atomic.Pointer[LocalDialer]
 	routes       []netip.Prefix
+	meshRoutes   []netip.Prefix
 	bypass       []netip.Prefix
 	egressAddr   netip.Addr
 	egressIP     netip.Addr
@@ -145,9 +146,83 @@ func (tc *TunConfig) checkKillswitch() error {
 	return nil
 }
 
+var errTunMeshUnsupported = fmt.Errorf("tun mesh platform protections are not ready: %w", errors.ErrUnsupported)
+
+func (tc *TunConfig) addressPrefix() (netip.Prefix, error) {
+	return netip.ParsePrefix(cmp.Or(strings.TrimSpace(tc.Address), "198.18.0.1/15"))
+}
+
+func (h *TunHandler) loadMeshRoutes() error {
+	if strings.TrimSpace(h.Config.Forward.Dialer) != "net" || h.Dialers["net"] == nil {
+		return errors.New("tun mesh requires static forward.dialer net")
+	}
+	address, err := h.Config.addressPrefix()
+	if err != nil || !address.Addr().Is4() {
+		return errors.New("tun mesh requires an IPv4 tun address")
+	}
+
+	// Read the original routes before default routes are split into /1s.
+	var routes []netip.Prefix
+	var hasDefault bool
+	for i, raw := range h.Config.Routes {
+		route := strings.TrimSpace(raw)
+		if route == "0.0.0.0/0" {
+			hasDefault = true
+			continue
+		}
+		if bypass, ok := strings.CutPrefix(route, "-"); ok && strings.TrimSpace(bypass) != "" {
+			continue
+		}
+		// Each item is one visible IPv4 prefix. The list spans many devices.
+		p, err := parseNetRoutes(route)
+		if err != nil || len(p) != 1 || p[0].String() != route {
+			return fmt.Errorf("invalid tun mesh route[%d]", i)
+		}
+		if p[0].Overlaps(address) {
+			return fmt.Errorf("tun mesh route %s overlaps tun address %s", p[0], address.Masked())
+		}
+		routes = append(routes, p[0])
+	}
+	if len(routes) == 0 && !hasDefault {
+		return errors.New("tun mesh requires a route")
+	}
+	slices.SortFunc(routes, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+	for i, p := range routes {
+		if i > 0 && routes[i-1].Overlaps(p) {
+			return fmt.Errorf("overlapping tun mesh routes %s and %s", routes[i-1], p)
+		}
+	}
+	h.address = address
+	h.meshRoutes = routes
+	h.static.Dialer = h.Dialers["net"]
+	h.static.DialerName = "net"
+	h.static.DisableIPv6 = h.Config.Forward.DisableIpv6
+	h.static.PreferIPv6 = h.Config.Forward.PreferIpv6
+	return nil
+}
+
+func (h *TunHandler) meshTarget(addr netip.Addr) bool {
+	if len(h.meshRoutes) == 0 {
+		return false
+	}
+	_, ok := slices.BinarySearchFunc(h.meshRoutes, addr, func(p netip.Prefix, ip netip.Addr) int {
+		if p.Contains(ip) {
+			return 0
+		}
+		return p.Addr().Compare(ip)
+	})
+	return ok
+}
+
 func (h *TunHandler) Load(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if h.Config.Mesh {
+		if err := h.loadMeshRoutes(); err != nil {
+			return fmt.Errorf("%w: %w", errTunMeshUnsupported, err)
+		}
+		return errTunMeshUnsupported
 	}
 
 	var loaded bool
@@ -251,7 +326,7 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		}
 	}()
 
-	addressPrefix, err := netip.ParsePrefix(cmp.Or(strings.TrimSpace(h.Config.Address), "198.18.0.1/15"))
+	addressPrefix, err := h.Config.addressPrefix()
 	if err != nil {
 		return fmt.Errorf("parse tun address: %w", err)
 	}
@@ -1342,7 +1417,7 @@ func (h *TunHandler) forwardTCP(r *tcp.ForwarderRequest) {
 		r.Complete(true)
 		return
 	}
-	if req.Port == 53 && h.DnsResolver != nil && h.DnsResolver.Client != nil {
+	if req.Port == 53 && h.DnsResolver != nil && h.DnsResolver.Client != nil && !h.meshTarget(addr) {
 		if _, err := ensureLocalConn(); err != nil {
 			return
 		}
@@ -1490,6 +1565,9 @@ func (h *TunHandler) forwardTCP(r *tcp.ForwarderRequest) {
 func (h *TunHandler) forwardUDP(r *udp.ForwarderRequest) bool {
 	id := r.ID()
 	serverIP := id.Local.Addr()
+	if h.meshTarget(serverIP) {
+		return false
+	}
 	req := TunRequest{
 		TunName:    h.name,
 		Network:    "udp",
@@ -1966,13 +2044,22 @@ func (h *TunHandler) parseForwardDialer(dialerValue string) (Dialer, string, boo
 }
 
 func (h *TunHandler) prepareDial(req *TunRequest) (context.Context, Dialer, string, bool) {
-	if addr := req.ServerAddr.Addr(); IsReservedIP(addr) && !IsMemoryAddress(addr) {
+	addr := req.ServerAddr.Addr()
+	mesh := h.meshTarget(addr)
+	if mesh && req.Network != "tcp" {
+		return nil, nil, "", false
+	}
+	if mesh || IsReservedIP(addr) && !IsMemoryAddress(addr) {
 		ctx := cmp.Or(h.ctx, context.Background())
 		switch {
 		case h.static.DisableIPv6:
 			ctx = context.WithValue(ctx, DialerDisableIPv6ContextKey, struct{}{})
 		case h.static.PreferIPv6:
 			ctx = context.WithValue(ctx, DialerPreferIPv6ContextKey, struct{}{})
+		}
+		if mesh {
+			req.dialHost = ""
+			return ctx, h.static.Dialer, h.static.DialerName, true
 		}
 		return ctx, tunLocalDialer{h}, "direct", true
 	}

@@ -41,8 +41,8 @@ type ctlCommand struct {
 
 var ctlCommands = []ctlCommand{
 	{"join", "Join a network or refresh a generated configuration.",
-		"<url> <file.yaml> --role ROLE [--port P[,P]] [--route CIDR[,...]] [--exit] [--exit-port P] [--name NAME] [--address IP] [--transport http3|https] [--key-file PATH|-]\n  liner ctl join --refresh <url> <file.yaml> [--role ROLE] [--port P[,P]|''] [--route CIDR[,...]|''] [--exit[=false]] [--exit-port P] [--transport http3|https]",
-		"role port route exit exit-port name address transport key-file refresh", "join https://net.example.com nas.yaml --role service --port 22 --key-file nas.key\n  liner ctl join https://net.example.com gw.yaml --role service --route 192.168.1.0/24 --exit --exit-port 3129\n  liner ctl join --refresh https://net.example.com nas.yaml --transport https\n  liner ctl join --refresh https://net.example.com nas.yaml --port 22,8080", 2},
+		"<url> <file.yaml> (--role ROLE [--tun] | --tun) [--port P[,P]] [--route CIDR[,...]] [--exit] [--exit-port P] [--name NAME] [--address IP] [--transport http3|https] [--key-file PATH|-]\n  liner ctl join --refresh <url> <file.yaml> [--tun[=false]] [--role ROLE] [--port P[,P]|''] [--route CIDR[,...]|''] [--exit[=false]] [--exit-port P] [--transport http3|https]",
+		"role port route exit exit-port name address transport tun key-file refresh", "join https://net.example.com laptop.yaml --tun\n  liner ctl join --refresh https://net.example.com laptop.yaml --tun=false\n  liner ctl join https://net.example.com nas.yaml --role service --port 22 --key-file nas.key\n  liner ctl join https://net.example.com gw.yaml --role service --route 192.168.1.0/24 --exit --exit-port 3129\n  liner ctl join --refresh https://net.example.com nas.yaml --transport https\n  liner ctl join --refresh https://net.example.com nas.yaml --port 22,8080", 2},
 	{"list devices", "List devices and their current grants.", "[--group GROUP]", "group", "list devices --group home", 0},
 	{"list services", "List online services.", "[--group GROUP]", "group", "list services", 0},
 	{"list pending", "List pending joins and changes with current grants. --group does not filter this list.", "[--group GROUP]", "group", "list pending", 0},
@@ -129,6 +129,7 @@ func (c *ctlRun) help(topic string) {
 		"group":     "network group name",
 		"address":   "device IPv4 address (or auto with set)",
 		"transport": "http3 (default) or https for the local dialer",
+		"tun":       "add a disabled TUN preview alongside the proxy. New joins infer access, or service,access with --port, --route or --exit. Explicit roles must include access. Refresh preserves the preview request. Use --refresh --tun=false to remove it without changing grants",
 		"refresh":   "read current grants and rewrite the main file. Capability flags submit changes and expansions require approval",
 		"allow":     "separate names or @groups with '|' or ','. Use '*' for all, '' for none",
 		"yes":       "required for deny, revoke, key revoke and set with --port, --route, --exit-node=false or --allow '*'",
@@ -225,7 +226,7 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 		}
 		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
 			switch {
-			case key == "exit-node" || key == "exit" && (c.cmd == "approve" || c.cmd == "join") && eq:
+			case key == "exit-node", key == "tun" && eq, key == "exit" && (c.cmd == "approve" || c.cmd == "join") && eq:
 				if v != "false" {
 					return c.usage("expected --" + key + "=false")
 				}
@@ -264,7 +265,7 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 		}
 	}
 	for _, key := range strings.Fields(spec.flags) {
-		if key == "yes" || key == "refresh" || key == "exit-node" || key == "exit" && c.cmd != "set" {
+		if key == "yes" || key == "refresh" || key == "tun" || key == "exit-node" || key == "exit" && c.cmd != "set" {
 			fs.Bool(key, false, "")
 		} else {
 			fs.String(key, "", "")
@@ -348,6 +349,8 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 		}
 	} else if c.cmd == "join" && f["exit"] == "false" {
 		return c.usage("--exit=false requires --refresh")
+	} else if f["tun"] == "false" {
+		return c.usage("--tun=false requires --refresh")
 	}
 	return c.remote()
 }
@@ -395,6 +398,12 @@ func (c *ctlRun) remote() *ctlError {
 	defer c.client.CloseIdleConnections()
 	roles := strings.Split(f["role"], ",")
 	_, hasRole := f["role"]
+	if f["tun"] == "true" && f["refresh"] == "" && !hasRole {
+		roles = []string{"access"}
+		if f["port"] != "" || f["route"] != "" || f["exit"] == "true" {
+			roles = []string{"service", "access"}
+		}
+	}
 	if (c.cmd == "approve" || c.cmd == "key create" || c.cmd == "join" && (f["refresh"] == "" || hasRole)) && !validConsoleRoles(roles) {
 		return c.usage("expected --role service, access or service,access")
 	}
@@ -520,6 +529,9 @@ func (c *ctlRun) request(ctx context.Context, action, user, token string, in, ou
 		req, err := http.NewRequestWithContext(ctx, method, c.server+"/console/api/"+action, bytes.NewReader(data))
 		if err != nil {
 			return c.usage("invalid server URL")
+		}
+		if c.flags["tun"] == "true" && (action == "join" || strings.HasPrefix(action, "join/") || action == "self") {
+			req.URL.RawQuery = "tun=1"
 		}
 		if in != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -935,6 +947,7 @@ type ctlDeclaration struct {
 	exitNode  bool
 	exitPort  uint16
 	transport string
+	tun       bool
 }
 
 func (c *ctlRun) readJoinKey(path string) (string, *ctlError) {
@@ -973,7 +986,7 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 	}
 	f := c.flags
 	refresh := f["refresh"] != ""
-	decl := ctlDeclaration{roles: roles, ports: ports, routes: routes, exitNode: f["exit"] == "true", transport: cmp.Or(f["transport"], "http3")}
+	decl := ctlDeclaration{roles: roles, ports: ports, routes: routes, exitNode: f["exit"] == "true", transport: cmp.Or(f["transport"], "http3"), tun: f["tun"] == "true"}
 	if v, ok := f["transport"]; ok && v != "http3" && v != "https" {
 		return c.usage("expected --transport http3 or https")
 	}
@@ -1013,7 +1026,7 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 			for field := range strings.FieldsSeq(fields) {
 				key, value, ok := strings.Cut(field, "=")
 				_, dup := values[key]
-				if !ok || dup || !slices.Contains([]string{"role", "ports", "transport", "routes", "exit_node", "exit_port"}, key) {
+				if !ok || dup || !slices.Contains([]string{"role", "ports", "transport", "routes", "exit_node", "exit_port", "tun"}, key) {
 					return c.usage("unknown or duplicate join declaration field")
 				}
 				values[key] = value
@@ -1022,7 +1035,17 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 		if v := values["transport"]; v != "" && v != "http3" && v != "https" {
 			return c.usage("invalid join declaration")
 		}
-		decl = ctlDeclaration{transport: cmp.Or(f["transport"], values["transport"], u.Scheme)}
+		if v, present := values["tun"]; present {
+			if v != "true" && v != "false" {
+				return c.usage("invalid tun in join declaration")
+			}
+			f["tun"] = cmp.Or(f["tun"], v)
+		}
+		decl = ctlDeclaration{transport: cmp.Or(f["transport"], values["transport"], u.Scheme), tun: f["tun"] == "true"}
+		_, role := f["role"]
+		if decl.tun && role && !slices.Contains(roles, "access") {
+			return c.usage("--tun requires access in --role. Use --tun=false to remove the preview")
+		}
 		if values["role"] != "" {
 			decl.roles = strings.Split(values["role"], ",")
 		}
@@ -1061,7 +1084,6 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 		if result.Status != "approved" || result.ConsoleGrant == nil || result.Name != name {
 			return ctlBadResponse()
 		}
-		_, role := f["role"]
 		_, port := f["port"]
 		_, route := f["route"]
 		_, exitPort := f["exit-port"]
@@ -1099,6 +1121,9 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 			}
 		}
 	} else {
+		if decl.tun && !slices.Contains(roles, "access") {
+			return c.usage("--tun requires access in --role")
+		}
 		decl.exitPort, e = c.declaredExitPort(roles, ports, routes)
 		if e != nil {
 			return e
@@ -1170,6 +1195,19 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 	file = nil
 	if e != nil {
 		return e
+	}
+	if decl.tun {
+		switch {
+		case !slices.Contains(decl.roles, "access") || !slices.Contains(result.Roles, "access"):
+			fmt.Fprintln(c.stderr, "warning: TUN preview omitted without effective access. Check the declared and approved roles and retry with --refresh")
+		case result.TunRoutes == nil:
+			fmt.Fprintln(c.stderr, "warning: server did not return tun_routes. Saved the proxy without a TUN preview. Upgrade the server and retry with --refresh")
+		case len(result.TunRoutes) == 0 && (result.Exit == "" || result.Exit == "none") &&
+			!slices.ContainsFunc(result.Groups, func(g consoleSubnet) bool { return g.LAN != "" }):
+			fmt.Fprintln(c.stderr, "warning: no routes available for the TUN preview. Retry with --refresh after routes become available")
+		default:
+			fmt.Fprintln(c.stderr, "TUN preview is disabled (enabled: false). Mesh TUN startup is unsupported. No system routes or DNS settings were changed")
+		}
 	}
 	if refresh {
 		fmt.Fprintln(c.stderr, "restart Liner to apply the updated configuration")
@@ -1296,7 +1334,7 @@ func (c *ctlRun) enroll(in consoleJoinRequest, pairing, user, credential string)
 	delay := pollInterval
 	keyed := user == "" && credential != ""
 	if keyed {
-		if j.Status != "approved" || j.Code != "" || j.ConsoleGrant != nil || j.Groups != nil || j.AvailableRoutes != nil {
+		if j.Status != "approved" || j.Code != "" || j.ConsoleGrant != nil || j.Groups != nil || j.AvailableRoutes != nil || j.TunRoutes != nil {
 			return consoleJoinResult{}, ctlBadResponse()
 		}
 		delay = 0
@@ -1445,6 +1483,10 @@ func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult) (str
 		mask := net.IP(net.CIDRMask(p.Bits(), 32))
 		fmt.Fprintf(&pac, `isInNet(host, "%s", "%s")`, p.Addr(), mask)
 	}
+	access := slices.Contains(d.roles, "access") && slices.Contains(j.Roles, "access")
+	// Only the entry can exclude this device's own exits behind route aliases.
+	preview := d.tun && access && j.TunRoutes != nil
+	var prefixes, tunRoutes []netip.Prefix
 	groups := map[string]netip.Prefix{}
 	for i, g := range j.Groups {
 		p, err := netip.ParsePrefix(g.Subnet)
@@ -1453,10 +1495,23 @@ func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult) (str
 		}
 		groups[g.Name] = p
 		addSubnet(i, p)
+		if preview {
+			prefixes = append(prefixes, p)
+			lan, err := parseNetLAN(g.LAN, p)
+			if err != nil {
+				return "", ctlBadResponse()
+			}
+			if lan.IsValid() {
+				prefixes = append(prefixes, lan)
+				tunRoutes = append(tunRoutes, lan)
+			}
+		}
 	}
 	if !groups["default"].IsValid() || !groups[j.Group].Contains(addr) {
 		return "", ctlBadResponse()
 	}
+	// Match tun_routes in order against validated visible prefixes.
+	next := 0
 	// Available routes span devices, so the per-device limit does not apply.
 	for i, route := range j.AvailableRoutes {
 		p, ok := consoleRoutes([]string{route})
@@ -1464,10 +1519,35 @@ func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult) (str
 			return "", ctlBadResponse()
 		}
 		addSubnet(len(groups)+i, p[0])
+		if preview {
+			if route != p[0].String() {
+				return "", ctlBadResponse()
+			}
+			prefixes = append(prefixes, p[0])
+			if next < len(j.TunRoutes) && j.TunRoutes[next] == route {
+				tunRoutes = append(tunRoutes, p[0])
+				next++
+			}
+		}
+	}
+	if preview {
+		if next != len(j.TunRoutes) {
+			return "", ctlBadResponse()
+		}
+		slices.SortFunc(prefixes, func(a, b netip.Prefix) int {
+			return a.Addr().Compare(b.Addr())
+		})
+		for i, p := range prefixes {
+			if i > 0 && prefixes[i-1].Overlaps(p) {
+				return "", ctlBadResponse()
+			}
+		}
+		if selected {
+			tunRoutes = append(tunRoutes, netip.MustParsePrefix("0.0.0.0/0"))
+		}
 	}
 
 	service := slices.Contains(d.roles, "service") && slices.Contains(j.Roles, "service")
-	access := slices.Contains(d.roles, "access") && slices.Contains(j.Roles, "access")
 	var exitRoutes strings.Builder
 	var full bool
 	if service && d.exitPort != 0 && d.exitPort == port {
@@ -1498,6 +1578,9 @@ func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult) (str
 	}
 	if d.exitPort != 0 {
 		fmt.Fprintf(&b, " exit_port=%d", d.exitPort)
+	}
+	if d.tun {
+		b.WriteString(" tun=true")
 	}
 	fmt.Fprintf(&b, " transport=%s\ndialer:\n  net: %s://%s.liner:%s@%s\n", d.transport, d.transport, j.Name, token, endpoint)
 	if full {
@@ -1591,6 +1674,18 @@ func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult) (str
 `, pac.String())
 		}
 		b.WriteString("            }\n")
+	}
+	if len(tunRoutes) > 0 {
+		b.WriteString(`tun:
+  - enabled: false
+    mesh: true
+    forward:
+      dialer: net
+    routes:
+`)
+		for _, p := range tunRoutes {
+			fmt.Fprintf(&b, "      - %s\n", p)
+		}
 	}
 	return b.String(), nil
 }
