@@ -57,7 +57,8 @@ type HTTPConfig struct {
 		Log              bool     `json:"log" yaml:"log"`
 	} `json:"tunnel" yaml:"tunnel"`
 	Web []struct {
-		Location string `json:"location" yaml:"location"`
+		Location string             `json:"location" yaml:"location"`
+		Console  *HTTPConsoleConfig `json:"console" yaml:"console"`
 		Dav      struct {
 			Enabled   bool   `json:"enabled" yaml:"enabled"`
 			Root      string `json:"root" yaml:"root"`
@@ -111,6 +112,22 @@ type HTTPConfig struct {
 			AuthTable string `json:"auth_table" yaml:"auth_table"`
 		} `json:"logtail" yaml:"logtail"`
 	} `json:"web" yaml:"web"`
+}
+
+type HTTPConsoleConfig struct {
+	Enabled      bool                        `json:"enabled" yaml:"enabled"`
+	TinyAuth     string                      `json:"tiny_auth" yaml:"tiny_auth"`
+	AdminTable   string                      `json:"admin_table" yaml:"admin_table"`
+	DeviceTable  string                      `json:"device_table" yaml:"device_table"`
+	DefaultAllow *string                     `json:"default_allow" yaml:"default_allow"`
+	Subnet       string                      `json:"subnet" yaml:"subnet"`
+	Reserved     map[string]string           `json:"reserved" yaml:"reserved"`
+	Groups       map[string]HTTPConsoleGroup `json:"groups" yaml:"groups"`
+}
+
+type HTTPConsoleGroup struct {
+	Subnet   string            `json:"subnet" yaml:"subnet"`
+	Reserved map[string]string `json:"reserved" yaml:"reserved"`
 }
 
 type SniConfig struct {
