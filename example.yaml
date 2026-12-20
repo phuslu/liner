@@ -15,6 +15,7 @@ dialer:
   proxy1: https://user:passwd@proxy1.example.org:443/?user_agent=liner-1984
   proxy2: http2://foobar:123456@proxy2.example.com:443/?user_agent=liner-1984
   proxy3: http3://foobar:123456@proxy3.example.com:443/?user_agent=liner-1984
+  net: http3://nas.liner:REPLACE_WITH_DEVICE_TOKEN@net.example.org:443
   proxychain: |
     ssh://foobar:123456@cn.phus.lu:22/
     http2://foobar:123456@ipv6.phus.lu:443/?user_agent=liner-jumper-cn
@@ -181,6 +182,23 @@ https:
         {{else}}
             proxy_pass
         {{end}}
+  # Mesh shares TCP/UDP :443 via SNI. Enroll devices with liner ctl join.
+  # Start the entry process with GODEBUG=http2xconnect=1 for H2 registration.
+  - listen: [':443']
+    server_name: ['net.example.org']
+    tunnel: {enabled: true}
+    web:
+      - location: /console/
+        console:
+          enabled: true
+          tiny_auth: auth.example.org
+          admin_table: admins.csv
+          device_table: devices.csv
+          default_allow: '*'
+          subnet: 240.128.0.0/16
+          groups:
+            home: {subnet: 240.1.0.0/16, reserved: {nas: 240.1.0.10}}
+            work: {subnet: 240.2.0.0/16}
 http:
   - listen: [':123']
     server_name: ['127.0.0.1', '192.168.50.7']
@@ -301,6 +319,10 @@ tunnel:
     dialer: proxy2
     dial_timeout: 5
     idle_timeout: 3600
+  # liner ctl join normally generates this tunnel and the net dialer on the device.
+  - remote_listen: ['.liner:22']
+    proxy_pass: '127.0.0.1:22'
+    dialer: net
 sni:
   enabled: true
   forward:
