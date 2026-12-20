@@ -43,7 +43,7 @@ func testConsole(t *testing.T, cfg *Config) *HTTPWebConsoleHandler {
 	}
 	c := cfg.Https[0].Web[0].Console
 	writeNetFile(t, c.AdminTable, netAdminHeader+"\nalice,"+consoleDigest(consoleAdminToken)+",1\nbob,"+consoleDigest(consoleDisabled)+",0\n")
-	s, err := LoadNet(cfg)
+	s, _, err := LoadNet(cfg, netTestDialers())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,6 +375,31 @@ func TestConsoleLimitDuringWrite(t *testing.T) {
 	}
 }
 
+func TestConsoleGroupsExpose(t *testing.T) {
+	cfg := newNetConfig(t)
+	c := cfg.Https[0].Web[0].Console
+	c.Groups["work"] = HTTPConsoleGroup{Subnet: "240.2.0.0/24", Expose: true}
+	h := testConsole(t, cfg)
+	body := consoleAPI(t, h, "groups", "", 200)
+	var out consoleList[struct {
+		Name   string `json:"name"`
+		Expose *bool  `json:"expose"`
+	}]
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"default": false, "home": false, "work": true}
+	for _, g := range out.Items {
+		if expose, ok := want[g.Name]; !ok || g.Expose == nil || *g.Expose != expose {
+			t.Fatal(body)
+		}
+		delete(want, g.Name)
+	}
+	if len(want) != 0 {
+		t.Fatal("missing groups", want)
+	}
+}
+
 func TestConsoleSetAndAllocate(t *testing.T) {
 	cfg := newNetConfig(t)
 	c := cfg.Https[0].Web[0].Console
@@ -430,7 +455,7 @@ func TestConsoleSetAndAllocate(t *testing.T) {
 	if err := CheckNet(cfg); err != nil {
 		t.Fatal(err)
 	}
-	reloaded, err := LoadNet(cfg)
+	reloaded, _, err := LoadNet(cfg, netTestDialers())
 	if err != nil {
 		t.Fatal(err)
 	}

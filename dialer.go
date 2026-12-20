@@ -67,13 +67,22 @@ func (d *MemoryDialer) DialContext(ctx context.Context, network, address string)
 
 type MemoryDialers struct {
 	*xsync.Map[string, *MemoryDialer]
+	Fallback func(string) (*MemoryDialer, bool)
 }
 
 func (md *MemoryDialers) Load(hostport string) (*MemoryDialer, bool) {
-	if md == nil || md.Map == nil {
+	if md == nil {
 		return nil, false
 	}
-	return md.Map.Load(hostport)
+	if md.Map != nil {
+		if d, ok := md.Map.Load(hostport); ok {
+			return d, true
+		}
+	}
+	if md.Fallback != nil {
+		return md.Fallback(hostport)
+	}
+	return nil, false
 }
 
 func MemoryDialersWith(ctx context.Context, mds *MemoryDialers) context.Context {

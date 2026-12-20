@@ -652,8 +652,8 @@ func main() {
 		}
 	}
 
-	memoryDialers := &MemoryDialers{xsync.NewMap[string, *MemoryDialer]()}
-	network, err := LoadNet(config)
+	rawMemoryDialers := &MemoryDialers{Map: xsync.NewMap[string, *MemoryDialer]()}
+	network, memoryDialers, err := LoadNet(config, rawMemoryDialers)
 	if err != nil {
 		log.Fatal().Err(err).Msg("LoadNet() error")
 	}
@@ -734,7 +734,7 @@ func main() {
 			}
 			handler.TunnelHandler = &HTTPTunnelHandler{
 				Config:        server,
-				MemoryDialers: memoryDialers,
+				MemoryDialers: rawMemoryDialers,
 				Functions:     functions,
 			}
 			handler.WebHandler = &HTTPWebHandler{
@@ -979,7 +979,7 @@ func main() {
 			},
 			TunnelHandler: &HTTPTunnelHandler{
 				Config:        httpConfig,
-				MemoryDialers: memoryDialers,
+				MemoryDialers: rawMemoryDialers,
 				Functions:     functions,
 			},
 			WebHandler: &HTTPWebHandler{

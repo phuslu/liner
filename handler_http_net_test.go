@@ -27,6 +27,7 @@ import (
 
 	"github.com/mileusna/useragent"
 	"github.com/phuslu/log"
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
@@ -95,7 +96,7 @@ https:
           subnet: 240.128.0.0/16
           reserved: {desk: 240.128.0.10}
           groups:
-            home: {subnet: 240.1.0.0/24, reserved: {nas: 240.1.0.10}}
+            home: {subnet: 240.1.0.0/24, expose: true, reserved: {nas: 240.1.0.10}}
 `)
 	config, err := NewConfig("server.yaml")
 	if err != nil {
@@ -115,7 +116,7 @@ https:
 	c := config.Https[1].Web[0].Console
 	if c.TinyAuth != "auth.example.com" || c.DefaultAllow == nil || *c.DefaultAllow != "@own|@home" ||
 		c.DeviceTable != "devices.csv" || c.AdminTable != "admins.csv" ||
-		c.Reserved["desk"] != "240.128.0.10" || c.Groups["home"].Reserved["nas"] != "240.1.0.10" {
+		c.Reserved["desk"] != "240.128.0.10" || !c.Groups["home"].Expose || c.Groups["home"].Reserved["nas"] != "240.1.0.10" {
 		t.Fatal("console fields lost in overlay")
 	}
 	for _, path := range []string{c.DeviceTable, c.AdminTable} {
@@ -580,7 +581,7 @@ func netTestState(t *testing.T) *netState {
 	t.Helper()
 	cfg := newNetConfig(t)
 	writeNetFile(t, cfg.Https[0].Web[0].Console.DeviceTable, netTestRows())
-	s, err := LoadNet(cfg)
+	s, _, err := LoadNet(cfg, netTestDialers())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -611,13 +612,206 @@ func netTestOnline(t *testing.T, s *netState, d *netDevice, port uint16) *netReg
 	return r
 }
 
+func netTestDialers() *MemoryDialers {
+	return &MemoryDialers{Map: xsync.NewMap[string, *MemoryDialer]()}
+}
+
+func netTestExposed(t *testing.T, cfg *Config) (*netState, *MemoryDialers, *MemoryDialers) {
+	t.Helper()
+	c := cfg.Https[0].Web[0].Console
+	home := c.Groups["home"]
+	home.Expose = true
+	c.Groups["home"] = home
+	writeNetFile(t, c.DeviceTable, strings.Replace(netTestRows(), "5|22", "5|22|80", 1))
+	raw := netTestDialers()
+	s, view, err := LoadNet(cfg, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view == raw || view.Map != raw.Map || view.Fallback == nil || raw.Fallback != nil {
+		t.Fatal("expected a separate view sharing only the original map")
+	}
+	return s, raw, view
+}
+
+func TestNetExpose(t *testing.T) {
+	cfg := newNetConfig(t)
+	s, raw, view := netTestExposed(t, cfg)
+	snap := s.snapshot.Load()
+	nas := snap.byAddr[snap.byName["nas"]]
+	r := netTestOnline(t, s, nas, 22)
+	key := r.md.Address
+	if got, ok := view.Load(key); !ok || got != r.md {
+		t.Fatal("missing exposed registration")
+	}
+	if _, ok := raw.Load(key); ok || raw.Size() != 0 {
+		t.Fatal("mesh registration occupied the legacy tunnel address")
+	}
+	for _, addr := range []string{"nas.liner:22", "240.1.0.10:80", "240.1.0.10:022", "240.1.0.11:22"} {
+		if _, ok := view.Load(addr); ok {
+			t.Errorf("exposed %s without an exact online service", addr)
+		}
+	}
+	if got, reason := s.target(snap, &netDevice{group: "default", allowNames: []string{"@own"}}, key); got != nil || reason != "outside allow_names" {
+		t.Fatal("exposure widened mesh authorization")
+	}
+	legacy := &MemoryDialer{Address: key}
+	raw.Store(key, legacy)
+	if got, ok := view.Load(key); !ok || got != legacy {
+		t.Fatal("legacy entry lost priority")
+	}
+	if got, _ := s.target(snap, nas, key); got != r {
+		t.Fatal("legacy entry shadowed mesh registration")
+	}
+	if got, ok := raw.LoadAndDelete(key); !ok || got != legacy {
+		t.Fatal("legacy cleanup lost its entry")
+	}
+	if got, ok := view.Load(key); !ok || got != r.md {
+		t.Fatal("legacy cleanup disturbed mesh service")
+	}
+	r.generation.Add(1)
+	if _, ok := view.Load(key); ok {
+		t.Fatal("exposed stale registration")
+	}
+
+	c := cfg.Https[0].Web[0].Console
+	home := c.Groups["home"]
+	home.Expose = false
+	c.Groups["home"] = home
+	restarted, off, err := LoadNet(cfg, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap = restarted.snapshot.Load()
+	netTestOnline(t, restarted, snap.byAddr[nas.address], 22)
+	if _, ok := off.Load(key); ok || off != raw {
+		t.Fatal("service remained exposed after restart")
+	}
+}
+
+func TestNetExposeMove(t *testing.T) {
+	s, raw, view := netTestExposed(t, newNetConfig(t))
+	snap := s.snapshot.Load()
+	r := netTestOnline(t, s, snap.byAddr[snap.byName["nas"]], 22)
+	key := r.md.Address
+	netTestPublish(t, s, strings.Replace(netTestRows(), "@own", "@default", 1))
+	if got, ok := view.Load(key); !ok || got != r.md {
+		t.Fatal("allow_names change hid an exposed service")
+	}
+	legacy := &MemoryDialer{Address: key}
+	raw.Store(key, legacy)
+	next := netTestPublish(t, s, strings.Replace(netTestRows(), "home,240.1.0.10", "default,240.128.0.11", 1))
+	if got, ok := view.Load(key); !ok || got != legacy {
+		t.Fatal("move disturbed same-key legacy tunnel")
+	}
+	raw.Delete(key)
+	moved := netTestOnline(t, s, next.byAddr[next.byName["nas"]], 22)
+	for _, addr := range []string{key, moved.md.Address} {
+		if _, ok := view.Load(addr); ok {
+			t.Fatalf("service visible after move: %s", addr)
+		}
+	}
+	if _, err := r.md.DialContext(t.Context(), "tcp", key); !errors.Is(err, net.ErrClosed) || r.streams.Load() >= 0 {
+		t.Fatal("old registration still accepting streams")
+	}
+	if got, _ := s.target(next, next.byAddr[next.byName["desk"]], moved.md.Address); got != moved {
+		t.Fatal("unexposed service offline within mesh")
+	}
+}
+
+func TestNetExposeForward(t *testing.T) {
+	s, _, view := netTestExposed(t, newNetConfig(t))
+	snap := s.snapshot.Load()
+	r := netTestOnline(t, s, snap.byAddr[snap.byName["nas"]], 22)
+	r.open = func(context.Context) (net.Conn, error) {
+		client, peer := net.Pipe()
+		go func() {
+			defer peer.Close()
+			io.WriteString(peer, "SSH banner")
+		}()
+		return client, nil
+	}
+	h := HTTPForwardHandler{MemoryDialers: view, GeoResolver: &GeoResolver{}, LocalDialer: &LocalDialer{DnsResolver: &DnsResolver{}}}
+	h.Functions = &Functions{}
+	for _, policy := range []string{"proxy_pass", "bypass_auth"} {
+		h.Config.Forward.Policy = fmt.Sprintf("{{%q}}", policy)
+		if err := h.Load(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.WithValue(t.Context(), HTTPRequestInfoContextKey, &HTTPRequestInfo{})
+		req := httptest.NewRequestWithContext(ctx, "CONNECT", r.md.Address, nil)
+		req.ProtoMajor = 2
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if policy == "proxy_pass" && w.Code != 404 || policy == "bypass_auth" && (w.Code != 200 || w.Body.String() != "SSH banner") {
+			t.Fatalf("policy %q: %d %q", policy, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestNetExposeProxyRevoke(t *testing.T) {
+	s, _, view := netTestExposed(t, newNetConfig(t))
+	snap := s.snapshot.Load()
+	r := netTestOnline(t, s, snap.byAddr[snap.byName["nas"]], 80)
+	r.open = func(context.Context) (net.Conn, error) {
+		client, peer := net.Pipe()
+		go func() {
+			defer peer.Close()
+			br := bufio.NewReader(peer)
+			for {
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				req.Body.Close()
+				if _, err := io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
+					return
+				}
+			}
+		}()
+		return client, nil
+	}
+	local := &LocalDialer{DnsResolver: &DnsResolver{}}
+	tr := &http.Transport{DialContext: local.DialContext}
+	defer tr.CloseIdleConnections()
+	h := HTTPWebProxyHandler{Pass: "http://" + r.md.Address, MemoryDialers: view, Transport: tr}
+	if err := h.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	get := func(want int) {
+		t.Helper()
+		ctx := context.WithValue(t.Context(), HTTPRequestInfoContextKey, &HTTPRequestInfo{})
+		req := httptest.NewRequestWithContext(ctx, "GET", "/", nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want || want == 200 && w.Body.String() != "ok" {
+			t.Fatalf("proxy: %d %q", w.Code, w.Body.String())
+		}
+	}
+	get(200)
+	netTestPublish(t, s, netDeviceHeader+"\n")
+	if _, ok := view.Load(r.md.Address); ok {
+		t.Fatal("revoked service still visible")
+	}
+	if _, err := r.md.DialContext(t.Context(), "tcp", r.md.Address); !errors.Is(err, net.ErrClosed) {
+		t.Fatal("cached dialer accepted a new stream")
+	}
+	get(200) // Existing HTTP connection drains until closed.
+	tr.CloseIdleConnections()
+	get(502)
+}
+
 func TestLoadNet(t *testing.T) {
-	if s, err := LoadNet(&Config{}); s != nil || err != nil {
+	raw := netTestDialers()
+	if s, view, err := LoadNet(&Config{}, raw); s != nil || view != raw || err != nil {
 		t.Fatal("unexpected network")
 	}
 	cfg := newNetConfig(t)
 	c := cfg.Https[0].Web[0].Console
-	s, err := LoadNet(cfg)
+	s, view, err := LoadNet(cfg, raw)
+	if view != raw || raw.Fallback != nil {
+		t.Fatal("unexpected exposure without opt-in")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,7 +839,7 @@ func TestLoadNet(t *testing.T) {
 		t.Error("unexpected overlap")
 	}
 	writeNetFile(t, c.DeviceTable, "")
-	if _, err := LoadNet(cfg); err == nil {
+	if _, _, err := LoadNet(cfg, raw); err == nil {
 		t.Fatal("loaded corrupt table")
 	}
 }

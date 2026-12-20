@@ -37,6 +37,7 @@ import (
 )
 
 type netGroup struct {
+	expose   bool
 	subnet   netip.Prefix
 	reserved map[string]netip.Addr
 	owners   map[netip.Addr]string
@@ -230,7 +231,7 @@ func parseNetGroups(config *Config, c *HTTPConsoleConfig) (map[string]netGroup, 
 	}
 
 	groups := make(map[string]netGroup, len(c.Groups)+1)
-	add := func(name, subnet string, reserved map[string]string) error {
+	add := func(name, subnet string, reserved map[string]string, expose bool) error {
 		p, err := netip.ParsePrefix(subnet)
 		if err != nil || !IsMemoryAddress(p.Addr()) || p.Bits() < 8 || p.Bits() > 30 || p != p.Masked() {
 			return fmt.Errorf("invalid subnet for group %s", name)
@@ -247,6 +248,7 @@ func parseNetGroups(config *Config, c *HTTPConsoleConfig) (map[string]netGroup, 
 		}
 
 		g := netGroup{
+			expose:   expose,
 			subnet:   p,
 			reserved: make(map[string]netip.Addr, len(reserved)),
 			owners:   make(map[netip.Addr]string, len(reserved)),
@@ -269,14 +271,14 @@ func parseNetGroups(config *Config, c *HTTPConsoleConfig) (map[string]netGroup, 
 		groups[name] = g
 		return nil
 	}
-	if err := add("default", c.Subnet, c.Reserved); err != nil {
+	if err := add("default", c.Subnet, c.Reserved, false); err != nil {
 		return nil, err
 	}
 	for name, group := range c.Groups {
 		if name == "default" || name == "own" || !validNetLabel(name) {
 			return nil, errors.New("invalid console group name")
 		}
-		if err := add(name, group.Subnet, group.Reserved); err != nil {
+		if err := add(name, group.Subnet, group.Reserved, group.Expose); err != nil {
 			return nil, err
 		}
 	}
@@ -624,7 +626,7 @@ func loadNetTable(path, header string) (*os.File, os.FileInfo, error) {
 
 // CheckNet has already checked the configuration. Read both files from
 // the same descriptors used to record their identities.
-func LoadNet(config *Config) (*netState, error) {
+func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, error) {
 	var c *HTTPConsoleConfig
 	for _, server := range config.Https {
 		if len(server.Web) == 1 && server.Web[0].Console != nil && server.Web[0].Console.Enabled {
@@ -633,32 +635,32 @@ func LoadNet(config *Config) (*netState, error) {
 		}
 	}
 	if c == nil {
-		return nil, nil
+		return nil, raw, nil
 	}
 	groups, err := parseNetGroups(config, c)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	df, di, err := loadNetTable(c.DeviceTable, netDeviceHeader)
 	if err != nil {
-		return nil, fmt.Errorf("device_table: %w", err)
+		return nil, nil, fmt.Errorf("device_table: %w", err)
 	}
 	defer df.Close()
 	af, ai, err := loadNetTable(c.AdminTable, netAdminHeader)
 	if err != nil {
-		return nil, fmt.Errorf("admin_table: %w", err)
+		return nil, nil, fmt.Errorf("admin_table: %w", err)
 	}
 	defer af.Close()
 	if os.SameFile(di, ai) {
-		return nil, errors.New("device_table and admin_table must be different files")
+		return nil, nil, errors.New("device_table and admin_table must be different files")
 	}
 	devices, err := parseNetDevices(df, groups)
 	if err != nil {
-		return nil, fmt.Errorf("device_table: %w", err)
+		return nil, nil, fmt.Errorf("device_table: %w", err)
 	}
 	admins, err := parseNetAdmins(af)
 	if err != nil {
-		return nil, fmt.Errorf("admin_table: %w", err)
+		return nil, nil, fmt.Errorf("admin_table: %w", err)
 	}
 	s := &netState{
 		groups:    groups,
@@ -682,7 +684,33 @@ func LoadNet(config *Config) (*netState, error) {
 			}
 		}
 	}
-	return s, nil
+	view := raw
+	for name, g := range groups {
+		if !g.expose {
+			continue
+		}
+		log.Warn().Str("group", name).Str("subnet", g.subnet.String()).
+			Msg("expose grants process-wide access to mesh services through existing handlers. These paths bypass allow_names and use their own access rules")
+		if view == raw {
+			view = &MemoryDialers{Fallback: s.exposedService}
+			if raw != nil {
+				view.Map = raw.Map
+			}
+		}
+	}
+	return s, view, nil
+}
+
+func (s *netState) exposedService(key string) (*MemoryDialer, bool) {
+	r, ok := s.services.Load(key)
+	if !ok {
+		return nil, false
+	}
+	d := s.snapshot.Load().byAddr[r.listen.Addr()]
+	if d == nil || d.name != r.name || d.generation != r.generation.Load() || !s.groups[d.group].expose {
+		return nil, false
+	}
+	return r.md, true
 }
 
 func netOverlaps(groups map[string]netGroup, listens []string) bool {
