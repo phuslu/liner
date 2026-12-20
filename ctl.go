@@ -41,13 +41,18 @@ type ctlCommand struct {
 
 var ctlCommands = []ctlCommand{
 	{"join", "Join a network or refresh a generated configuration.",
-		"<url> <file.yaml> --role ROLE [--port P[,P]] [--route CIDR[,...]] [--exit] [--exit-port P] [--name NAME] [--address IP] [--transport http3|https]\n  liner ctl join --refresh <url> <file.yaml> [--transport http3|https]",
-		"role port route exit exit-port name address transport refresh", "join https://net.example.com nas.yaml --role service --port 22\n  liner ctl join https://net.example.com gw.yaml --role service --route 192.168.1.0/24 --exit --exit-port 3129\n  liner ctl join --refresh https://net.example.com nas.yaml --transport https", 2},
+		"<url> <file.yaml> --role ROLE [--port P[,P]] [--route CIDR[,...]] [--exit] [--exit-port P] [--name NAME] [--address IP] [--transport http3|https] [--key-file PATH|-]\n  liner ctl join --refresh <url> <file.yaml> [--transport http3|https]",
+		"role port route exit exit-port name address transport key-file refresh", "join https://net.example.com nas.yaml --role service --port 22 --key-file nas.key\n  liner ctl join https://net.example.com gw.yaml --role service --route 192.168.1.0/24 --exit --exit-port 3129\n  liner ctl join --refresh https://net.example.com nas.yaml --transport https", 2},
 	{"list devices", "List devices and their current grants.", "[--group GROUP]", "group", "list devices --group home", 0},
 	{"list services", "List online services.", "[--group GROUP]", "group", "list services", 0},
 	{"list pending", "List pending requests. Groups are assigned at approval, so --group does not filter this list.", "[--group GROUP]", "group", "list pending", 0},
 	{"list groups", "List network subnets, utilization and address conflicts.", "[--group GROUP]", "group", "list groups", 0},
 	{"list routes", "List approved routes and full exits, including offline devices.", "", "", "list routes", 0},
+	{"list keys", "List public join key IDs, bindings, expiration and usage.", "", "", "list keys", 0},
+	{"key create", "Issue a single-use join key and save it in a new private file.",
+		"--name NAME --role ROLE [--group GROUP] [--address IP] [--port P[,P]] [--route CIDR[,...]] [--exit] [--exit-port P] [--allow ITEMS|'*'|''] [--ttl DURATION] --out PATH",
+		"name role group address port route exit exit-port allow ttl out", "key create --name nas --group home --role service --port 22 --ttl 1h --out nas.key", 0},
+	{"key revoke", "Revoke a join key by its public ID.", "<key-id> --yes", "yes", "key revoke k_7m2qx4tb --yes", 1},
 	{"approve", "Approve a pending request after checking its confirmation code.", "<join-id> --name NAME --role ROLE [--group GROUP] [--address IP] [--port P[,P]|''] [--route CIDR[,...]|''] [--exit[=false]] [--allow ITEMS|'*'|'']", "name role group address port route exit allow", "approve jz4kq7mxa2tq3n6vw5c7hb4ye7 --name laptop --role access --allow '@home,@work'\n  liner ctl approve jz4kq7mxa2tq3n6vw5c7hb4ye7 --name gw --role service --route 192.168.1.0/25 --exit=false", 1},
 	{"set", "Update only the supplied device fields.", "<name> [--address IP|auto] [--group GROUP] [--allow ITEMS|'*'|''] [--port P[,P]|''] [--route CIDR[,...]|''] [--exit-node=false] [--exit DEVICE|none] [--yes]", "address group allow port route exit-node exit yes", "set nas --allow '@home,@work'\n  liner ctl set nas --allow '*' --yes\n  liner ctl set gw --route '' --exit-node=false --yes\n  liner ctl set laptop --exit gw", 1},
 	{"deny", "Deny a pending request.", "<join-id> --yes", "yes", "deny jz4kq7mxa2tq3n6vw5c7hb4ye7 --yes", 1},
@@ -57,6 +62,7 @@ var ctlCommands = []ctlCommand{
 }
 
 type ctlRun struct {
+	stdin            io.Reader
 	stdout, stderr   io.Writer
 	roots            *x509.CertPool
 	joinTimeout      time.Duration
@@ -125,11 +131,13 @@ func (c *ctlRun) help(topic string) {
 		"transport": "http3 (default) or https for the local dialer",
 		"refresh":   "rewrite the main file from current grants, preserving local declarations",
 		"allow":     "separate names or @groups with '|' or ','. Use '*' for all, '' for none",
-		"yes":       "required for deny, revoke and set with --port, --route, --exit-node=false or --allow '*'",
-		"out":       "new private token file",
+		"yes":       "required for deny, revoke, key revoke and set with --port, --route, --exit-node=false or --allow '*'",
+		"out":       "new private credential file",
+		"key-file":  "read a single-use join key from PATH or - for standard input. An omitted exit port uses the key binding",
+		"ttl":       "positive Go duration before the join key expires (default 1h)",
 	}
 	switch topic {
-	case "join":
+	case "join", "key create":
 		descriptions["role"] += ". Service requires --port, --route or --exit"
 		descriptions["exit"] = "offer this service device as a full exit"
 	case "approve":
@@ -163,6 +171,7 @@ Usage:
   --server URL       HTTPS endpoint (LINER_SERVER)
   --token-file PATH  administrator token file (LINER_TOKEN_FILE)
   -o table|json      output format (default table)
+  --json             shorthand for -o json
   --timeout DURATION per-request timeout (default 15s)
 Examples:
 %sExit codes:
@@ -194,6 +203,9 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 	option := func() *ctlError {
 		arg := args[0]
 		args = args[1:]
+		if arg == "--json" {
+			arg = "-o=json"
+		}
 		key, v, eq := strings.Cut(arg, "=")
 		key = strings.TrimPrefix(key, "--")
 		if key == "-o" {
@@ -216,7 +228,7 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 				v = "true"
 			}
 		} else if !eq {
-			if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+			if len(args) == 0 || strings.HasPrefix(args[0], "-") && !(key == "key-file" && args[0] == "-") {
 				return c.usage("missing option value")
 			}
 			v, args = args[0], args[1:]
@@ -266,7 +278,7 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 		topic = strings.Join(c.args, " ")
 	}
 	if help {
-		if topic == "list" || slices.ContainsFunc(ctlCommands, func(cmd ctlCommand) bool { return cmd.name == topic }) {
+		if topic == "list" || topic == "key" || slices.ContainsFunc(ctlCommands, func(cmd ctlCommand) bool { return cmd.name == topic }) {
 			c.help(topic)
 		} else {
 			c.help("")
@@ -280,7 +292,7 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 		return c.usage("expected a positive timeout and -o table or json")
 	}
 	if c.cmd == "help" {
-		if topic != "" && topic != "list" && !slices.ContainsFunc(ctlCommands, func(cmd ctlCommand) bool { return cmd.name == topic }) {
+		if topic != "" && topic != "list" && topic != "key" && !slices.ContainsFunc(ctlCommands, func(cmd ctlCommand) bool { return cmd.name == topic }) {
 			return c.usage("unknown help topic")
 		}
 		c.help(topic)
@@ -300,7 +312,10 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 	}
 	_, port := f["port"]
 	_, route := f["route"]
-	needYes := c.cmd == "deny" || c.cmd == "revoke" || c.cmd == "set" && (port || route || f["exit-node"] != "" || f["allow"] == "*")
+	if c.cmd == "key revoke" && !ctlKeyID(c.args[0]) {
+		return c.usage("expected a public join key ID")
+	}
+	needYes := c.cmd == "deny" || c.cmd == "revoke" || c.cmd == "key revoke" || c.cmd == "set" && (port || route || f["exit-node"] != "" || f["allow"] == "*")
 	if needYes && f["yes"] == "" {
 		var cmd strings.Builder
 		cmd.WriteString("run liner ctl")
@@ -319,6 +334,9 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 		return c.adminToken()
 	}
 	if f["refresh"] != "" {
+		if _, ok := f["key-file"]; ok {
+			return c.usage("--refresh does not accept --key-file")
+		}
 		for _, k := range []string{"role", "name", "address", "port", "route", "exit", "exit-port"} {
 			if _, ok := f[k]; ok {
 				return &ctlError{2, "invalid", "--refresh does not accept declarations", "收缩请管理员执行 `set --port`、`set --route` 或 `set --exit-node=false`，扩大请管理员吊销后重新加入"}
@@ -370,7 +388,7 @@ func (c *ctlRun) remote() *ctlError {
 	}
 	defer c.client.CloseIdleConnections()
 	roles := strings.Split(f["role"], ",")
-	if (c.cmd == "approve" || c.cmd == "join" && f["refresh"] == "") && !validConsoleRoles(roles) {
+	if (c.cmd == "approve" || c.cmd == "key create" || c.cmd == "join" && f["refresh"] == "") && !validConsoleRoles(roles) {
 		return c.usage("expected --role service, access or service,access")
 	}
 	ports, ok := ctlPorts(f["port"])
@@ -454,6 +472,32 @@ func ctlRoutes(s string) ([]string, bool) {
 	return consoleRouteStrings(prefixes), ok
 }
 
+func (c *ctlRun) declaredExitPort(roles []string, ports []uint16, routes []string) (uint16, *ctlError) {
+	f := c.flags
+	_, hasPort := f["port"]
+	_, hasRoute := f["route"]
+	exit := len(routes) > 0 || f["exit"] == "true"
+	if hasPort && len(ports) == 0 || hasRoute && len(routes) == 0 || slices.Contains(roles, "service") != (len(ports) > 0 || exit) {
+		return 0, c.usage("declare --port, --route or --exit for service only, with non-empty lists")
+	}
+	var port uint16
+	if v, ok := f["exit-port"]; ok {
+		p, err := strconv.ParseUint(v, 10, 16)
+		if !exit || err != nil || p == 0 {
+			return 0, c.usage("expected --exit-port in 1-65535 with --route or --exit")
+		}
+		port = uint16(p)
+	}
+	// A pre-issued key may bind a different port, even if 3128 is a service.
+	if exit && f["key-file"] == "" {
+		port = cmp.Or(port, 3128)
+	}
+	if slices.Contains(ports, port) {
+		return 0, c.usage("choose an --exit-port distinct from service ports")
+	}
+	return port, nil
+}
+
 func (c *ctlRun) request(ctx context.Context, action, user, token string, in, out any) *ctlError {
 	method := "GET"
 	var data []byte
@@ -471,6 +515,8 @@ func (c *ctlRun) request(ctx context.Context, action, user, token string, in, ou
 		}
 		if user != "" {
 			req.SetBasicAuth(user, token)
+		} else if action == "join" && method == "POST" && token != "" {
+			req.Header.Set("X-Liner-Join-Key", token)
 		} else if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
@@ -500,6 +546,9 @@ func (c *ctlRun) request(ctx context.Context, action, user, token string, in, ou
 				return &ctlError{5, "forbidden", "permission denied", hint}
 			case 404:
 				hint := "run liner ctl list devices"
+				if c.cmd == "key revoke" {
+					hint = "run liner ctl list keys"
+				}
 				if c.cmd == "deny" || c.cmd == "approve" || c.cmd == "join" {
 					hint = "run liner ctl list pending"
 				}
@@ -517,7 +566,15 @@ func (c *ctlRun) request(ctx context.Context, action, user, token string, in, ou
 				return &ctlError{1, "internal", fmt.Sprintf("unexpected HTTP status %d", resp.StatusCode), "check the HTTPS endpoint and server status"}
 			}
 		}
-		if err != nil || len(body) > limit || json.Unmarshal(body, out) != nil {
+		if err != nil || len(body) > limit {
+			return ctlBadResponse()
+		}
+		if action == "keys" || action == "keys/revoke" || c.flags["key-file"] != "" {
+			err = decodeConsole(bytes.NewReader(body), out)
+		} else {
+			err = json.Unmarshal(body, out)
+		}
+		if err != nil {
 			return ctlBadResponse()
 		}
 		// Reject a reflected credential even in a projected public field.
@@ -525,7 +582,8 @@ func (c *ctlRun) request(ctx context.Context, action, user, token string, in, ou
 			public, err := json.Marshal(out)
 			_, auth, _ := strings.Cut(req.Header.Get("Authorization"), " ")
 			encoded := base64.RawStdEncoding.EncodeToString([]byte(token))
-			if err != nil || bytes.Contains(public, []byte(token)) || bytes.Contains(public, []byte(auth)) || bytes.Contains(public, []byte(encoded)) {
+			if err != nil || bytes.Contains(public, []byte(token)) || bytes.Contains(public, []byte(encoded)) ||
+				auth != "" && bytes.Contains(public, []byte(auth)) {
 				return ctlBadResponse()
 			}
 		}
@@ -535,6 +593,31 @@ func (c *ctlRun) request(ctx context.Context, action, user, token string, in, ou
 
 func ctlBadResponse() *ctlError {
 	return &ctlError{1, "internal", "invalid console response", "verify the endpoint and server version"}
+}
+
+func ctlKeyID(id string) bool {
+	return len(id) == 10 && strings.HasPrefix(id, "k_") && strings.Trim(id[2:], "abcdefghijklmnopqrstuvwxyz234567") == ""
+}
+
+func ctlValidKey(key string) bool {
+	token, ok := strings.CutPrefix(key, "lj_")
+	_, valid := netTokenDigest(token)
+	return ok && valid
+}
+
+func ctlValidKeyInfo(k consoleKeyInfo) bool {
+	if !ctlKeyID(k.ID) || !validNetDeviceName(k.Name) || !validNetLabel(k.Group) || !validNetAllow(k.Allow) ||
+		k.Expires.IsZero() || k.Used && k.Revoked {
+		return false
+	}
+	if k.Address != "" {
+		addr, err := netip.ParseAddr(k.Address)
+		if err != nil || !IsMemoryAddress(addr) {
+			return false
+		}
+	}
+	_, ok := consoleCapabilities(k.Roles, k.Ports, k.Routes, k.ExitNode, k.ExitPort)
+	return ok && (k.ExitNode || len(k.Routes) != 0) == (k.ExitPort != 0)
 }
 
 func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlError {
@@ -566,6 +649,10 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 	var pending consoleList[consolePending]
 	var groups consoleList[consoleGroup]
 	var exits consoleList[consoleRoute]
+	var keys consoleList[consoleKeyInfo]
+	var create consoleKeyRequest
+	var issued consoleResult[consoleKeyResult]
+	var revokedKey consoleResult[consoleDenyRequest]
 	var out any = &result
 	action := strings.TrimPrefix(c.cmd, "list ")
 	switch action {
@@ -579,6 +666,30 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 		out = &groups
 	case "routes":
 		out = &exits
+	case "keys":
+		out = &keys
+	case "key create":
+		if f["name"] == "" || f["out"] == "-" || !validNetTablePath(f["out"]) {
+			return c.usage("key create requires --name and --out PATH")
+		}
+		ttl := "1h"
+		if v, ok := f["ttl"]; ok {
+			if d, err := time.ParseDuration(v); err != nil || d <= 0 {
+				return c.usage("expected a positive --ttl duration")
+			}
+			ttl = v
+		}
+		port, e := c.declaredExitPort(roles, ports, routes)
+		if e != nil {
+			return e
+		}
+		create = consoleKeyRequest{
+			Name: f["name"], Group: f["group"], Address: f["address"], Roles: roles, Ports: ports,
+			Routes: routes, ExitNode: f["exit"] == "true", ExitPort: port, Allow: patch.Allow, TTL: ttl,
+		}
+		action, in, out = "keys", create, &issued
+	case "key revoke":
+		action, in, out = "keys/revoke", consoleDenyRequest{ID: c.args[0]}, &revokedKey
 	case "approve":
 		if f["name"] == "" || !slices.Contains(roles, "service") && (len(ports) > 0 || len(routes) > 0 || f["exit"] == "true") {
 			return c.usage("approve requires --name and only service can publish ports or offer an exit")
@@ -625,6 +736,22 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 	if _, ok := netTokenDigest(token); !ok {
 		return c.usage("invalid administrator token file")
 	}
+	var file *os.File
+	path := f["out"]
+	if c.cmd == "key create" {
+		// Reserve the destination before issuing a key that can only be retrieved once.
+		var e *ctlError
+		file, e = ctlCreate(path)
+		if e != nil {
+			return e
+		}
+		defer func() {
+			if file != nil {
+				file.Close()
+				os.Remove(path)
+			}
+		}()
+	}
 	if e := c.request(context.Background(), action, "", token, in, out); e != nil {
 		return e
 	}
@@ -632,6 +759,47 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 	var table strings.Builder
 	group := f["group"]
 	switch action {
+	case "keys":
+		if file != nil {
+			keys.Items = []consoleKeyInfo{issued.Result.consoleKeyInfo}
+		}
+		if keys.Items == nil {
+			return ctlBadResponse()
+		}
+		table.WriteString("ID\tNAME\tGROUP\tADDRESS\tROLES\tPORTS\tALLOW\tROUTES\tEXIT_NODE\tEXIT_PORT\tEXPIRES\tUSED\tREVOKED\n")
+		for _, k := range keys.Items {
+			if !ctlValidKeyInfo(k) {
+				return ctlBadResponse()
+			}
+			fmt.Fprintf(&table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%t\t%d\t%s\t%t\t%t\n", k.ID, k.Name, k.Group, k.Address, strings.Join(k.Roles, ","), ctlPortString(k.Ports), k.Allow, strings.Join(k.Routes, ","), k.ExitNode, k.ExitPort, k.Expires.Format(time.RFC3339), k.Used, k.Revoked)
+		}
+		if file != nil {
+			k := issued.Result
+			// Only the issuer's clock determines expiry. The secret is returned once.
+			if !ctlValidKey(k.Key) || k.Used || k.Revoked ||
+				k.Name != create.Name || k.Group != cmp.Or(create.Group, "default") || k.Address != create.Address ||
+				!slices.Equal(k.Roles, roles) || !slices.Equal(k.Ports, ports) || !slices.Equal(k.Routes, routes) ||
+				k.ExitNode != create.ExitNode || k.ExitPort != create.ExitPort || create.Allow != nil && k.Allow != *create.Allow ||
+				strings.Contains(path, k.Key) {
+				return ctlBadResponse()
+			}
+			e := ctlSave(file, k.Key+"\n", path)
+			file = nil
+			if e != nil {
+				return e
+			}
+			c.print(struct {
+				consoleKeyInfo
+				File string `json:"file"`
+			}{k.consoleKeyInfo, path}, table.String()+"wrote: "+path+"\n")
+		} else {
+			c.print(keys.Items, table.String())
+		}
+	case "keys/revoke":
+		if revokedKey.Result.ID != c.args[0] {
+			return ctlBadResponse()
+		}
+		c.print(map[string]string{"status": "revoked"}, "revoked\n")
 	case "devices":
 		devices.Items = slices.DeleteFunc(devices.Items, func(d consoleDevice) bool { return group != "" && group != d.Group })
 		table.WriteString("NAME\tGROUP\tADDRESS\tROLES\tPORTS\tALLOW\tONLINE\tLAST_AUTH\tREMOTE_IP\tFORCING\tROUTES\tEXIT_NODE\tEXIT_PORT\tEXIT\n")
@@ -744,6 +912,34 @@ type ctlDeclaration struct {
 	transport string
 }
 
+func (c *ctlRun) readJoinKey(path string) (string, *ctlError) {
+	r := cmp.Or(c.stdin, io.Reader(os.Stdin))
+	if path != "-" {
+		if !validNetTablePath(path) {
+			return "", c.usage("expected --key-file PATH or -")
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return "", &ctlError{1, "internal", "cannot open join key", "check --key-file and file permissions"}
+		}
+		defer file.Close()
+		r = file
+	}
+	// Allow a single line ending, with one extra byte to detect oversized input.
+	data, err := io.ReadAll(io.LimitReader(r, 55+2+1))
+	if err != nil {
+		return "", &ctlError{1, "internal", "cannot read join key", "check --key-file or standard input"}
+	}
+	key, newline := strings.CutSuffix(string(data), "\n")
+	if newline {
+		key = strings.TrimSuffix(key, "\r")
+	}
+	if !ctlValidKey(key) {
+		return "", c.usage("invalid join key file")
+	}
+	return key, nil
+}
+
 func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []string) *ctlError {
 	path := c.args[1]
 	local, err := url.Parse(strings.TrimPrefix(path, filepath.VolumeName(path)))
@@ -852,23 +1048,18 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 			}
 		}
 	} else {
-		_, hasPort := f["port"]
-		_, hasRoute := f["route"]
-		exit := len(routes) > 0 || decl.exitNode
-		if hasPort && len(ports) == 0 || hasRoute && len(routes) == 0 || slices.Contains(roles, "service") != (len(ports) > 0 || exit) {
-			return c.usage("declare --port, --route or --exit for service only, with non-empty lists")
+		decl.exitPort, e = c.declaredExitPort(roles, ports, routes)
+		if e != nil {
+			return e
 		}
-		if v, ok := f["exit-port"]; ok {
-			p, err := strconv.ParseUint(v, 10, 16)
-			if !exit || err != nil || p == 0 {
-				return c.usage("expected --exit-port in 1-65535 with --route or --exit")
+		var key string
+		if source, ok := f["key-file"]; ok {
+			key, e = c.readJoinKey(source)
+			if e != nil {
+				return e
 			}
-			decl.exitPort = uint16(p)
-		}
-		if exit {
-			decl.exitPort = cmp.Or(decl.exitPort, 3128)
-			if slices.Contains(ports, decl.exitPort) {
-				return c.usage("choose an --exit-port distinct from service ports")
+			if strings.Contains(path, key) {
+				return c.usage("invalid output path")
 			}
 		}
 		file, e = ctlCreate(path)
@@ -894,9 +1085,17 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 			Routes: routes, ExitNode: decl.exitNode, ExitPort: decl.exitPort,
 			TokenSHA256: digest, PairingSHA256: pairDigest,
 		}
-		result, e = c.enroll(in, pairing)
+		result, e = c.enroll(in, pairing, key)
 		if e != nil {
 			return e
+		}
+		if key != "" && result.ConsoleGrant != nil {
+			if (result.ExitNode || len(result.Routes) > 0) && result.ExitPort == 0 {
+				return ctlBadResponse()
+			}
+			if decl.exitPort == 0 && (decl.exitNode || len(decl.routes) > 0) {
+				decl.exitPort = result.ExitPort
+			}
 		}
 		if !decl.accepts(name, result.ConsoleGrant) {
 			return ctlBadResponse()
@@ -954,18 +1153,7 @@ browser PAC: http://127.0.0.1:8087/proxy.pac
 	return nil
 }
 
-func (c *ctlRun) enroll(in consoleJoinRequest, pairing string) (consoleJoinResult, *ctlError) {
-	var reply consoleResult[consoleJoinResult]
-	if e := c.request(context.Background(), "join", "", "", in, &reply); e != nil {
-		return consoleJoinResult{}, e
-	}
-	j := reply.Result
-	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
-	_, errID := enc.DecodeString(strings.ToUpper(j.ID))
-	_, errCode := enc.DecodeString(j.Code)
-	if j.Status != "pending" || len(j.ID) != 26 || len(j.Code) != 8 || errID != nil || errCode != nil {
-		return consoleJoinResult{}, ctlBadResponse()
-	}
+func (c *ctlRun) approvalHint(in consoleJoinRequest, j consoleJoinResult) {
 	name := cmp.Or(in.Name, in.Host)
 	if !validNetDeviceName(name) {
 		name = "device"
@@ -984,20 +1172,45 @@ func (c *ctlRun) enroll(in consoleJoinRequest, pairing string) (consoleJoinResul
 		fmt.Fprint(c.stderr, " --address "+in.Address)
 	}
 	fmt.Fprintln(c.stderr, "\nwaiting for approval (timeout 10m)...")
+}
+
+func (c *ctlRun) enroll(in consoleJoinRequest, pairing, key string) (consoleJoinResult, *ctlError) {
+	var reply consoleResult[consoleJoinResult]
+	if e := c.request(context.Background(), "join", "", key, in, &reply); e != nil {
+		return consoleJoinResult{}, e
+	}
+	j := reply.Result
+	if len(j.ID) != 26 || strings.Trim(j.ID, "abcdefghijklmnopqrstuvwxyz234567") != "" {
+		return consoleJoinResult{}, ctlBadResponse()
+	}
+	pollInterval := cmp.Or(c.pollInterval, 2*time.Second)
+	delay := pollInterval
+	if key != "" {
+		if j.Status != "approved" || j.Code != "" || j.ConsoleGrant != nil || j.Groups != nil || j.AvailableRoutes != nil {
+			return consoleJoinResult{}, ctlBadResponse()
+		}
+		delay = 0
+	} else {
+		if j.Status != "pending" || len(j.Code) != 8 || strings.Trim(j.Code, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") != "" {
+			return consoleJoinResult{}, ctlBadResponse()
+		}
+		c.approvalHint(in, j)
+	}
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), cmp.Or(c.joinTimeout, 10*time.Minute))
 	defer cancel()
 	progress := time.NewTicker(cmp.Or(c.progressInterval, 30*time.Second))
 	defer progress.Stop()
-	pollInterval := cmp.Or(c.pollInterval, 2*time.Second)
-	poll := time.NewTimer(pollInterval)
+	poll := time.NewTimer(delay)
 	defer poll.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return consoleJoinResult{}, &ctlError{8, "timeout", "approval timed out", "ask the administrator to check the request before joining again"}
 		case <-progress.C:
-			fmt.Fprintf(c.stderr, "waiting for approval (%s elapsed)\n", time.Since(start).Truncate(time.Second))
+			if key == "" {
+				fmt.Fprintf(c.stderr, "waiting for approval (%s elapsed)\n", time.Since(start).Truncate(time.Second))
+			}
 		case <-poll.C:
 			var r consoleResult[consoleJoinResult]
 			e := c.request(ctx, "join/"+j.ID, "", pairing, nil, &r)
@@ -1006,6 +1219,9 @@ func (c *ctlRun) enroll(in consoleJoinRequest, pairing string) (consoleJoinResul
 			}
 			if e != nil {
 				return consoleJoinResult{}, e
+			}
+			if key != "" && (r.Result.Status == "pending" || r.Result.Code != "" || r.Result.ID != "" && r.Result.ID != j.ID) {
+				return consoleJoinResult{}, ctlBadResponse()
 			}
 			switch r.Result.Status {
 			case "pending":

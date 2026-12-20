@@ -195,6 +195,10 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
 - Device tokens, pairing keys, and admin tokens are secrets too
   (`redactHeader` also reserves `X-Liner-Join-Key`). Use `createPrivateFile`
   for all credential files, including temporary tables and generated configs.
+- Store only SHA-256 digests of join keys in memory. Keep reservation,
+  consumption and revocation under `writeMu`. Mark a key used only after
+  saving and publishing the device. Return the secret once at issuance.
+  The CLI writes it to a private file and sends it only on the initial join.
 - SSH client environment is allow-listed; other variables must never reach the
   session.
 

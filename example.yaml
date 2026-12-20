@@ -339,6 +339,13 @@ tunnel:
   # After changes, refresh the affected devices and restart Liner.
   #   liner ctl join --refresh https://net.example.org laptop.yaml
   # Reload the browser PAC to pick up routing changes.
+  # For unattended enrollment, issue a single-use key on the entry:
+  #   liner ctl key create --name files --role service --port 22 --ttl 1h --out files.key
+  # Transfer files.key privately to the device, then run there:
+  #   liner ctl join https://net.example.org files.yaml --role service --port 22 --key-file files.key
+  # Unused keys expire on entry restart. To revoke one earlier, use its public ID:
+  #   liner ctl list keys
+  #   liner ctl key revoke k_7m2qx4tb --yes
   - remote_listen: ['.liner:22']
     proxy_pass: '127.0.0.1:22'
     dialer: net
