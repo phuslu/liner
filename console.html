@@ -40,7 +40,8 @@ label{display:block;margin:10px 0;font-weight:500}
 input,form select{width:100%;margin-top:3px}
 small{color:#677584}
 form .actions{justify-content:end;margin-top:18px}
-#note{white-space:pre-line;overflow-wrap:anywhere}
+#note,#secret{white-space:pre-line;overflow-wrap:anywhere}
+#secret{display:block;padding:14px;margin:12px 0;background:#eef6f4;user-select:all}
 footer{padding:16px 0 36px;color:#647284}
 </style>
 <header><div><strong>Liner</strong> / 组网控制台 <small id="sync">正在连接…</small></div></header>
@@ -55,7 +56,9 @@ footer{padding:16px 0 36px;color:#647284}
 <section id="services"></section>
 <div class="bar"><h2>路由</h2><small>命中离线网段时连接失败，不会改走全量出口</small></div>
 <section id="routes"></section>
-<div class="bar"><h2>地址池</h2><small>使用量含静态保留和排空中的地址</small></div>
+<div class="bar"><h2>加入密钥</h2><button class="primary" id="issue">签发密钥</button></div>
+<section id="keys"></section>
+<div class="bar"><h2>地址池</h2><small>使用量含静态保留、密钥预留和排空中的地址</small></div>
 <section id="groups"></section>
 <footer>每 5 秒自动刷新 · 修改路由或选择出口后，请在相关设备上执行 liner ctl join --refresh，重启 Liner 并重新加载 PAC。</footer>
 </main>
@@ -68,6 +71,12 @@ footer{padding:16px 0 36px;color:#647284}
 <div class="actions"><button type="button" id="cancel">取消</button><button class="primary" id="submit">确认</button></div>
 </form>
 </dialog>
+<dialog id="issued">
+<h2 id="keyID"></h2>
+<p>密钥仅显示一次。请保存到受保护的文件，加入时用 --key-file 指定。</p>
+<code id="secret"></code>
+<form method="dialog"><div class="actions"><button class="primary">已保存，关闭</button></div></form>
+</dialog>
 <script>
 'use strict'
 const $=id=>document.getElementById(id)
@@ -76,7 +85,7 @@ function el(tag,text){
  if(text!==undefined)e.textContent=text
  return e
 }
-const labels={approve:'批准',deny:'拒绝',set:'修改',revoke:'吊销'}
+const labels={approve:'批准',deny:'拒绝',set:'修改',revoke:'吊销',keys:'签发','keys/revoke':'作废'}
 const errors={unauthorized:'登录已过期，请刷新页面',forbidden:'没有操作权限或来源不符',conflict:'名称、地址或路由冲突，地址池已满，或申请已处理',invalid:'请检查分组、地址、角色、端口、路由和访问范围',not_found:'记录不存在',internal:'写入失败，请检查入口日志',too_early:'握手尚未完成，请稍后再操作'}
 async function api(path,body){
  const resp=await fetch('/console/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})
@@ -142,7 +151,7 @@ async function refresh(){
  if(loading)return
  loading=true
  try{
-  const [p,d,s,g,r]=await Promise.all(['pending','devices','services','groups','routes'].map(path=>api(path)))
+  const [p,d,s,g,r,k]=await Promise.all(['pending','devices','services','groups','routes','keys'].map(path=>api(path)))
   groups=g.items
   devices=d.items
   $('stats').textContent=devices.length+' 台已分配 · '+s.items.length+' 项在线服务 · '+(d.forcing||0)+' 个会话强制关闭中'
@@ -165,6 +174,11 @@ async function refresh(){
   table($('routes'),'出口设备 路由网段 全量出口 出口端口 登记',r.items.map(v=>[
    v.name,cidrs(v),v.exit_node?'是':'否',v.exit_port,v.online?'在线':'离线'
   ]),'暂无已批准的出口')
+  table($('keys'),'公开ID 设备 分组 预留地址 角色 端口 路由网段 全量出口 出口端口 访问范围 状态 过期时间 操作',k.items.map(v=>{
+   const status=v.used?'已使用':v.revoked?'已作废':Date.parse(v.expires)<=Date.now()?'已过期':'可用'
+   return [v.id,v.name,v.group,v.address,v.roles.join(', '),v.ports?.join(', ')||'',cidrs(v),v.exit_node?'是':'否',
+    v.exit_port||'',v.allow||'拒绝全部',status,date(v.expires),status==='可用'?buttons(v,'keys/revoke'):'']
+  }),'暂无加入密钥')
   table($('groups'),'分组 网段 进程内暴露 已用/可用总数 使用率 申请冲突',groups.map(v=>[
    v.name,v.subnet,v.expose?'是':'否',v.used+' / '+v.capacity,(100*v.utilization).toFixed(2)+'%',v.conflicts.join(', ')
   ]),'暂无分组')
@@ -174,11 +188,12 @@ async function refresh(){
  finally{loading=false}
 }
 function edit(action,item){
- const approve=action==='approve',set=action==='set'
+ const approve=action==='approve',set=action==='set',issue=action==='keys',key=issue||action==='keys/revoke'
  const fields=$('fields')
  fields.replaceChildren()
- $('title').textContent=labels[action]+(approve||action==='deny'?'加入申请':'设备')
- $('note').textContent=item.id?item.host+' · '+item.remote_ip+'\n确认码 '+code(item.code):item.name+' · '+item.address
+ $('title').textContent=labels[action]+(key?'加入密钥':approve||action==='deny'?'加入申请':'设备')
+ $('note').textContent=issue?'密钥仅可使用一次，入口重启后失效。指定地址会立即预留。':
+  key?item.id+' · '+item.name+'，作废后无法使用。':item.id?item.host+' · '+item.remote_ip+'\n确认码 '+code(item.code):item.name+' · '+item.address
  $('error').textContent=''
  $('submit').textContent=labels[action]
  function field(title,value,choices,tip){
@@ -190,19 +205,28 @@ function edit(action,item){
   if(tip)fields.append(el('small',tip))
   return e
  }
- let name,group,address,roles,ports,allow,routes,full,exit
- if(approve||set){
-  if(approve){
-   name=field('设备名',item.name||item.host)
+ let name,group,address,roles,ports,allow,routes,full,exit,exitPort,ttl
+ if(approve||set||issue){
+  if(approve||issue){
+   name=field('设备名',item.name||item.host||'')
    name.readOnly=!!item.name
    name.required=true
    const all=item.roles.join(',')
-   roles=field('批准角色',all,[...new Set([all,...item.roles])])
+   roles=issue?field('绑定角色','service',['service','access','service,access']):field('批准角色',all,[...new Set([all,...item.roles])])
   }
   group=field('分组',item.group||'default',groups.map(g=>g.name))
   address=field('地址',item.address,null,set?'填 auto 重新分配。换组时保留原值则按新组分配。':'留空按分组分配')
   address.readOnly=approve&&!!item.address
-  ports=field('授权端口',item.ports.join(','),null,'逗号分隔，只能收窄。留空收回全部端口。')
+  ports=field('授权端口',item.ports.join(','),null,issue?'逗号分隔。服务角色至少绑定端口、网段或全量出口其中一项。':'逗号分隔，只能收窄。留空收回全部端口。')
+  if(issue){
+   routes=field('路由网段','',null,'多个 IPv4 网段用逗号分隔')
+   full=field('提供全量出口','否',['否','是'])
+   exitPort=field('出口端口','',null,'有出口时默认为 3128')
+   exitPort.type='number'
+   exitPort.min=1
+   exitPort.max=65535
+   ttl=field('有效期','1h',null,'例如 30m、1h 或 24h')
+  }
   if(item.exit_port)field('出口端口',item.exit_port).readOnly=true
   if(item.routes?.length)routes=field('路由网段',item.routes.join(','),null,'逗号分隔，只能收窄。留空收回全部网段。')
   if(item.exit_node)full=field('提供全量出口','是',['是','否'],set?'关闭会清除所有设备对该出口的选择。':'')
@@ -210,16 +234,16 @@ function edit(action,item){
    exit=field('选用全量出口',item.exit||'none',['none',...devices.filter(d=>d.exit_node).map(d=>d.name)],'所选设备必须在访问范围内。')
    exit.options[0].text='不使用'
   }
-  if(approve){
+  if(approve||issue){
    roles.onchange=()=>{
-    for(const e of [ports,routes,full])if(e)e.disabled=!roles.value.includes('service')
+    for(const e of [ports,routes,full,exitPort])if(e)e.disabled=!roles.value.includes('service')
    }
    roles.onchange()
   }
   allow=field('访问范围',item.allow||'',null,'* 全部，@own 同组，@home|nas 指定组或设备，留空拒绝全部。')
  }
  let useDefault
- if(approve){
+ if(approve||issue){
   useDefault=field('访问规则','使用入口默认值',['使用入口默认值','自定义'])
   allow.disabled=true
   useDefault.onchange=()=>{allow.disabled=useDefault.selectedIndex===0}
@@ -227,25 +251,42 @@ function edit(action,item){
  $('form').onsubmit=async e=>{
   e.preventDefault()
   const data=item.id?{id:item.id}:{name:item.name}
-  if(approve){data.name=name.value;data.roles=roles.value.split(',')}
-  if(approve||set){
+  if(approve||issue){data.name=name.value;data.roles=roles.value.split(',')}
+  if(approve||set||issue){
    if(group.value!==item.group)data.group=group.value
    if(address.value!==item.address)data.address=address.value
    if(!allow.disabled&&allow.value!==item.allow)data.allow=allow.value
    if(!ports.disabled&&ports.value!==item.ports.join(','))data.ports=ports.value?ports.value.split(',').map(Number):[]
    if(routes&&!routes.disabled&&routes.value!==item.routes.join(','))data.routes=routes.value.trim()?routes.value.split(',').map(v=>v.trim()):[]
-   if(full&&!full.disabled&&full.value==='否')data.exit_node=false
+   if(full&&!full.disabled&&(issue||full.value==='否'))data.exit_node=full.value==='是'
+   if(issue){
+    data.ttl=ttl.value.trim()
+    if(!exitPort.disabled&&exitPort.value)data.exit_port=Number(exitPort.value)
+   }
    if(exit&&exit.value!==(item.exit||'none'))data.exit=exit.value
    if(set&&Object.keys(data).length===1){$('error').textContent='尚未修改任何字段';return}
   }
-  $('submit').disabled=true
-  try{await api(action,data);$('edit').close();await refresh()}
+  $('submit').disabled=$('cancel').disabled=true
+  try{
+   const response=await api(action,data)
+   $('edit').close()
+   if(issue){
+    $('keyID').textContent='已签发 '+response.result.id
+    $('secret').textContent=response.result.key
+    $('issued').showModal()
+   }
+   await refresh()
+  }
   catch(err){$('error').textContent=err.message}
-  finally{$('submit').disabled=false}
+  finally{$('submit').disabled=$('cancel').disabled=false}
  }
  $('edit').showModal()
 }
 $('cancel').onclick=()=>$('edit').close()
+$('edit').oncancel=e=>{if($('submit').disabled)e.preventDefault()}
+$('issue').onclick=()=>edit('keys',{roles:[],ports:[],routes:[],address:''})
+$('issued').onclose=()=>{$('secret').textContent=''}
+window.addEventListener('pagehide',()=>{if($('issued').open){$('secret').textContent='';$('issued').close()}})
 window.addEventListener('hashchange',()=>{located='';refresh()})
 refresh()
 setInterval(refresh,5000)

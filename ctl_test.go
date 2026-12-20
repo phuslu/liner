@@ -77,7 +77,7 @@ func TestCtlHelpAndUsage(t *testing.T) {
 				t.Fatalf("%v missing %q", args, want)
 			}
 		}
-		for _, s := range []string{"--key-file", "key create", "--expose", "--allow *", "change approve"} {
+		for _, s := range []string{"--expose", "--allow *", "change approve"} {
 			if strings.Contains(o.out, s) {
 				t.Errorf("%v unexpected %q", args, s)
 			}
