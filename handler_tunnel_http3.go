@@ -30,6 +30,9 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 		return nil, fmt.Errorf("invalid dialer %s URL: %T", dialerName, err)
 	}
 	if u.User == nil {
+		if h.netPort != 0 {
+			return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, u.Host)
+		}
 		return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, redactURL(dialerURL))
 	}
 
@@ -89,7 +92,7 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 	stream, err := cc.OpenRequestStream(setupCtx)
 	if err != nil {
 		reqCancel()
-		return nil, err
+		return nil, h.netSetupError("HTTP/3 open stream", u.Host, err)
 	}
 	stopRequestCancel := context.AfterFunc(setupCtx, func() {
 		stream.CancelRead(0)
@@ -104,7 +107,7 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 		if err := setupCtx.Err(); err != nil {
 			return nil, err
 		}
-		return nil, err
+		return nil, h.netSetupError("HTTP/3 send request", u.Host, err)
 	}
 	_ = stream.Close()
 
@@ -117,7 +120,7 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 		if err := setupCtx.Err(); err != nil {
 			return nil, err
 		}
-		return nil, err
+		return nil, h.netSetupError("HTTP/3 read response", u.Host, err)
 	}
 	if !stopRequestCancel() {
 		_ = resp.Body.Close()
@@ -130,13 +133,21 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 		return nil, context.Canceled
 	}
 
-	log.Debug().Int("resp_statuscode", resp.StatusCode).Object("resp_header", HTTPHeaderMarshalLogObject(resp.Header)).Msg("http3dialer websocket response")
+	if h.netPort != 0 {
+		if err := h.checkNetResponse(resp, u.User.Username()); err != nil {
+			reqCancel()
+			_ = resp.Body.Close()
+			return nil, err
+		}
+	} else {
+		log.Debug().Int("resp_statuscode", resp.StatusCode).Object("resp_header", HTTPHeaderMarshalLogObject(resp.Header)).Msg("http3dialer websocket response")
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusSwitchingProtocols {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		reqCancel()
-		return nil, fmt.Errorf("http3tunnel: read from %s %s error: status %d", u.Host, quicConn.RemoteAddr(), resp.StatusCode)
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusSwitchingProtocols {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			reqCancel()
+			return nil, fmt.Errorf("http3tunnel: read from %s %s error: status %d", u.Host, quicConn.RemoteAddr(), resp.StatusCode)
+		}
 	}
 
 	ctx, stop := context.WithCancel(ctx)
@@ -200,6 +211,7 @@ func (h *TunnelHandler) h3dail(ctx context.Context, u *url.URL) (*quic.Conn, err
 				},
 			)
 			if err != nil {
+				err = h.netSetupError("QUIC dial", u.Host, err)
 				log.Info().Err(err).Str("hostport", hostport).Msg("dial quic conn error")
 			} else {
 				select {
@@ -211,6 +223,7 @@ func (h *TunnelHandler) h3dail(ctx context.Context, u *url.URL) (*quic.Conn, err
 						err = cmp.Or(conn.Context().Err(), context.Canceled)
 					}
 					conn = nil
+					err = h.netSetupError("QUIC handshake", u.Host, err)
 					log.Info().Err(err).Str("hostport", hostport).Msg("dial quic conn handshake error")
 				case <-ctx.Done():
 					err = ctx.Err()

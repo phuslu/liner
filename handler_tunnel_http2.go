@@ -30,6 +30,9 @@ func (h *TunnelHandler) h2tunnel(ctx context.Context, dialerName, dialerURL stri
 		return nil, fmt.Errorf("invalid dialer %s URL: %T", dialerName, err)
 	}
 	if u.User == nil {
+		if h.netPort != 0 {
+			return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, u.Host)
+		}
 		return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, redactURL(dialerURL))
 	}
 
@@ -145,7 +148,7 @@ func (h *TunnelHandler) h2tunnel(ctx context.Context, dialerName, dialerURL stri
 		if err := setupCtx.Err(); err != nil {
 			return nil, err
 		}
-		return nil, err
+		return nil, h.netSetupError("HTTP/2 round trip", u.Host, err)
 	}
 	if !stopSetupCancel() {
 		_ = resp.Body.Close()
@@ -159,16 +162,26 @@ func (h *TunnelHandler) h2tunnel(ctx context.Context, dialerName, dialerURL stri
 		return nil, err
 	}
 
-	log.Debug().Int("resp_statuscode", resp.StatusCode).Object("resp_header", HTTPHeaderMarshalLogObject(resp.Header)).Msg("http2 dialer websocket response")
+	if h.netPort != 0 {
+		if err := h.checkNetResponse(resp, u.User.Username()); err != nil {
+			streamCancel()
+			_ = pw.CloseWithError(err)
+			_ = closeTransport()
+			_ = resp.Body.Close()
+			return nil, err
+		}
+	} else {
+		log.Debug().Int("resp_statuscode", resp.StatusCode).Object("resp_header", HTTPHeaderMarshalLogObject(resp.Header)).Msg("http2 dialer websocket response")
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusSwitchingProtocols {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		streamCancel()
-		err := fmt.Errorf("proxy: read from %s error: status %d", u.Host, resp.StatusCode)
-		_ = pw.CloseWithError(err)
-		_ = closeTransport()
-		return nil, err
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusSwitchingProtocols {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			streamCancel()
+			err := fmt.Errorf("proxy: read from %s error: status %d", u.Host, resp.StatusCode)
+			_ = pw.CloseWithError(err)
+			_ = closeTransport()
+			return nil, err
+		}
 	}
 
 	if remoteAddr == nil || localAddr == nil {
