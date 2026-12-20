@@ -353,25 +353,40 @@ func darwinTunMeshBypass(name string, ip netip.Addr, ifis []net.Interface, table
 	if !ip.Is4() {
 		return nil, fmt.Errorf("tun mesh bypass requires IPv4: %s", ip)
 	}
-	// A destination lookup can hit the tun or an old scoped exit. Read the
-	// unscoped default and check for conflicts in the same IPv4 snapshot.
-	host := func(m *route.RouteMessage) bool {
+	// A destination lookup can hit the tun or an old scoped exit. Select the
+	// longest physical prefix and check conflicts in the same IPv4 snapshot.
+	prefix := func(m *route.RouteMessage) netip.Prefix {
 		// Ignore ephemeral host clones of a covering route.
 		if len(m.Addrs) == 0 || (m.Flags&unix.RTF_WASCLONED != 0 && m.Flags&unix.RTF_STATIC == 0) {
-			return false
+			return netip.Prefix{}
 		}
 		dst, ok := m.Addrs[unix.RTAX_DST].(*route.Inet4Addr)
-		if !ok || dst.IP != ip.As4() {
-			return false
+		if !ok {
+			return netip.Prefix{}
 		}
+		addr := netip.AddrFrom4(dst.IP)
 		if m.Flags&unix.RTF_HOST != 0 {
-			return true
+			return netip.PrefixFrom(addr, 32)
 		}
 		if len(m.Addrs) <= unix.RTAX_NETMASK {
-			return false
+			return netip.Prefix{}
+		}
+		if addr.IsUnspecified() && darwinDefaultRoute(m) {
+			return netip.PrefixFrom(addr, 0)
 		}
 		mask, ok := m.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr)
-		return ok && mask.IP == [4]byte{255, 255, 255, 255}
+		if !ok {
+			return netip.Prefix{}
+		}
+		ones, bits := net.IPMask(mask.IP[:]).Size()
+		if bits != 32 {
+			return netip.Prefix{}
+		}
+		p := netip.PrefixFrom(addr, ones)
+		if p != p.Masked() {
+			return netip.Prefix{}
+		}
+		return p
 	}
 	msgs, err := table()
 	if err != nil {
@@ -379,32 +394,68 @@ func darwinTunMeshBypass(name string, ip netip.Addr, ifis []net.Interface, table
 	}
 	var gateway netip.Addr
 	var iface net.Interface
+	var scopedHosts []int
+	host := netip.PrefixFrom(ip, 32)
+	best := -1
 	for _, msg := range msgs {
 		m, ok := msg.(*route.RouteMessage)
 		if !ok {
 			continue
 		}
-		if host(m) {
+		p := prefix(m)
+		if p == host {
+			if m.Flags&unix.RTF_IFSCOPE != 0 {
+				scopedHosts = append(scopedHosts, m.Index)
+				continue
+			}
 			return nil, fmt.Errorf("tun mesh bypass %s/32: route already exists", ip)
 		}
-		if gateway.IsValid() || !darwinDefaultRoute(m) || m.Flags&unix.RTF_GATEWAY == 0 || m.Flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE) != 0 {
+		if p.Bits() <= best || !p.Contains(ip) || m.Flags&unix.RTF_UP == 0 ||
+			m.Flags&(unix.RTF_IFSCOPE|unix.RTF_REJECT|unix.RTF_BLACKHOLE|unix.RTF_WASCLONED) != 0 {
 			continue
 		}
-		gw, ok := m.Addrs[unix.RTAX_GATEWAY].(*route.Inet4Addr)
-		if !ok {
+		var next netip.Addr
+		if m.Flags&unix.RTF_GATEWAY != 0 {
+			gw, ok := m.Addrs[unix.RTAX_GATEWAY].(*route.Inet4Addr)
+			if !ok {
+				continue
+			}
+			next = netip.AddrFrom4(gw.IP)
+			if next.IsUnspecified() || next.IsLoopback() || next.IsMulticast() || gw.IP == [4]byte{255, 255, 255, 255} {
+				continue
+			}
+			// A gateway used as a DNS server is itself on-link.
+			if next == ip {
+				next = netip.Addr{}
+			}
+		} else if link, ok := m.Addrs[unix.RTAX_GATEWAY].(*route.LinkAddr); ok && link.Index != 0 && link.Index != m.Index {
 			continue
 		}
 		for _, ifi := range ifis {
-			if ifi.Index == m.Index && ifi.Name != name && ifi.Flags&(net.FlagLoopback|net.FlagPointToPoint) == 0 {
-				gateway, iface = netip.AddrFrom4(gw.IP), ifi
-				break
+			if ifi.Index != m.Index || ifi.Index <= 0 || ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 ||
+				ifi.Name == "" || ifi.Name == name || strings.HasPrefix(ifi.Name, "utun") {
+				continue
 			}
+			best, gateway, iface = p.Bits(), next, ifi
+			break
 		}
 	}
-	if !gateway.Is4() || gateway.IsUnspecified() {
-		return nil, fmt.Errorf("tun mesh bypass %s: no physical IPv4 default gateway", ip)
+	if best < 0 {
+		return nil, fmt.Errorf("tun mesh bypass %s: no physical IPv4 route", ip)
 	}
-	if msg, err := run("route", "-n", "add", "-host", "-proto1", "-proto2", ip.String(), gateway.String(), "-ifp", iface.Name); err != nil {
+	if slices.Contains(scopedHosts, iface.Index) {
+		return nil, fmt.Errorf("tun mesh bypass %s/32: scoped route already exists on %s", ip, iface.Name)
+	}
+	add := []string{"-n", "add", "-host", "-proto1", "-proto2", ip.String()}
+	del := []string{"-n", "delete", "-host", ip.String()}
+	if gateway.IsValid() {
+		add = append(add, gateway.String(), "-ifp", iface.Name)
+		del = append(del, gateway.String())
+	} else {
+		add = append(add, "-interface", iface.Name)
+		del = append(del, "-interface", iface.Name)
+	}
+	if msg, err := run("route", add...); err != nil {
 		return nil, fmt.Errorf("add tun mesh bypass %s: %w: %s", ip, err, msg)
 	}
 	done := false
@@ -418,18 +469,25 @@ func darwinTunMeshBypass(name string, ip netip.Addr, ifis []net.Interface, table
 		}
 		for _, msg := range msgs {
 			m, ok := msg.(*route.RouteMessage)
-			if !ok || m.Flags&unix.RTF_IFSCOPE != 0 || !host(m) {
+			if !ok || m.Flags&(unix.RTF_IFSCOPE|unix.RTF_WASCLONED|unix.RTF_REJECT|unix.RTF_BLACKHOLE) != 0 || prefix(m) != host {
 				continue
 			}
-			const own = unix.RTF_HOST | unix.RTF_GATEWAY | unix.RTF_STATIC | unix.RTF_PROTO1 | unix.RTF_PROTO2
-			if m.Index != iface.Index || m.Flags&own != own || m.Flags&unix.RTF_WASCLONED != 0 || len(m.Addrs) <= unix.RTAX_GATEWAY {
+			const own = unix.RTF_HOST | unix.RTF_STATIC | unix.RTF_PROTO1 | unix.RTF_PROTO2
+			if m.Index != iface.Index || m.Flags&own != own || len(m.Addrs) <= unix.RTAX_GATEWAY {
 				continue
 			}
-			gw, ok := m.Addrs[unix.RTAX_GATEWAY].(*route.Inet4Addr)
-			if !ok || gw.IP != gateway.As4() {
-				continue
+			if gateway.IsValid() {
+				gw, ok := m.Addrs[unix.RTAX_GATEWAY].(*route.Inet4Addr)
+				if m.Flags&unix.RTF_GATEWAY == 0 || !ok || gw.IP != gateway.As4() {
+					continue
+				}
+			} else {
+				link, ok := m.Addrs[unix.RTAX_GATEWAY].(*route.LinkAddr)
+				if m.Flags&unix.RTF_GATEWAY != 0 || !ok || link.Index != iface.Index || (link.Name != "" && link.Name != iface.Name) {
+					continue
+				}
 			}
-			if out, err := run("route", "-n", "delete", "-host", ip.String(), gateway.String()); err != nil && !strings.Contains(out, "not in table") {
+			if out, err := run("route", del...); err != nil && !strings.Contains(out, "not in table") {
 				return fmt.Errorf("delete tun mesh bypass %s: %w: %s", ip, err, out)
 			}
 			break

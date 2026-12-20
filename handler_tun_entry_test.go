@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
@@ -255,5 +256,50 @@ func TestTunMeshLateHostBypass(t *testing.T) {
 		if err := h.clearMeshBypasses(); err != nil || installs != round || removes != round {
 			t.Fatal(round, installs, removes, err)
 		}
+	}
+}
+
+func TestTunMeshBypassRollback(t *testing.T) {
+	old := netip.MustParseAddr("192.0.2.1")
+	added := netip.MustParseAddr("192.0.2.2")
+	var attempts int
+	busy := errors.New("busy")
+	h := TunHandler{meshPin: new(tunMeshPin), meshHosts: map[netip.Addr]func() error{
+		old: func() error { t.Fatal("removed a working bypass"); return nil },
+	}}
+	keep := maps.Clone(h.meshHosts)
+	h.meshHosts[added] = func() error {
+		attempts++
+		if attempts == 1 {
+			return busy
+		}
+		return nil
+	}
+	if err := h.rollbackMeshHosts(keep); !errors.Is(err, busy) || len(h.meshHosts) != 2 {
+		t.Fatal("lost failed cleanup", err)
+	}
+	if err := h.rollbackMeshHosts(keep); err != nil || attempts != 2 || len(h.meshHosts) != 1 || h.meshHosts[old] == nil {
+		t.Fatal("bad rollback", err)
+	}
+}
+
+func TestTunMeshPendingRetry(t *testing.T) {
+	busy := errors.New("entry cleanup failed")
+	old := netip.MustParseAddr("192.0.2.1")
+	var removed int
+	h := TunHandler{
+		ctx: t.Context(), meshPin: new(tunMeshPin), meshPending: true,
+		gateway: old, gatewayIndex: 2,
+		meshCleanup: func() error { return busy },
+		meshHosts: map[netip.Addr]func() error{
+			old: func() error { removed++; return busy },
+		},
+	}
+	// Both paths stop at mocked cleanup, before any system operation.
+	if _, _, err := h.repin("", false); !errors.Is(err, busy) || removed != 0 {
+		t.Fatal("retry disturbed resolver route", err)
+	}
+	if _, _, err := h.repin("", true); !errors.Is(err, busy) || removed != 1 {
+		t.Fatal("network change skipped rebind", err)
 	}
 }

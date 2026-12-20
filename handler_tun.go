@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -97,6 +98,7 @@ type TunHandler struct {
 	meshRoutes     []netip.Prefix
 	meshPin        *tunMeshPin
 	meshDefault    bool
+	meshPending    bool // base routes ready, entry still unavailable
 	meshCleanup    func() error
 	meshHosts      map[netip.Addr]func() error
 	meshClient     *http.Client
@@ -264,8 +266,15 @@ func (h *TunHandler) clearMeshBypasses() error {
 	if h.meshPin == nil {
 		return nil
 	}
-	err := h.unpinMeshEntry()
+	return errors.Join(h.unpinMeshEntry(), h.rollbackMeshHosts(nil))
+}
+
+func (h *TunHandler) rollbackMeshHosts(keep map[netip.Addr]func() error) error {
+	var err error
 	for ip, remove := range h.meshHosts {
+		if keep[ip] != nil {
+			continue
+		}
 		if e := remove(); e != nil {
 			err = errors.Join(err, fmt.Errorf("remove tun mesh host bypass %s: %w", ip, e))
 			continue
@@ -276,11 +285,16 @@ func (h *TunHandler) clearMeshBypasses() error {
 }
 
 func (h *TunHandler) configureRoutes(address netip.Prefix, routes, bypass []netip.Prefix) (func(), error) {
+	before := maps.Clone(h.meshHosts)
 	rest, err := h.meshHostBypasses(bypass, tunMeshBypass)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		var cleanup func()
+		cleanup, err = ConfigureTunInterface(h.name, address, routes, cmp.Or(h.Config.RouteMetric, 32767), rest, h.meshRoutes...)
+		if err == nil {
+			return cleanup, nil
+		}
 	}
-	return ConfigureTunInterface(h.name, address, routes, cmp.Or(h.Config.RouteMetric, 32767), rest, h.meshRoutes...)
+	return nil, errors.Join(err, h.rollbackMeshHosts(before))
 }
 
 // The entry bypass is owned separately from the static bypass list. Retain
@@ -1224,6 +1238,7 @@ func (h *TunHandler) Load(ctx context.Context) error {
 	h.ctx, h.cancel = context.WithCancel(context.Background())
 	if h.meshPin != nil {
 		if _, _, err := h.pinMeshEntry(ctx, tunMeshBypass, h.bindLocal); err != nil {
+			h.meshPending = true
 			log.Warn().Err(err).Str("tun_name", h.name).Msg("tun mesh entry unavailable, waiting for egress watch")
 		}
 	}
@@ -1285,10 +1300,10 @@ func (h *TunHandler) watchEgress(ctx context.Context) {
 		}
 		timer.Reset(3 * time.Second)
 		gateway, index := tunDefaultGateway()
-		changed := gateway != h.gateway || index != h.gatewayIndex || h.meshPin != nil && h.meshPin.ip.Load() == nil
+		changed := gateway != h.gateway || index != h.gatewayIndex
 		// Dials that started before the last re-pin may still fail after it;
 		// the 10s floor also keeps a dead destination from re-pinning forever.
-		if failed := h.dialFailed.Load(); attempt == 0 && !changed && failed > repinned+int64(10*time.Second) {
+		if failed := h.dialFailed.Load(); (attempt == 0 || h.meshPending) && !changed && failed > repinned+int64(10*time.Second) {
 			log.Warn().Str("tun_name", h.name).Time("tun_dial_failed", time.Unix(0, failed)).Msg("tun egress dial failed locally, repinning")
 			changed = true
 		}
@@ -1298,7 +1313,7 @@ func (h *TunHandler) watchEgress(ctx context.Context) {
 		} else if gateway.IsValid() {
 			addr = gateway.String()
 		}
-		if addr != "" && attempt == 0 && !changed {
+		if addr != "" && attempt == 0 && !changed && !h.meshPending {
 			ip, err := GetPreferedLocalIP(addr)
 			if err == nil && ip == h.egressIP {
 				_, err = GetNetInterfaceByLocalIP(ip)
@@ -1308,7 +1323,7 @@ func (h *TunHandler) watchEgress(ctx context.Context) {
 				changed = true
 			}
 		}
-		if changed || attempt != 0 {
+		if changed || attempt != 0 || h.meshPending {
 			// Entry lookup needs the resolver's own bootstrap bypass. A failed
 			// rebind skips the normal retry below.
 			if attempt != 0 && h.meshPin != nil && h.retryBypass != nil {
@@ -1319,7 +1334,16 @@ func (h *TunHandler) watchEgress(ctx context.Context) {
 				cancel()
 			}
 			attempt++
-			ip, iface, err := h.repin(addr)
+			// Some platforms do not report a gateway change. Periodically
+			// repair stale resolver routes even while entry DNS is failing.
+			repair := !h.meshPending || changed || attempt%10 == 0
+			ip, iface, err := h.repin(addr, repair)
+			if h.meshPending {
+				h.gateway, h.gatewayIndex = gateway, index
+				if repair {
+					repinned = time.Now().UnixNano()
+				}
+			}
 			if err != nil {
 				e := log.Debug()
 				switch {
@@ -1360,22 +1384,33 @@ func (h *TunHandler) watchEgress(ctx context.Context) {
 	}
 }
 
-func (h *TunHandler) repin(addr string) (netip.Addr, string, error) {
+func (h *TunHandler) repin(addr string, repair bool) (netip.Addr, string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if err := h.ctx.Err(); err != nil {
 		return netip.Addr{}, "", err
 	}
-	if err := h.clearMeshBypasses(); err != nil {
-		return netip.Addr{}, "", err
+	// A failed entry lookup must not tear down working DNS bypasses on
+	// every retry. A changed gateway still requires a full rebind.
+	if h.meshPending && !repair {
+		if err := h.unpinMeshEntry(); err != nil {
+			return netip.Addr{}, "", err
+		}
+	} else {
+		h.meshPending = false
+		if err := h.clearMeshBypasses(); err != nil {
+			return netip.Addr{}, "", err
+		}
+		cleanup, err := h.configureRoutes(h.address, h.routes, h.bypass)
+		if err != nil {
+			return netip.Addr{}, "", err
+		}
+		h.cleanup = cleanup
 	}
-	cleanup, err := h.configureRoutes(h.address, h.routes, h.bypass)
-	if err != nil {
-		return netip.Addr{}, "", err
-	}
-	h.cleanup = cleanup
 	if h.meshPin != nil {
-		return h.pinMeshEntry(h.ctx, tunMeshBypass, h.bindLocal)
+		ip, iface, err := h.pinMeshEntry(h.ctx, tunMeshBypass, h.bindLocal)
+		h.meshPending = err != nil
+		return ip, iface, err
 	}
 	if addr == "" {
 		h.closeIdleConnections()

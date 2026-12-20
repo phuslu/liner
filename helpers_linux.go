@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -458,6 +459,79 @@ func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
 	return linuxTunMeshBypass(name, ip, linuxRunIP)
 }
 
+func linuxTunMeshNextHop(name string, ip netip.Addr, run func(...string) (string, error)) (via, dev string, onlink bool, err error) {
+	msg, err := run("-4", "route", "get", ip.String())
+	if err != nil {
+		return "", "", false, fmt.Errorf("ip -4 route get %s: %w: %s", ip, err, msg)
+	}
+	gw, iface, _, _ := linuxParseRoute(msg)
+	if iface == "" {
+		return "", "", false, fmt.Errorf("route to %s has no device: %s", ip, msg)
+	}
+	fields := strings.Fields(msg)
+	down := slices.Contains(fields, "linkdown")
+	// A resolved lookup can omit both onlink and linkdown. Check the
+	// selected table, or look behind the tun in the main table.
+	args := []string{"-4", "route", "show"}
+	if i := slices.Index(fields, "table"); iface != name && i >= 0 && i+1 < len(fields) {
+		args = append(args, "table", fields[i+1])
+	}
+	args = append(args, "match", netip.PrefixFrom(ip, 32).String())
+	msg, err = run(args...)
+	if err != nil {
+		return "", "", false, fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, msg)
+	}
+	selectedBits, selectedMetric := -1, uint64(0)
+	var selectedDown, selectedOnlink bool
+	bestBits, bestMetric := -1, uint64(0)
+	bits, metric := -1, uint64(0)
+	var routeDown bool
+	for line := range strings.Lines(msg) {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		g, d, _, m := linuxParseRoute(line)
+		// ECMP nexthop lines share the preceding route's prefix and metric.
+		if f[0] != "nexthop" {
+			bits = -1
+			metric, err = strconv.ParseUint(cmp.Or(m, "0"), 10, 32)
+			if err != nil {
+				continue
+			}
+			if f[0] == "default" {
+				bits = 0
+			} else if p, e := netip.ParsePrefix(f[0]); e == nil && p.Contains(ip) && p.Bits() < 32 {
+				bits = p.Bits()
+			}
+			routeDown = slices.Contains(f, "linkdown")
+		}
+		if bits < 0 || d == "" || d == name || down && d == iface {
+			continue
+		}
+		linkdown := routeDown || slices.Contains(f, "linkdown")
+		if d == iface && g == gw {
+			if bits > selectedBits || bits == selectedBits && metric < selectedMetric {
+				selectedBits, selectedMetric = bits, metric
+				selectedDown, selectedOnlink = linkdown, slices.Contains(f, "onlink")
+			}
+			continue
+		}
+		if linkdown || bits < bestBits || bits == bestBits && metric >= bestMetric {
+			continue
+		}
+		via, dev, onlink = g, d, g != "" && slices.Contains(f, "onlink")
+		bestBits, bestMetric = bits, metric
+	}
+	if iface != name && !down && !selectedDown {
+		return gw, iface, gw != "" && (selectedOnlink || slices.Contains(fields, "onlink")), nil
+	}
+	if dev == "" {
+		return "", "", false, fmt.Errorf("no physical IPv4 route to %s", ip)
+	}
+	return via, dev, onlink, nil
+}
+
 func linuxTunMeshBypass(name string, ip netip.Addr, run func(...string) (string, error)) (func() error, error) {
 	if !ip.Is4() {
 		return nil, fmt.Errorf("mesh bypass requires IPv4: %s", ip)
@@ -468,7 +542,7 @@ func linuxTunMeshBypass(name string, ip netip.Addr, run func(...string) (string,
 	} else if msg != "" {
 		return nil, fmt.Errorf("mesh bypass %s conflicts with existing route: %s", dst, msg)
 	}
-	via, dev, err := linuxTunNextHop(name, ip, run)
+	via, dev, onlink, err := linuxTunMeshNextHop(name, ip, run)
 	if err != nil {
 		return nil, fmt.Errorf("set mesh bypass %s: %w", dst, err)
 	}
@@ -479,6 +553,9 @@ func linuxTunMeshBypass(name string, ip netip.Addr, run func(...string) (string,
 		args = append(args, "via", via)
 	}
 	args = append(args, "dev", dev, "proto", "static", "metric", metric)
+	if onlink {
+		args = append(args, "onlink")
+	}
 	if msg, err := run(args...); err != nil {
 		return nil, fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, msg)
 	}
@@ -490,7 +567,7 @@ func linuxTunMeshBypass(name string, ip netip.Addr, run func(...string) (string,
 		}
 		for line := range strings.Lines(msg) {
 			gw, iface, proto, m := linuxParseRoute(line)
-			if gw == via && iface == dev && proto == "static" && m == metric {
+			if gw == via && iface == dev && proto == "static" && m == metric && slices.Contains(strings.Fields(line), "onlink") == onlink {
 				return true, nil
 			}
 		}
