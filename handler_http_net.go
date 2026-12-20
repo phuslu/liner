@@ -39,6 +39,7 @@ import (
 type netGroup struct {
 	expose   bool
 	subnet   netip.Prefix
+	lan      netip.Prefix
 	reserved map[string]netip.Addr
 	owners   map[netip.Addr]string
 }
@@ -47,7 +48,40 @@ type netGroup struct {
 type netSnapshot struct {
 	byName map[string]netip.Addr
 	byAddr map[netip.Addr]*netDevice
+	lans   []netLAN
 	routes []netRoute
+}
+
+type netLAN struct {
+	prefix netip.Prefix
+	subnet netip.Prefix
+}
+
+func (snap *netSnapshot) searchLAN(ip netip.Addr) (int, bool) {
+	return slices.BinarySearchFunc(snap.lans, ip, func(l netLAN, ip netip.Addr) int {
+		if l.prefix.Contains(ip) {
+			return 0
+		}
+		return l.prefix.Addr().Compare(ip)
+	})
+}
+
+func (snap *netSnapshot) overlapsLAN(p netip.Prefix) bool {
+	if p.Addr().Is4In6() {
+		p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+	}
+	// Either the route starts inside a LAN or it covers the next LAN's start.
+	i, found := snap.searchLAN(p.Masked().Addr())
+	return found || i < len(snap.lans) && p.Contains(snap.lans[i].prefix.Addr())
+}
+
+func (l netLAN) internalAddr(ip netip.Addr) netip.Addr {
+	// Equal-length network prefixes have zero host bits, even across partial bytes.
+	addr, from, to := ip.As4(), l.prefix.Addr().As4(), l.subnet.Addr().As4()
+	for i := range addr {
+		addr[i] ^= from[i] ^ to[i]
+	}
+	return netip.AddrFrom4(addr)
 }
 
 type netRoute struct {
@@ -114,7 +148,7 @@ func CheckNet(config *Config) error {
 			}
 			if !c.Enabled {
 				if c.TinyAuth != "" || c.AdminTable != "" || c.DeviceTable != "" || c.DefaultAllow != nil ||
-					c.Subnet != "" || c.Reserved != nil || c.Groups != nil {
+					c.Subnet != "" || c.LAN != "" || c.Reserved != nil || c.Groups != nil {
 					return fmt.Errorf("https[%d]: disabled console has other fields", i)
 				}
 				continue
@@ -243,6 +277,27 @@ func checkNetServer(config *Config, server *HTTPConfig) (*HTTPConsoleConfig, err
 	return server.Web[0].Console, nil
 }
 
+func parseNetLAN(raw string, subnet netip.Prefix) (netip.Prefix, error) {
+	if raw == "" {
+		return netip.Prefix{}, nil
+	}
+	p, err := netip.ParsePrefix(raw)
+	if err != nil || !p.Addr().Is4() || p != p.Masked() || !subnet.Addr().Is4() || p.Bits() != subnet.Bits() {
+		return netip.Prefix{}, errors.New("lan must be an IPv4 network with the same prefix length as subnet")
+	}
+	for _, block := range [...]netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+	} {
+		if p.Bits() >= block.Bits() && block.Contains(p.Addr()) {
+			return p, nil
+		}
+	}
+	return netip.Prefix{}, errors.New("lan must be within RFC1918 or 100.64.0.0/10")
+}
+
 func parseNetGroups(config *Config, c *HTTPConsoleConfig) (map[string]netGroup, error) {
 	var listeners []netip.Addr
 	addListeners := func(listen []string) {
@@ -260,14 +315,21 @@ func parseNetGroups(config *Config, c *HTTPConsoleConfig) (map[string]netGroup, 
 	}
 
 	groups := make(map[string]netGroup, len(c.Groups)+1)
-	add := func(name, subnet string, reserved map[string]string, expose bool) error {
+	add := func(name, subnet, rawLAN string, reserved map[string]string, expose bool) error {
 		p, err := netip.ParsePrefix(subnet)
 		if err != nil || !IsMemoryAddress(p.Addr()) || p.Bits() < 8 || p.Bits() > 30 || p != p.Masked() {
 			return fmt.Errorf("invalid subnet for group %s", name)
 		}
+		lan, err := parseNetLAN(rawLAN, p)
+		if err != nil {
+			return fmt.Errorf("invalid lan for group %s: %w", name, err)
+		}
 		for other, g := range groups {
 			if p.Overlaps(g.subnet) {
 				return fmt.Errorf("subnets overlap for groups %s and %s", name, other)
+			}
+			if lan.Overlaps(g.lan) {
+				return fmt.Errorf("lan prefixes overlap for groups %s and %s", name, other)
 			}
 		}
 		for _, addr := range listeners {
@@ -279,6 +341,7 @@ func parseNetGroups(config *Config, c *HTTPConsoleConfig) (map[string]netGroup, 
 		g := netGroup{
 			expose:   expose,
 			subnet:   p,
+			lan:      lan,
 			reserved: make(map[string]netip.Addr, len(reserved)),
 			owners:   make(map[netip.Addr]string, len(reserved)),
 		}
@@ -300,14 +363,14 @@ func parseNetGroups(config *Config, c *HTTPConsoleConfig) (map[string]netGroup, 
 		groups[name] = g
 		return nil
 	}
-	if err := add("default", c.Subnet, c.Reserved, false); err != nil {
+	if err := add("default", c.Subnet, c.LAN, c.Reserved, false); err != nil {
 		return nil, err
 	}
 	for name, group := range c.Groups {
 		if name == "default" || name == "own" || !validNetLabel(name) {
 			return nil, errors.New("invalid console group name")
 		}
-		if err := add(name, group.Subnet, group.Reserved, group.Expose); err != nil {
+		if err := add(name, group.Subnet, group.LAN, group.Reserved, group.Expose); err != nil {
 			return nil, err
 		}
 	}
@@ -528,6 +591,14 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 		byName: make(map[string]netip.Addr),
 		byAddr: make(map[netip.Addr]*netDevice),
 	}
+	for _, g := range groups {
+		if g.lan.IsValid() {
+			snapshot.lans = append(snapshot.lans, netLAN{g.lan, g.subnet})
+		}
+	}
+	slices.SortFunc(snapshot.lans, func(a, b netLAN) int {
+		return a.prefix.Addr().Compare(b.prefix.Addr())
+	})
 	for {
 		row, err := reader.Read()
 		if err == io.EOF {
@@ -603,6 +674,9 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 				return nil, fmt.Errorf("line %d: routes: %w", line, err)
 			}
 			for _, p := range d.routes {
+				if snapshot.overlapsLAN(p) {
+					return nil, fmt.Errorf("line %d: route %s overlaps lan", line, p)
+				}
 				snapshot.routes = append(snapshot.routes, netRoute{p, addr})
 			}
 		}
@@ -1727,6 +1801,11 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 			return nil, exit, "invalid address"
 		}
 		ip := ap.Addr().Unmap()
+		if len(snap.lans) != 0 && ip.Is4() {
+			if i, ok := snap.searchLAN(ip); ok {
+				ip = snap.lans[i].internalAddr(ip)
+			}
+		}
 		if IsMemoryAddress(ip) {
 			// Mesh services require an IPv4 authority, as in Phase 0.
 			if !ap.Addr().Is4() {
@@ -1736,7 +1815,7 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 			if dst == nil {
 				return nil, exit, "unknown address"
 			}
-			key = string(ap.AppendTo(buf[:0]))
+			key = string(netip.AddrPortFrom(ip, ap.Port()).AppendTo(buf[:0]))
 		} else {
 			dst, exit.route = snap.lookupRoute(ip)
 			if dst == nil && !isPublicIP(ip) {

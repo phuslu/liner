@@ -202,10 +202,15 @@ https:
           device_table: devices.csv
           default_allow: '*'
           subnet: 240.128.0.0/16
+          # Optional LAN prefix for the default group. Keep the same prefix
+          # length as subnet and avoid local networks and exit routes.
+          # lan: 10.200.0.0/16
           groups:
             # Set expose: true only to share services with all legacy paths
             # in this process. Their policies apply and skip mesh allow_names.
             # Reserve stable addresses for web.proxy targets.
+            # To map 10.201.0.10 to nas at the entry, add lan: 10.201.0.0/16
+            # to home. This does not install client routes.
             home: {subnet: 240.1.0.0/16, expose: false, reserved: {nas: 240.1.0.10}}
             work: {subnet: 240.2.0.0/16}
 http:

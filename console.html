@@ -190,8 +190,8 @@ async function refresh(){
    return [v.id,v.name,v.group,v.address,v.roles.join(', '),v.ports?.join(', ')||'',cidrs(v),v.exit_node?'是':'否',
     v.exit_port||'',v.allow||'拒绝全部',status,date(v.expires),status==='可用'?buttons(v,'keys/revoke'):'']
   }),'暂无加入密钥')
-  table($('groups'),'分组 网段 进程内暴露 已用/可用总数 使用率 申请冲突',groups.map(v=>[
-   v.name,v.subnet,v.expose?'是':'否',v.used+' / '+v.capacity,(100*v.utilization).toFixed(2)+'%',v.conflicts.join(', ')
+  table($('groups'),'分组 内部网段 局域网网段 进程内暴露 已用/可用总数 使用率 申请冲突',groups.map(v=>[
+   v.name,v.subnet,v.lan||'',v.expose?'是':'否',v.used+' / '+v.capacity,(100*v.utilization).toFixed(2)+'%',v.conflicts.join(', ')
   ]),'暂无分组')
   $('sync').textContent='已更新 '+new Date().toLocaleTimeString()
   $('notice').textContent=''

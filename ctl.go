@@ -820,9 +820,18 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 		c.print(services.Items, table.String())
 	case "groups":
 		groups.Items = slices.DeleteFunc(groups.Items, func(g consoleGroup) bool { return group != "" && group != g.Name })
-		table.WriteString("NAME\tSUBNET\tCAPACITY\tUSED\tUTILIZATION\tCONFLICTS\n")
+		showLAN := slices.ContainsFunc(groups.Items, func(g consoleGroup) bool { return g.LAN != "" })
+		table.WriteString("NAME\tSUBNET\tCAPACITY\tUSED\tUTILIZATION\tCONFLICTS")
+		if showLAN {
+			table.WriteString("\tLAN")
+		}
+		table.WriteByte('\n')
 		for _, g := range groups.Items {
-			fmt.Fprintf(&table, "%s\t%s\t%d\t%d\t%.2f%%\t%s\n", g.Name, g.Subnet, g.Capacity, g.Used, 100*g.Utilization, strings.Join(g.Conflicts, ","))
+			fmt.Fprintf(&table, "%s\t%s\t%d\t%d\t%.2f%%\t%s", g.Name, g.Subnet, g.Capacity, g.Used, 100*g.Utilization, strings.Join(g.Conflicts, ","))
+			if showLAN {
+				fmt.Fprintf(&table, "\t%s", cmp.Or(g.LAN, "-"))
+			}
+			table.WriteByte('\n')
 		}
 		c.print(groups.Items, table.String())
 	case "routes":

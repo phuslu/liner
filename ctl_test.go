@@ -528,7 +528,7 @@ func TestCtlJoin(t *testing.T) {
 }
 
 func TestCtlTemplates(t *testing.T) {
-	groups := []consoleSubnet{{"default", "240.128.0.0/16"}, {"home", "240.1.0.0/16"}, {"work", "240.2.0.0/16"}}
+	groups := []consoleSubnet{{Name: "default", Subnet: "240.128.0.0/16"}, {Name: "home", Subnet: "240.1.0.0/16"}, {Name: "work", Subnet: "240.2.0.0/16"}}
 	for _, tc := range []struct {
 		name, role string
 		ports      []uint16
