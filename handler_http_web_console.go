@@ -158,6 +158,15 @@ type ConsoleGrant struct {
 type consoleSubnet struct {
 	Name   string `json:"name"`
 	Subnet string `json:"subnet"`
+	LAN    string `json:"lan,omitempty"`
+}
+
+func (g netGroup) consoleSubnet(name string) consoleSubnet {
+	v := consoleSubnet{Name: name, Subnet: g.subnet.String()}
+	if g.lan.IsValid() {
+		v.LAN = g.lan.String()
+	}
+	return v
 }
 
 type consoleDevice struct {
@@ -980,7 +989,7 @@ func (h *HTTPWebConsoleHandler) approved(snap *netSnapshot, d *netDevice) consol
 	g := d.grant()
 	out := consoleJoinResult{Status: "approved", ConsoleGrant: &g}
 	for _, name := range slices.Sorted(maps.Keys(h.State.groups)) {
-		out.Groups = append(out.Groups, consoleSubnet{name, h.State.groups[name].subnet.String()})
+		out.Groups = append(out.Groups, h.State.groups[name].consoleSubnet(name))
 	}
 	if d.allowProxy {
 		out.AvailableRoutes = []string{}
@@ -1007,6 +1016,9 @@ func (h *HTTPWebConsoleHandler) allocateNew(snap *netSnapshot, d *netDevice, req
 
 func consoleRouteConflict(snap *netSnapshot, d *netDevice) bool {
 	for _, p := range d.routes {
+		if snap.overlapsLAN(p) {
+			return true
+		}
 		i, _ := slices.BinarySearchFunc(snap.routes, p.Addr(), func(r netRoute, addr netip.Addr) int {
 			return r.prefix.Addr().Compare(addr)
 		})
@@ -1553,7 +1565,7 @@ func (h *HTTPWebConsoleHandler) view(action string) any {
 		for _, name := range slices.Sorted(maps.Keys(s.groups)) {
 			g := s.groups[name]
 			item := consoleGroup{
-				consoleSubnet: consoleSubnet{name, g.subnet.String()},
+				consoleSubnet: g.consoleSubnet(name),
 				Expose:        g.expose,
 				Capacity:      1<<(32-g.subnet.Bits()) - 2,
 				Used:          len(g.owners),

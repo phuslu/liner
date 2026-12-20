@@ -121,6 +121,7 @@ type HTTPConsoleConfig struct {
 	DeviceTable  string                      `json:"device_table" yaml:"device_table"`
 	DefaultAllow *string                     `json:"default_allow" yaml:"default_allow"`
 	Subnet       string                      `json:"subnet" yaml:"subnet"`
+	LAN          string                      `json:"lan" yaml:"lan"`
 	Reserved     map[string]string           `json:"reserved" yaml:"reserved"`
 	Groups       map[string]HTTPConsoleGroup `json:"groups" yaml:"groups"`
 }
@@ -128,6 +129,7 @@ type HTTPConsoleConfig struct {
 type HTTPConsoleGroup struct {
 	Expose   bool              `json:"expose" yaml:"expose"`
 	Subnet   string            `json:"subnet" yaml:"subnet"`
+	LAN      string            `json:"lan" yaml:"lan"`
 	Reserved map[string]string `json:"reserved" yaml:"reserved"`
 }
 

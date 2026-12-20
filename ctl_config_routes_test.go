@@ -45,7 +45,7 @@ func ctlRouteResult(g ConsoleGrant, available ...string) consoleJoinResult {
 	g.Name, g.Group, g.Address = "gw", "default", "240.1.0.2"
 	return consoleJoinResult{
 		Status: "approved", ConsoleGrant: &g, AvailableRoutes: available,
-		Groups: []consoleSubnet{{"default", "240.1.0.0/16"}},
+		Groups: []consoleSubnet{{Name: "default", Subnet: "240.1.0.0/16"}},
 	}
 }
 

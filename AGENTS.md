@@ -189,6 +189,10 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   `Authorization` for registration and `/console/api/self`, and
   `Proxy-Authorization` for access.
 - Mesh handlers take the peer IP from `ri.RemoteAddr.Addr()`, never `RealIP`.
+- An optional group `lan` maps IPv4 host bits to the group's internal subnet
+  at the entry. Keep the mapping out of the device table. A LAN match stays
+  on the service path, including unknown addresses and unpublished ports.
+  Check exit routes against every configured LAN on load and approval.
 - Return 425 for mesh registration, forwarding, and console writes before the
   TLS handshake completes. Require same-origin checks for writes carrying
   `Cookie`, `Origin`, or `Sec-Fetch-Site`.
