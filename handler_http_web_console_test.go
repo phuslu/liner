@@ -160,7 +160,7 @@ func TestConsoleAuthAndRouting(t *testing.T) {
 	}
 	consoleAPI(t, h, "devices", "{}", 404)
 	consoleAPI(t, h, "approve", `{"exit":true}`, 400)
-	consoleAPI(t, h, "set", `{"name":"x","routes":[]}`, 400)
+	consoleAPI(t, h, "set", `{"name":"x","exit_port":3128}`, 400)
 	consoleAPI(t, h, "deny", `{"id":"x"}{}`, 400)
 	body := `{"id":"x"}`
 	body += strings.Repeat(" ", 64<<10-len(body))
@@ -310,7 +310,7 @@ func TestConsoleAnonymousLimits(t *testing.T) {
 		time.Sleep(time.Minute)
 		join(1, strings.Repeat(" ", 8193), 429)
 		join(1, strings.Replace(consoleJoinBody(), "client", "bad.host", 1), 400)
-		join(1, strings.Replace(consoleJoinBody(), "{", `{"routes":[],`, 1), 400)
+		join(1, strings.Replace(consoleJoinBody(), "{", `{"exit":"gw",`, 1), 400)
 		for range 7 {
 			join(1, "{}", 400)
 		}
