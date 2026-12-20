@@ -329,6 +329,16 @@ tunnel:
     dial_timeout: 5
     idle_timeout: 3600
   # liner ctl join normally generates this tunnel and the net dialer on the device.
+  # For a subnet gateway, run on the device:
+  #   liner ctl join https://net.example.org gw.yaml --role service --route 10.0.0.0/24
+  # Add --exit at join time to also offer a full TCP exit.
+  # Once approved, an administrator can run:
+  #   liner ctl list routes
+  #   liner ctl set laptop --exit gw
+  #   liner ctl set laptop --exit none
+  # After changes, refresh the affected devices and restart Liner.
+  #   liner ctl join --refresh https://net.example.org laptop.yaml
+  # Reload the browser PAC to pick up routing changes.
   - remote_listen: ['.liner:22']
     proxy_pass: '127.0.0.1:22'
     dialer: net

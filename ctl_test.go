@@ -77,7 +77,7 @@ func TestCtlHelpAndUsage(t *testing.T) {
 				t.Fatalf("%v missing %q", args, want)
 			}
 		}
-		for _, s := range []string{"--key-file", "--route", "--exit", "key create", "--expose", "--allow *", "change approve"} {
+		for _, s := range []string{"--key-file", "key create", "--expose", "--allow *", "change approve"} {
 			if strings.Contains(o.out, s) {
 				t.Errorf("%v unexpected %q", args, s)
 			}
@@ -229,8 +229,8 @@ func TestCtlTableAndTokenFile(t *testing.T) {
 	o.check(t, 0)
 	lines := strings.Split(strings.TrimSuffix(o.out, "\n"), "\n")
 	if o.err != "" || len(lines) != 2 ||
-		strings.Join(strings.Fields(lines[0]), " ") != "NAME GROUP ADDRESS ROLES PORTS ALLOW ONLINE LAST_AUTH REMOTE_IP FORCING" ||
-		strings.Join(strings.Fields(lines[1]), " ") != "nas home 240.1.0.10 service,access 22,80 @home|@work true 2026-01-01T00:00:00Z 192.0.2.1 1" {
+		strings.Join(strings.Fields(lines[0]), " ") != "NAME GROUP ADDRESS ROLES PORTS ALLOW ONLINE LAST_AUTH REMOTE_IP FORCING ROUTES EXIT_NODE EXIT_PORT EXIT" ||
+		strings.Join(strings.Fields(lines[1]), " ") != "nas home 240.1.0.10 service,access 22,80 @home|@work true 2026-01-01T00:00:00Z 192.0.2.1 1 false 0" {
 		t.Fatal("unexpected device table")
 	}
 }
@@ -540,7 +540,7 @@ func TestCtlTemplates(t *testing.T) {
 		{"nas", "service", []uint16{22}, ctlServiceExample},
 		{"laptop", "access", nil, ctlAccessExample},
 	} {
-		d := ctlDeclaration{[]string{tc.role}, tc.ports, "http3"}
+		d := ctlDeclaration{roles: []string{tc.role}, ports: tc.ports, transport: "http3"}
 		j := consoleJoinResult{Status: "approved", Groups: groups, ConsoleGrant: &ConsoleGrant{Name: tc.name, Address: "240.1.0.10", Group: "home", Roles: d.roles, Ports: d.ports}}
 		got, e := d.config("net.example.com:443", "<令牌>", j)
 		if e != nil || got != tc.want {

@@ -20,6 +20,9 @@ section,details{margin-bottom:12px}
 summary{cursor:pointer;padding:12px 16px;font-weight:600;color:#116657}
 table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left;font-size:13px}
 th,td{padding:12px 16px;border-bottom:1px solid #edf0f3}
+td:has(.actions){position:sticky;right:0;background:white;box-shadow:-1px 0 #edf0f3}
+td .actions{flex-wrap:nowrap}
+td .cidrs{white-space:normal;min-width:15ch;max-width:36ch}
 th{color:#5c697a;font-weight:500;background:#fafbfc}
 tr:last-child td{border:0}
 tr.focus{background:#fff4cb}
@@ -50,9 +53,11 @@ footer{padding:16px 0 36px;color:#647284}
 <div id="devices"></div>
 <div class="bar"><h2>在线服务</h2></div>
 <section id="services"></section>
+<div class="bar"><h2>路由</h2><small>命中离线网段时连接失败，不会改走全量出口</small></div>
+<section id="routes"></section>
 <div class="bar"><h2>地址池</h2><small>使用量含静态保留和排空中的地址</small></div>
 <section id="groups"></section>
-<footer>每 5 秒自动刷新 · 服务在线表示至少有一个端口已登记</footer>
+<footer>每 5 秒自动刷新 · 修改路由或选择出口后，请在相关设备上执行 liner ctl join --refresh，重启 Liner 并重新加载 PAC。</footer>
 </main>
 <dialog id="edit">
 <form id="form">
@@ -72,7 +77,7 @@ function el(tag,text){
  return e
 }
 const labels={approve:'批准',deny:'拒绝',set:'修改',revoke:'吊销'}
-const errors={unauthorized:'登录已过期，请刷新页面',forbidden:'没有操作权限或来源不符',conflict:'名称或地址冲突、地址池已满，或申请已处理',invalid:'请检查分组、地址、角色、端口和访问范围',not_found:'记录不存在',internal:'写入失败，请检查入口日志',too_early:'握手尚未完成，请稍后再操作'}
+const errors={unauthorized:'登录已过期，请刷新页面',forbidden:'没有操作权限或来源不符',conflict:'名称、地址或路由冲突，地址池已满，或申请已处理',invalid:'请检查分组、地址、角色、端口、路由和访问范围',not_found:'记录不存在',internal:'写入失败，请检查入口日志',too_early:'握手尚未完成，请稍后再操作'}
 async function api(path,body){
  const resp=await fetch('/console/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})
  const data=await resp.json()
@@ -107,6 +112,11 @@ function buttons(item,...actions){
 }
 const date=v=>v?new Date(v).toLocaleString():''
 const code=v=>v.slice(0,4)+'-'+v.slice(4)
+function cidrs(item){
+ const e=el('div',item.routes?.join(', ')||'—')
+ e.className='cidrs'
+ return e
+}
 const collapsed=new Set()
 let groups=[],devices=[],located='',loading=false
 function showDevices(){
@@ -119,8 +129,8 @@ function showDevices(){
   box.ontoggle=()=>{if(box.isConnected)box.open?collapsed.delete(g.name):collapsed.add(g.name)}
   box.append(el('summary',g.name+' · '+list.length))
   const root=el('div')
-  table(root,'设备 地址 角色 授权端口 访问范围 服务 最近认证 来源 操作',list.map(d=>[
-   d.name,d.address,d.roles.join(', '),d.ports.join(', '),d.allow||'拒绝全部',
+  table(root,'设备 地址 角色 授权端口 访问范围 选用出口 登记 最近认证 来源 操作',list.map(d=>[
+   d.name,d.address,d.roles.join(', '),d.ports.join(', '),d.allow||'拒绝全部',d.exit||'',
    (d.online?'在线':'离线')+(d.forcing?' · 强制关闭中 '+d.forcing:''),date(d.last_auth),d.remote_ip||'',buttons(d,'set','revoke')
   ]),'暂无设备')
   box.append(root)
@@ -132,13 +142,13 @@ async function refresh(){
  if(loading)return
  loading=true
  try{
-  const [p,d,s,g]=await Promise.all(['pending','devices','services','groups'].map(path=>api(path)))
+  const [p,d,s,g,r]=await Promise.all(['pending','devices','services','groups','routes'].map(path=>api(path)))
   groups=g.items
   devices=d.items
   $('stats').textContent=devices.length+' 台已分配 · '+s.items.length+' 项在线服务 · '+(d.forcing||0)+' 个会话强制关闭中'
   $('waiting').textContent='待批准 · '+p.items.length
-  table($('pending'),'确认码 主机名 申请名称 指定地址 角色 端口 来源 提交时间 加入ID 操作',p.items.map(j=>[
-   code(j.code),j.host,j.name,j.address,j.roles.join(', '),j.ports.join(', '),j.remote_ip,date(j.submitted),j.id,buttons(j,'approve','deny')
+  table($('pending'),'确认码 主机名 申请名称 指定地址 角色 端口 路由网段 全量出口 出口端口 来源 提交时间 加入ID 操作',p.items.map(j=>[
+   code(j.code),j.host,j.name,j.address,j.roles.join(', '),j.ports.join(', '),cidrs(j),j.exit_node?'是':'否',j.exit_port||'',j.remote_ip,date(j.submitted),j.id,buttons(j,'approve','deny')
   ]),'暂无加入申请')
   const id=new URLSearchParams(location.hash.slice(1)).get('join')
   const index=p.items.findIndex(j=>j.id===id)
@@ -152,6 +162,9 @@ async function refresh(){
   $('filter').value=prev
   showDevices()
   table($('services'),'服务 内部地址 分组 上线时间 活动流',s.items.map(v=>[v.name,v.address,v.group,date(v.since),v.streams]),'暂无在线服务')
+  table($('routes'),'出口设备 路由网段 全量出口 出口端口 登记',r.items.map(v=>[
+   v.name,cidrs(v),v.exit_node?'是':'否',v.exit_port,v.online?'在线':'离线'
+  ]),'暂无已批准的出口')
   table($('groups'),'分组 网段 进程内暴露 已用/可用总数 使用率 申请冲突',groups.map(v=>[
    v.name,v.subnet,v.expose?'是':'否',v.used+' / '+v.capacity,(100*v.utilization).toFixed(2)+'%',v.conflicts.join(', ')
   ]),'暂无分组')
@@ -177,7 +190,7 @@ function edit(action,item){
   if(tip)fields.append(el('small',tip))
   return e
  }
- let name,group,address,roles,ports,allow
+ let name,group,address,roles,ports,allow,routes,full,exit
  if(approve||set){
   if(approve){
    name=field('设备名',item.name||item.host)
@@ -190,8 +203,17 @@ function edit(action,item){
   address=field('地址',item.address,null,set?'填 auto 重新分配。换组时保留原值则按新组分配。':'留空按分组分配')
   address.readOnly=approve&&!!item.address
   ports=field('授权端口',item.ports.join(','),null,'逗号分隔，只能收窄。留空收回全部端口。')
+  if(item.exit_port)field('出口端口',item.exit_port).readOnly=true
+  if(item.routes?.length)routes=field('路由网段',item.routes.join(','),null,'逗号分隔，只能收窄。留空收回全部网段。')
+  if(item.exit_node)full=field('提供全量出口','是',['是','否'],set?'关闭会清除所有设备对该出口的选择。':'')
+  if(set&&item.roles.includes('access')){
+   exit=field('选用全量出口',item.exit||'none',['none',...devices.filter(d=>d.exit_node).map(d=>d.name)],'所选设备必须在访问范围内。')
+   exit.options[0].text='不使用'
+  }
   if(approve){
-   roles.onchange=()=>{ports.disabled=!roles.value.includes('service')}
+   roles.onchange=()=>{
+    for(const e of [ports,routes,full])if(e)e.disabled=!roles.value.includes('service')
+   }
    roles.onchange()
   }
   allow=field('访问范围',item.allow||'',null,'* 全部，@own 同组，@home|nas 指定组或设备，留空拒绝全部。')
@@ -211,6 +233,9 @@ function edit(action,item){
    if(address.value!==item.address)data.address=address.value
    if(!allow.disabled&&allow.value!==item.allow)data.allow=allow.value
    if(!ports.disabled&&ports.value!==item.ports.join(','))data.ports=ports.value?ports.value.split(',').map(Number):[]
+   if(routes&&!routes.disabled&&routes.value!==item.routes.join(','))data.routes=routes.value.trim()?routes.value.split(',').map(v=>v.trim()):[]
+   if(full&&!full.disabled&&full.value==='否')data.exit_node=false
+   if(exit&&exit.value!==(item.exit||'none'))data.exit=exit.value
    if(set&&Object.keys(data).length===1){$('error').textContent='尚未修改任何字段';return}
   }
   $('submit').disabled=true

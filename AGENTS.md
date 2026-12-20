@@ -79,6 +79,11 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   only persistent mesh state written at runtime, and only the management API
   writes it.
 - Keep all of `liner ctl` in `ctl.go` with a single dispatch line in `main.go`.
+- Check initial grants against the join declaration. Refresh intersects the
+  declaration with the current grant. Keep the original route limits in the
+  declaration and record the exit port only once granted. Never send domain
+  names through the unrestricted subnet dialer, even when DNS resolves them
+  to an approved prefix.
 - Defaults live at the point of use, never in a defaults table: zero means
   default, written as `cmp.Or(query, config, literal)`. Durations are integer
   seconds; a negative value usually disables the feature.
