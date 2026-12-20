@@ -1,13 +1,21 @@
 package main
 
 import (
+	"cmp"
+	"container/list"
+	"context"
+	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -16,8 +24,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
+	"github.com/libp2p/go-yamux/v5"
+	"github.com/phuslu/log"
+	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/quic-go/quic-go"
 	"go4.org/netipx"
 )
 
@@ -43,6 +58,7 @@ type netDevice struct {
 	ports       []uint16
 	allowNames  []string
 	generation  uint64
+	recent      *atomic.Pointer[netAuth]
 }
 
 type netAdmin struct {
@@ -555,4 +571,934 @@ func parseNetAdmins(r io.Reader) (map[string]netAdmin, error) {
 		admins[name] = netAdmin{password: password, allowConsole: row[2] == "1"}
 		seen[password] = true
 	}
+}
+
+type netAuth struct {
+	at time.Time
+	ip netip.Addr
+}
+
+type netState struct {
+	groups                map[string]netGroup
+	admins                map[string]netAdmin
+	deviceFile, adminFile os.FileInfo
+	snapshot              atomic.Pointer[netSnapshot]
+	generation            atomic.Uint64
+	services              *xsync.Map[string, *netRegistration]
+
+	writeMu  sync.Mutex // Management writers take this before mu.
+	mu       sync.Mutex
+	accounts map[string]*netAccount
+	pending  map[string]*netRegistration
+	quic     map[*quic.Conn]*netRegistration
+	draining list.List
+	occupied map[netip.Addr]int
+}
+
+type netAccount struct {
+	online                                         map[string]*netRegistration
+	pending, replacing, draining, closing, forcing int
+}
+
+func loadNetTable(path, header string) (*os.File, os.FileInfo, error) {
+	f, info, err := openNetTable(path)
+	if err != nil || f != nil {
+		return f, info, err
+	}
+	f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, nil, errors.New("cannot create table")
+	}
+	if _, err = f.WriteString(header + "\n"); err == nil {
+		_, err = f.Seek(0, io.SeekStart)
+	}
+	if err == nil {
+		info, err = f.Stat()
+	}
+	if err != nil {
+		f.Close()
+		return nil, nil, errors.New("cannot initialize table")
+	}
+	return f, info, nil
+}
+
+// CheckNet has already checked the configuration. Read both files from
+// the same descriptors used to record their identities.
+func LoadNet(config *Config) (*netState, error) {
+	var c *HTTPConsoleConfig
+	for _, server := range config.Https {
+		if len(server.Web) == 1 && server.Web[0].Console != nil && server.Web[0].Console.Enabled {
+			c = server.Web[0].Console
+			break
+		}
+	}
+	if c == nil {
+		return nil, nil
+	}
+	groups, err := parseNetGroups(config, c)
+	if err != nil {
+		return nil, err
+	}
+	df, di, err := loadNetTable(c.DeviceTable, netDeviceHeader)
+	if err != nil {
+		return nil, fmt.Errorf("device_table: %w", err)
+	}
+	defer df.Close()
+	af, ai, err := loadNetTable(c.AdminTable, netAdminHeader)
+	if err != nil {
+		return nil, fmt.Errorf("admin_table: %w", err)
+	}
+	defer af.Close()
+	if os.SameFile(di, ai) {
+		return nil, errors.New("device_table and admin_table must be different files")
+	}
+	devices, err := parseNetDevices(df, groups)
+	if err != nil {
+		return nil, fmt.Errorf("device_table: %w", err)
+	}
+	admins, err := parseNetAdmins(af)
+	if err != nil {
+		return nil, fmt.Errorf("admin_table: %w", err)
+	}
+	s := &netState{
+		groups:    groups,
+		admins:    admins,
+		adminFile: ai,
+		services:  xsync.NewMap[string, *netRegistration](),
+		accounts:  make(map[string]*netAccount),
+		pending:   make(map[string]*netRegistration),
+		quic:      make(map[*quic.Conn]*netRegistration),
+		occupied:  make(map[netip.Addr]int),
+	}
+	s.publish(devices, di)
+	log.Info().Int("devices", len(devices.byName)).Int("admins", len(admins)).Msg("loaded net tables")
+	for _, servers := range [][]HTTPConfig{config.Http, config.Https} {
+		for _, server := range servers {
+			if !server.Tunnel.Enabled || len(server.Web) == 1 && server.Web[0].Console == c {
+				continue
+			}
+			if netOverlaps(groups, server.Tunnel.AllowListens) {
+				log.Warn().Strs("server_name", server.ServerName).Msg("tunnel allow_listens overlaps device subnet")
+			}
+		}
+	}
+	return s, nil
+}
+
+func netOverlaps(groups map[string]netGroup, listens []string) bool {
+	if len(listens) == 0 {
+		return true
+	}
+	for _, listen := range listens {
+		var r netipx.IPRange
+		if p, err := netip.ParsePrefix(listen); err == nil {
+			r = netipx.RangeOfPrefix(p)
+		} else if ip, err := netip.ParseAddr(listen); err == nil {
+			r = netipx.IPRangeFrom(ip, ip)
+		} else if r, err = netipx.ParseIPRange(listen); err != nil {
+			continue
+		}
+		for _, g := range groups {
+			if r.Overlaps(netipx.RangeOfPrefix(g.subnet)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkNetPassword(token string, password [sha256.Size]byte) bool {
+	// The last base32 digit of 256 bits carries only one bit.
+	if len(token) != 52 || token[51] != 'a' && token[51] != 'q' {
+		return false
+	}
+	for i := range len(token) {
+		c := token[i]
+		if !(c >= 'a' && c <= 'z' || c >= '2' && c <= '7') {
+			return false
+		}
+	}
+	digest := sha256.Sum256(s2b(token))
+	return subtle.ConstantTimeCompare(digest[:], password[:]) == 1
+}
+
+func (snap *netSnapshot) authenticate(u *AuthUserInfo, ip netip.Addr) *netDevice {
+	name, ok := strings.CutSuffix(u.Username, ".liner")
+	if !ok {
+		return nil
+	}
+	d := snap.byAddr[snap.byName[name]]
+	if d == nil || !checkNetPassword(u.Password, d.password) {
+		return nil
+	}
+	now := time.Now()
+	for {
+		last := d.recent.Load()
+		if last != nil && last.at.Unix() >= now.Unix() {
+			break
+		}
+		if d.recent.CompareAndSwap(last, &netAuth{now, ip}) {
+			break
+		}
+	}
+	return d
+}
+
+// Called after rename under writeMu. Unchanged rows share their generation's
+// recent-auth slot. A late reader can only update its own generation.
+func (s *netState) publish(next *netSnapshot, info os.FileInfo) {
+	old := s.snapshot.Load()
+	for addr, d := range next.byAddr {
+		if old != nil {
+			prev := old.byAddr[addr]
+			if prev != nil && prev.name == d.name && prev.group == d.group && prev.password == d.password &&
+				prev.allowTunnel == d.allowTunnel && prev.allowProxy == d.allowProxy &&
+				slices.Equal(prev.ports, d.ports) && slices.Equal(prev.allowNames, d.allowNames) {
+				next.byAddr[addr] = prev
+				continue
+			}
+		}
+		d.generation = s.generation.Add(1)
+		d.recent = new(atomic.Pointer[netAuth])
+	}
+	s.mu.Lock()
+	for name, a := range s.accounts {
+		d := next.byAddr[next.byName[name]]
+		if d != nil && old != nil && old.byAddr[d.address] == d {
+			continue
+		}
+		for _, r := range a.online {
+			if r.authorized(d) {
+				r.generation.Store(d.generation)
+			} else {
+				s.detachLocked(r, true)
+			}
+		}
+	}
+	s.deviceFile = info
+	s.snapshot.Store(next)
+	s.mu.Unlock()
+}
+
+type netRegistration struct {
+	md         *MemoryDialer
+	name       string
+	listen     netip.AddrPort
+	remoteIP   netip.Addr
+	generation atomic.Uint64
+	qconn      *quic.Conn
+	replacing  bool
+
+	open          func(context.Context) (net.Conn, error)
+	close         func() error
+	interrupt     func()
+	streams       atomic.Int64 // Sign bit stops Open, low bits count streams including opens in flight.
+	idle          chan struct{}
+	detached      chan struct{}
+	forced        chan struct{}
+	since         time.Time
+	element       *list.Element
+	reason        string
+	forcedStreams int64
+}
+
+func (r *netRegistration) authorized(d *netDevice) bool {
+	return d != nil && d.name == r.name && d.address == r.listen.Addr() && d.allowTunnel && slices.Contains(d.ports, r.listen.Port())
+}
+
+func (s *netState) reserve(d *netDevice, port uint16, ip netip.Addr, qconn *quic.Conn) (*netRegistration, int) {
+	listen := netip.AddrPortFrom(d.address, port)
+	key := listen.String()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.snapshot.Load().byAddr[d.address]
+	if cur == nil || cur.generation != d.generation {
+		return nil, http.StatusUnauthorized
+	}
+	if !cur.allowTunnel || !slices.Contains(cur.ports, port) {
+		return nil, http.StatusForbidden
+	}
+	a := s.accounts[d.name]
+	if a != nil && a.forcing >= 8 {
+		return nil, http.StatusTooManyRequests
+	}
+	if s.pending[key] != nil || qconn != nil && s.quic[qconn] != nil {
+		return nil, http.StatusConflict
+	}
+	replacing := a != nil && a.online[key] != nil
+	if a != nil && (a.pending >= 4 || replacing && a.draining+a.replacing >= 8) {
+		return nil, http.StatusTooManyRequests
+	}
+	// A pending replacement may outlive its old session. Count the union of keys.
+	if a != nil && !replacing && len(a.online)+a.pending >= 32 {
+		ports := a.pending
+		for k := range a.online {
+			if s.pending[k] == nil {
+				ports++
+			}
+		}
+		if ports >= 32 {
+			return nil, http.StatusTooManyRequests
+		}
+	}
+	r := &netRegistration{
+		name:      d.name,
+		listen:    listen,
+		remoteIP:  ip,
+		qconn:     qconn,
+		replacing: replacing,
+		idle:      make(chan struct{}),
+		detached:  make(chan struct{}),
+		forced:    make(chan struct{}),
+	}
+	r.md = &MemoryDialer{Address: key, Session: r}
+	r.generation.Store(d.generation)
+	if a == nil {
+		a = &netAccount{online: make(map[string]*netRegistration)}
+		s.accounts[d.name] = a
+	}
+	s.pending[key] = r
+	a.pending++
+	if replacing {
+		a.replacing++
+	}
+	if qconn != nil {
+		s.quic[qconn] = r
+	}
+	return r, 0
+}
+
+func (s *netState) forgetLocked(r *netRegistration, a *netAccount) {
+	if r.qconn != nil && s.quic[r.qconn] == r {
+		delete(s.quic, r.qconn)
+	}
+	if len(a.online) == 0 && a.pending == 0 && a.draining == 0 && a.closing == 0 && a.forcing == 0 {
+		delete(s.accounts, r.name)
+	}
+}
+
+func (s *netState) finishHandshake(r *netRegistration, ok bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := r.md.Address
+	if s.pending[key] != r {
+		return false
+	}
+	delete(s.pending, key)
+	a := s.accounts[r.name]
+	a.pending--
+	if r.replacing {
+		a.replacing--
+	}
+	d := s.snapshot.Load().byAddr[r.listen.Addr()]
+	if !ok || !r.authorized(d) || d.generation != r.generation.Load() {
+		s.forgetLocked(r, a)
+		return false
+	}
+	if prev := a.online[key]; prev != nil {
+		s.detachLocked(prev, true)
+	}
+	r.md.CreatedAt = time.Now().UnixNano()
+	a.online[key] = r
+	s.services.Store(key, r)
+	return true
+}
+
+func (r *netRegistration) Open(ctx context.Context) (net.Conn, error) {
+	for {
+		n := r.streams.Load()
+		if n < 0 {
+			return nil, net.ErrClosed
+		}
+		if r.streams.CompareAndSwap(n, n+1) {
+			break
+		}
+	}
+	conn, err := r.open(ctx)
+	if err != nil {
+		r.release()
+		return nil, err
+	}
+	if _, ok := conn.(interface{ CloseWrite() error }); ok {
+		return &netHalfStream{netStream{Conn: conn, r: r}}, nil
+	}
+	return &netStream{Conn: conn, r: r}, nil
+}
+
+func (r *netRegistration) release() {
+	if r.streams.Add(-1) == math.MinInt64 {
+		close(r.idle)
+	}
+}
+
+type netStream struct {
+	net.Conn
+	r    *netRegistration
+	once sync.Once
+}
+
+func (c *netStream) Close() (err error) {
+	c.once.Do(func() {
+		err = c.Conn.Close()
+		c.r.release()
+	})
+	return
+}
+
+type netHalfStream struct{ netStream }
+
+func (c *netHalfStream) CloseWrite() error {
+	return c.Conn.(interface{ CloseWrite() error }).CloseWrite()
+}
+
+// The registration handler owns the session until Close returns. Detaching
+// only signals it, even if the oldest session has to be forced out.
+func (s *netState) detachLocked(r *netRegistration, drain bool) {
+	a := s.accounts[r.name]
+	key := r.md.Address
+	if a.online[key] != r {
+		return
+	}
+	if r.streams.Or(math.MinInt64) == 0 {
+		close(r.idle)
+	}
+	delete(a.online, key)
+	s.services.Delete(key)
+	s.occupied[r.listen.Addr()]++
+	r.since = time.Now()
+	if drain {
+		a.draining++
+		r.element = s.draining.PushBack(r)
+		if s.draining.Len() > 1024 {
+			s.forceLocked(s.draining.Front().Value.(*netRegistration), "drain limit")
+		}
+	} else {
+		// Keep the account alive through Close without using a drain slot.
+		a.closing++
+	}
+	close(r.detached)
+}
+
+func (s *netState) forceLocked(r *netRegistration, reason string) {
+	if r.reason != "" {
+		return
+	}
+	a := s.accounts[r.name]
+	if r.element != nil {
+		s.draining.Remove(r.element)
+		r.element = nil
+		a.draining--
+	} else {
+		a.closing--
+	}
+	a.forcing++
+	r.reason = reason
+	r.forcedStreams = r.streams.Load() & math.MaxInt64
+	close(r.forced)
+}
+
+func (s *netState) wait(r *netRegistration, requestDone, peerDone <-chan struct{}, limit time.Duration) {
+	var quicDone <-chan struct{}
+	if r.qconn != nil {
+		quicDone = r.qconn.Context().Done()
+	}
+	select {
+	case <-quicDone:
+	case <-r.detached:
+	case <-requestDone:
+	case <-peerDone:
+	}
+	s.mu.Lock()
+	s.detachLocked(r, false)
+	drain := r.element != nil
+	s.mu.Unlock()
+
+	done := make(chan struct{})
+	timer := time.AfterFunc(time.Until(r.since.Add(limit)), func() {
+		s.mu.Lock()
+		select {
+		case <-done:
+		default:
+			s.forceLocked(r, "drain timeout")
+		}
+		s.mu.Unlock()
+	})
+	defer timer.Stop()
+	if drain {
+		select {
+		case <-r.idle:
+		case <-quicDone:
+		case <-requestDone:
+		case <-peerDone:
+		case <-r.forced:
+		}
+	}
+
+	// CloseChan can fire before yamux's send loop exits. Keep the timer
+	// armed through Close so a stalled H2 write can still be interrupted.
+	go func() {
+		r.close()
+		close(done)
+	}()
+	warn := func() {
+		log.Warn().Str("device", r.name).Str("listen", r.md.Address).Int64("active_streams", r.forcedStreams).Str("reason", r.reason).Msg("forced net tunnel close")
+	}
+	warned := false
+	select {
+	case <-r.forced:
+		warn()
+		warned = true
+		if r.interrupt != nil {
+			r.interrupt()
+		}
+		<-done
+	case <-done:
+	}
+
+	s.mu.Lock()
+	a := s.accounts[r.name]
+	if r.element != nil {
+		s.draining.Remove(r.element)
+		r.element = nil
+		a.draining--
+	} else if r.reason != "" {
+		a.forcing--
+	} else {
+		a.closing--
+	}
+	addr := r.listen.Addr()
+	s.occupied[addr]--
+	if s.occupied[addr] == 0 {
+		delete(s.occupied, addr)
+	}
+	s.forgetLocked(r, a)
+	s.mu.Unlock()
+	if !warned && r.reason != "" {
+		warn()
+	}
+}
+
+type netNotFound struct{}
+
+func (netNotFound) Load(context.Context) error                          { return nil }
+func (netNotFound) ServeHTTP(rw http.ResponseWriter, req *http.Request) { http.NotFound(rw, req) }
+
+type NetTunnelHandler struct {
+	Config HTTPConfig
+	State  *netState
+}
+
+func (h *NetTunnelHandler) Load(context.Context) error { return nil }
+
+func netTunnelPort(path string, d *netDevice) (uint16, int) {
+	path, ok := strings.CutPrefix(path, HTTPTunnelReverseTCPPathPrefix)
+	if !ok {
+		return 0, http.StatusBadRequest
+	}
+	host, rest, _ := strings.Cut(path, "/")
+	port, tail, slash := strings.Cut(rest, "/")
+	if host == "" || !slash || tail != "" || port == "" || port[0] == '0' {
+		return 0, http.StatusBadRequest
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return 0, http.StatusBadRequest
+	}
+	if host != ".liner" && host != d.name+".liner" || !slices.Contains(d.ports, uint16(n)) {
+		return 0, http.StatusForbidden
+	}
+	return uint16(n), 0
+}
+
+func (h *NetTunnelHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	if req.TLS == nil || !req.TLS.HandshakeComplete {
+		rw.WriteHeader(http.StatusTooEarly)
+		return
+	}
+	ri := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo)
+	ip := ri.RemoteAddr.Addr()
+	d := h.State.snapshot.Load().authenticate(&ri.AuthUserInfo, ip)
+	if d == nil {
+		rw.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if !d.allowTunnel {
+		rw.WriteHeader(http.StatusForbidden)
+		return
+	}
+	port, status := netTunnelPort(req.URL.Path, d)
+	if status != 0 {
+		rw.WriteHeader(status)
+		return
+	}
+	var qconn *quic.Conn
+	if req.ProtoMajor == 3 {
+		if ri.ConnOps == nil || ri.ConnOps.QuicConn == nil {
+			rw.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		qconn = ri.ConnOps.QuicConn
+	}
+	r, status := h.State.reserve(d, port, ip, qconn)
+	if status != 0 {
+		if status == http.StatusTooManyRequests {
+			rw.Header().Set("Retry-After", "60")
+		}
+		rw.WriteHeader(status)
+		return
+	}
+
+	name := d.name + ".liner:" + strconv.Itoa(int(port))
+	peerDone, err := h.handshake(rw, req, ri, r, name)
+	if !h.State.finishHandshake(r, err == nil) {
+		log.Warn().Xid("trace_id", ri.TraceID).NetIPAddr("remote_ip", ip).Str("device", d.name).Str("listen", r.md.Address).Msg("net tunnel handshake failed or authorization changed")
+		if r.close != nil {
+			r.close()
+		}
+		return
+	}
+	log.Info().Xid("trace_id", ri.TraceID).NetIPAddr("remote_ip", ip).Str("device", d.name).Str("tunnel_listen", r.md.Address).Msg("net tunnel online")
+	h.State.wait(r, req.Context().Done(), peerDone, 10*time.Minute)
+}
+
+func (h *NetTunnelHandler) handshake(rw http.ResponseWriter, req *http.Request, ri *HTTPRequestInfo, r *netRegistration, name string) (<-chan struct{}, error) {
+	rc := http.NewResponseController(rw)
+	var conn net.Conn
+	if req.ProtoAtLeast(2, 0) {
+		raw := req.ProtoMajor == 3 && strings.Contains(req.UserAgent(), " quic-go/v")
+		rw.Header().Set("x-tunnel-listen", r.md.Address)
+		rw.Header().Set("x-tunnel-name", name)
+		if raw && h.Config.Tunnel.IdleTimeout > 0 {
+			rw.Header().Set("x-tunnel-idletimeout", strconv.FormatInt(h.Config.Tunnel.IdleTimeout, 10))
+		}
+		if key := req.Header.Get("Sec-WebSocket-Key"); key != "" {
+			sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+			rw.Header().Set("sec-websocket-accept", base64.StdEncoding.EncodeToString(sum[:]))
+		}
+		rw.WriteHeader(http.StatusOK)
+		if err := rc.Flush(); err != nil {
+			return nil, err
+		}
+		if raw {
+			session := netQuicMemorySession{conn: r.qconn, idle: time.Duration(cmp.Or(h.Config.Tunnel.IdleTimeout, 900)) * time.Second}
+			r.open = session.Open
+			r.close = session.Close
+			return nil, nil
+		}
+		body := req.Body
+		conn = HTTPRequestStream{body, rw, rc, net.TCPAddrFromAddrPort(ri.RemoteAddr), net.TCPAddrFromAddrPort(ri.ServerAddr)}
+		r.interrupt = func() {
+			_ = rc.SetWriteDeadline(time.Now().Add(-time.Second))
+			_ = body.Close()
+		}
+	} else {
+		var err error
+		conn, _, err = rc.Hijack()
+		if err != nil {
+			rw.WriteHeader(http.StatusInternalServerError)
+			return nil, err
+		}
+		b := AppendableBytes(make([]byte, 0, 512))
+		switch req.Header.Get("Connection") {
+		case "upgrade", "Upgrade":
+			b = b.Str("HTTP/1.1 101 Switching Protocols\r\n")
+			switch req.Header.Get("Upgrade") {
+			case "websocket":
+				key := sha1.Sum([]byte(req.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+				b = b.Str("sec-websocket-accept: ").Base64(key[:]).Str("\r\nconnection: Upgrade\r\nupgrade: websocket\r\n")
+			case "reverse":
+				b = b.Str("connection: Upgrade\r\nupgrade: reverse\r\n")
+			}
+		default:
+			b = b.Str("HTTP/1.1 200 Connection Established\r\n")
+		}
+		b = b.Str("x-tunnel-listen: ").Str(r.md.Address).Str("\r\nx-tunnel-name: ").Str(name).Str("\r\n\r\n")
+		if _, err = conn.Write(b); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
+	conn = &AutoCloseConn{
+		Conn:    conn,
+		CloseAt: time.Now().Add(time.Duration(72000+fastrandn(14400)) * time.Second),
+	}
+
+	session, err := yamux.Client(conn, &yamux.Config{
+		AcceptBacklog:           256,
+		PingBacklog:             32,
+		EnableKeepAlive:         req.ProtoMajor != 3,
+		KeepAliveInterval:       30 * time.Second,
+		MeasureRTTInterval:      30 * time.Second,
+		ConnectionWriteTimeout:  10 * time.Second,
+		MaxIncomingStreams:      1000,
+		InitialStreamWindowSize: 256 * 1024,
+		MaxStreamWindowSize:     16 * 1024 * 1024,
+		LogOutput:               SlogWriter{Logger: log.DefaultLogger.Slog()},
+		ReadBufSize:             4096,
+		MaxMessageSize:          64 * 1024,
+		WriteCoalesceDelay:      100 * time.Microsecond,
+	}, nil)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	r.open = session.Open
+	r.close = session.Close
+	return session.CloseChan(), nil
+}
+
+type netQuicMemorySession struct {
+	conn *quic.Conn
+	idle time.Duration
+}
+
+func (s netQuicMemorySession) Open(ctx context.Context) (net.Conn, error) {
+	stream, err := s.conn.OpenStreamSync(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if s.idle > 0 {
+		_ = stream.SetWriteDeadline(time.Now().Add(s.idle))
+	}
+	if _, err := stream.Write(s2b(HTTP3TunnelOpenFrame)); err != nil {
+		stream.CancelRead(0)
+		_ = stream.Close()
+		return nil, err
+	}
+	return &netQuicStreamConn{
+		stream: stream,
+		conn:   s.conn,
+		idle:   s.idle,
+	}, nil
+}
+
+func (s netQuicMemorySession) Close() error {
+	return s.conn.CloseWithError(0, "")
+}
+
+type netQuicStreamConn struct {
+	stream *quic.Stream
+	conn   *quic.Conn
+	idle   time.Duration
+
+	// internal absolute timestamp
+	deadline atomic.Int64
+}
+
+func (c *netQuicStreamConn) Read(b []byte) (int, error) {
+	c.touch()
+	return c.stream.Read(b)
+}
+
+func (c *netQuicStreamConn) Write(b []byte) (int, error) {
+	c.touch()
+	return c.stream.Write(b)
+}
+
+func (c *netQuicStreamConn) touch() {
+	if c.idle <= 0 {
+		return
+	}
+	now := time.Now()
+	ts := now.Unix()
+	last := c.deadline.Load()
+	if ts <= last || !c.deadline.CompareAndSwap(last, ts) {
+		return
+	}
+	_ = c.stream.SetDeadline(now.Add(c.idle))
+}
+
+func (c *netQuicStreamConn) Close() error {
+	c.stream.CancelRead(0)
+	return c.stream.Close()
+}
+
+func (c *netQuicStreamConn) LocalAddr() net.Addr {
+	return c.conn.LocalAddr()
+}
+
+func (c *netQuicStreamConn) RemoteAddr() net.Addr {
+	return c.conn.RemoteAddr()
+}
+
+func (c *netQuicStreamConn) SetDeadline(t time.Time) error {
+	return c.stream.SetDeadline(t)
+}
+
+func (c *netQuicStreamConn) SetReadDeadline(t time.Time) error {
+	return c.stream.SetReadDeadline(t)
+}
+
+func (c *netQuicStreamConn) SetWriteDeadline(t time.Time) error {
+	return c.stream.SetWriteDeadline(t)
+}
+
+func (c *netQuicStreamConn) QuicConn() *quic.Conn {
+	return c.conn
+}
+
+type NetForwardHandler struct {
+	Config     HTTPConfig
+	State      *netState
+	DataLogger log.Logger
+}
+
+func (h *NetForwardHandler) Load(context.Context) error { return nil }
+
+func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netRegistration, string) {
+	var dst *netDevice
+	var buf [21]byte
+	var key string
+	if strings.HasPrefix(host, "240.") && strings.Count(host, ".") == 3 {
+		ap, err := netip.ParseAddrPort(host)
+		if err != nil || ap.Port() == 0 {
+			return nil, "invalid address"
+		}
+		// The address index contains only validated group host addresses.
+		dst = snap.byAddr[ap.Addr()]
+		if dst == nil {
+			return nil, "unknown address"
+		}
+		key = string(ap.AppendTo(buf[:0]))
+	} else {
+		normalized, ok := normalizeNetName(host)
+		if !ok {
+			return nil, "invalid target"
+		}
+		name, port, _ := strings.Cut(normalized, ".liner:")
+		dst = snap.byAddr[snap.byName[name]]
+		if dst == nil {
+			return nil, "unknown name"
+		}
+		b := dst.address.AppendTo(buf[:0])
+		key = string(append(append(b, ':'), port...))
+	}
+	for _, allow := range src.allowNames {
+		if group, ok := strings.CutPrefix(allow, "@"); ok {
+			if group == "own" {
+				group = src.group
+			}
+			if group != dst.group {
+				continue
+			}
+		} else if allow != "*" && allow != dst.name {
+			continue
+		}
+		r, _ := s.services.Load(key)
+		if r == nil || r.name != dst.name || r.generation.Load() != dst.generation {
+			return nil, "offline"
+		}
+		return r, ""
+	}
+	return nil, "outside allow_names"
+}
+
+func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	ri := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo)
+	ip := ri.RemoteAddr.Addr()
+	var reason, username string
+	var receive, transmit int64
+	defer func() {
+		if reason != "" {
+			log.Warn().Xid("trace_id", ri.TraceID).NetIPAddrPort("server_addr", ri.ServerAddr).
+				NetIPAddr("remote_ip", ip).Str("username", username).Str("http_host", req.Host).
+				Str("reason", reason).Msg("net forward failed")
+		}
+		if h.Config.Forward.Log {
+			h.DataLogger.Log().Str("logger", "forward").Xid("trace_id", ri.TraceID).
+				NetIPAddrPort("server_addr", ri.ServerAddr).Str("server_name", ri.TLSServerName).
+				NetIPAddr("remote_ip", ip).Str("username", username).
+				Str("http_proto", req.Proto).Str("http_method", req.Method).Str("http_host", req.Host).
+				Int64("receive_bytes", receive).Int64("transmit_bytes", transmit).Str("reason", reason).Msg("")
+		}
+	}()
+	if req.TLS == nil || !req.TLS.HandshakeComplete {
+		reason = "early data"
+		rw.WriteHeader(http.StatusTooEarly)
+		return
+	}
+	if req.Method != http.MethodConnect || req.URL.Path != "" || req.URL.RawQuery != "" || req.URL.User != nil ||
+		req.RequestURI == "" || strings.Contains(req.RequestURI, "/") ||
+		req.Header.Get(":protocol") != "" || req.ProtoMajor == 3 && req.Proto != "HTTP/3.0" {
+		reason = "expected plain CONNECT"
+		RejectRequest(rw, req)
+		return
+	}
+	snap := h.State.snapshot.Load()
+	src := snap.authenticate(&ri.ProxyUserInfo, ip)
+	if src == nil {
+		reason = "authentication failed"
+		RejectRequest(rw, req)
+		return
+	}
+	username = ri.ProxyUserInfo.Username
+	if !src.allowProxy {
+		reason = "allow_proxy disabled"
+		RejectRequest(rw, req)
+		return
+	}
+	r, reason := h.State.target(snap, src, req.Host)
+	if r == nil {
+		rw.WriteHeader(http.StatusNotFound)
+		return
+	}
+	conn, err := r.md.DialContext(req.Context(), "tcp", r.md.Address)
+	if err != nil {
+		reason = "open stream failed"
+		rw.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer conn.Close()
+	var reader io.ReadCloser
+	var w io.Writer
+	rc := http.NewResponseController(rw)
+	if req.ProtoAtLeast(2, 0) {
+		rw.WriteHeader(http.StatusOK)
+		if err := rc.Flush(); err != nil {
+			reason = "flush failed"
+			return
+		}
+		w = HTTPFlushWriter{rw, rc}
+		reader = req.Body
+	} else {
+		lconn, buf, err := rc.Hijack()
+		if err != nil {
+			reason = "hijack failed"
+			rw.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer lconn.Close()
+		if _, err := io.WriteString(lconn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			reason = "response failed"
+			return
+		}
+		reader = lconn
+		if n := buf.Reader.Buffered(); n != 0 {
+			data, _ := buf.Reader.Peek(n)
+			reader = &ConnWithData{lconn, data}
+		}
+		w = lconn
+	}
+	stop := context.AfterFunc(req.Context(), func() { _ = conn.Close() })
+	defer stop()
+	done := make(chan int64, 1)
+	go func() {
+		n, err := io.Copy(conn, reader)
+		if err != nil {
+			_ = conn.Close()
+		} else if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		done <- n
+	}()
+	if req.ProtoAtLeast(2, 0) {
+		transmit, err = io.CopyBuffer(w, conn, make([]byte, 128*1024))
+	} else {
+		transmit, err = io.Copy(w, conn)
+	}
+	_ = conn.Close()
+	_ = reader.Close()
+	receive = <-done
+	log.Debug().Xid("trace_id", ri.TraceID).NetIPAddr("remote_ip", ip).Str("username", username).
+		Str("http_host", req.Host).Int64("receive_bytes", receive).Int64("transmit_bytes", transmit).Bool("copy_failed", err != nil).Msg("net forward log")
 }

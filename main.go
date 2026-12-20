@@ -156,6 +156,9 @@ func main() {
 		}
 		protected = true
 	}
+	if err := CheckNet(config); err != nil {
+		log.Fatal().Err(err).Msg("invalid net config")
+	}
 	if checkConfig {
 		return
 	}
@@ -646,6 +649,10 @@ func main() {
 	}
 
 	memoryDialers := &MemoryDialers{xsync.NewMap[string, *MemoryDialer]()}
+	network, err := LoadNet(config)
+	if err != nil {
+		log.Fatal().Err(err).Msg("LoadNet() error")
+	}
 
 	// tls inspector
 	tlsConfigurator := &TLSInspector{
@@ -685,30 +692,6 @@ func main() {
 	}{}
 	for _, server := range config.Https {
 		handler := &HTTPServerHandler{
-			ForwardHandler: &HTTPForwardHandler{
-				Config:         server,
-				DataLogger:     dataLogger,
-				MemoryDialers:  memoryDialers,
-				LocalDialer:    dialer,
-				LocalTransport: transport,
-				Dialers:        dialers,
-				DnsResolver:    dnsResolver,
-				GeoResolver:    geoResolver,
-				Functions:      functions,
-			},
-			TunnelHandler: &HTTPTunnelHandler{
-				Config:        server,
-				MemoryDialers: memoryDialers,
-				Functions:     functions,
-			},
-			WebHandler: &HTTPWebHandler{
-				Config:          server,
-				DnsResolverPool: dnsResolverPool,
-				MemoryDialers:   memoryDialers,
-				MemoryLogWriter: memoryLogWriter,
-				Transport:       transport,
-				Functions:       functions,
-			},
 			Hostnames: filter(server.ServerName, func(s string) bool {
 				return !strings.Contains(s, "*")
 			}),
@@ -727,6 +710,37 @@ func main() {
 			DnsResolver:  dnsResolver,
 			GeoResolver:  geoResolver,
 			Config:       server,
+		}
+
+		if len(server.Web) == 1 && server.Web[0].Console != nil && server.Web[0].Console.Enabled {
+			handler.ForwardHandler = &NetForwardHandler{Config: server, State: network, DataLogger: dataLogger}
+			handler.TunnelHandler = &NetTunnelHandler{Config: server, State: network}
+			handler.WebHandler = netNotFound{}
+		} else {
+			handler.ForwardHandler = &HTTPForwardHandler{
+				Config:         server,
+				DataLogger:     dataLogger,
+				MemoryDialers:  memoryDialers,
+				LocalDialer:    dialer,
+				LocalTransport: transport,
+				Dialers:        dialers,
+				DnsResolver:    dnsResolver,
+				GeoResolver:    geoResolver,
+				Functions:      functions,
+			}
+			handler.TunnelHandler = &HTTPTunnelHandler{
+				Config:        server,
+				MemoryDialers: memoryDialers,
+				Functions:     functions,
+			}
+			handler.WebHandler = &HTTPWebHandler{
+				Config:          server,
+				DnsResolverPool: dnsResolverPool,
+				MemoryDialers:   memoryDialers,
+				MemoryLogWriter: memoryLogWriter,
+				Transport:       transport,
+				Functions:       functions,
+			}
 		}
 
 		for _, h := range []HTTPHandler{
