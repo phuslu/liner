@@ -446,7 +446,7 @@ func TestCheckNetDevices(t *testing.T) {
 	}
 	for _, s := range []string{
 		strings.TrimSuffix(testDeviceHeader, ",allow_names\n"),
-		strings.TrimSpace(testDeviceHeader) + ",routes",
+		strings.TrimSpace(testDeviceHeader) + ",unknown",
 		strings.TrimSpace(testDeviceHeader) + ",username",
 		strings.Replace(testDeviceHeader, "ports", "address", 1),
 		testDeviceHeader + "pc," + testNetDigest,
@@ -571,7 +571,7 @@ const netTestToken = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 func netTestRows() string {
 	digest := fmt.Sprintf("0x%x", sha256.Sum256([]byte(netTestToken)))
-	return netDeviceHeader + "\n" +
+	return testDeviceHeader +
 		"nas," + digest + ",home,240.1.0.10,1,1,1|2|3|4|5|22,@own\n" +
 		"desk," + digest + ",default,240.128.0.10,0,1,,*\n" +
 		"box," + digest + ",home,240.1.0.11,1,0,22,\n"
@@ -652,7 +652,7 @@ func TestNetExpose(t *testing.T) {
 			t.Errorf("exposed %s without an exact online service", addr)
 		}
 	}
-	if got, reason := s.target(snap, &netDevice{group: "default", allowNames: []string{"@own"}}, key); got != nil || reason != "outside allow_names" {
+	if got, _, reason := s.target(snap, &netDevice{group: "default", allowNames: []string{"@own"}}, key); got != nil || reason != "outside allow_names" {
 		t.Fatal("exposure widened mesh authorization")
 	}
 	legacy := &MemoryDialer{Address: key}
@@ -660,7 +660,7 @@ func TestNetExpose(t *testing.T) {
 	if got, ok := view.Load(key); !ok || got != legacy {
 		t.Fatal("legacy entry lost priority")
 	}
-	if got, _ := s.target(snap, nas, key); got != r {
+	if got, _, _ := s.target(snap, nas, key); got != r {
 		t.Fatal("legacy entry shadowed mesh registration")
 	}
 	if got, ok := raw.LoadAndDelete(key); !ok || got != legacy {
@@ -714,7 +714,7 @@ func TestNetExposeMove(t *testing.T) {
 	if _, err := r.md.DialContext(t.Context(), "tcp", key); !errors.Is(err, net.ErrClosed) || r.streams.Load() >= 0 {
 		t.Fatal("old registration still accepting streams")
 	}
-	if got, _ := s.target(next, next.byAddr[next.byName["desk"]], moved.md.Address); got != moved {
+	if got, _, _ := s.target(next, next.byAddr[next.byName["desk"]], moved.md.Address); got != moved {
 		t.Fatal("unexposed service offline within mesh")
 	}
 }
@@ -863,7 +863,7 @@ func TestNetTarget(t *testing.T) {
 		{"[::ffff:240.1.0.10]:22", "*", "home", false},
 	} {
 		src := &netDevice{group: tc.group, allowNames: []string{tc.allow}}
-		got, reason := s.target(snap, src, tc.host)
+		got, _, reason := s.target(snap, src, tc.host)
 		if (got == r) != tc.ok || (reason == "") != tc.ok {
 			t.Errorf("%+v: %q", tc, reason)
 		}
@@ -874,7 +874,7 @@ func TestNetTarget(t *testing.T) {
 		}
 	}
 	r.generation.Add(1)
-	if got, _ := s.target(snap, nas, "nas.liner:22"); got != nil {
+	if got, _, _ := s.target(snap, nas, "nas.liner:22"); got != nil {
 		t.Fatal("bound stale registration")
 	}
 }
@@ -1334,7 +1334,7 @@ func TestNetConcurrentSessions(t *testing.T) {
 		r := netTestOnline(t, s, snap.byAddr[d.address], 22)
 		r.open = open
 		src := snap.byAddr[d.address]
-		target, reason := s.target(snap, src, "nas.liner:22")
+		target, _, reason := s.target(snap, src, "nas.liner:22")
 		if target != r {
 			t.Fatal("missing initial target", reason)
 		}
@@ -1382,7 +1382,7 @@ func TestNetConcurrentSessions(t *testing.T) {
 				if src == nil {
 					continue
 				}
-				target, _ := s.target(snap, src, "nas.liner:22")
+				target, _, _ := s.target(snap, src, "nas.liner:22")
 				if target == nil {
 					continue
 				}
@@ -1492,7 +1492,7 @@ func TestNetDisconnectTimeout(t *testing.T) {
 func TestNetDrainLimit(t *testing.T) {
 	s := netTestState(t)
 	var rows strings.Builder
-	rows.WriteString(netDeviceHeader + "\n")
+	rows.WriteString(testDeviceHeader)
 	for i := range 1025 {
 		fmt.Fprintf(&rows, "node%d,%s,default,240.128.%d.%d,1,0,22,\n", i, testNetDigest, 1+i/256, i%256)
 	}
@@ -1590,15 +1590,15 @@ func TestNetPortQuota(t *testing.T) {
 	netTestOnline(t, s, snap.byAddr[d.address], 33)
 }
 
-func TestNetHTTP3Tunnel(t *testing.T) {
-	s := netTestState(t)
+func netTestHTTP3(t *testing.T, s *netState) (context.Context, *quic.Conn, func(string) *http.Response) {
+	t.Helper()
 	cert := httptest.NewTLSServer(http.NotFoundHandler())
 	cert.Close()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pc.Close()
+	t.Cleanup(func() { pc.Close() })
 	server := &http3.Server{
 		TLSConfig: &tls.Config{Certificates: cert.TLS.Certificates},
 		Handler:   netTestServer(s),
@@ -1607,16 +1607,16 @@ func TestNetHTTP3Tunnel(t *testing.T) {
 		},
 	}
 	go server.Serve(pc)
-	defer server.Close()
+	t.Cleanup(func() { server.Close() })
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	qconn, err := quic.DialAddr(ctx, pc.LocalAddr().String(), &tls.Config{NextProtos: []string{"h3"}, InsecureSkipVerify: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer qconn.CloseWithError(0, "")
+	t.Cleanup(func() { qconn.CloseWithError(0, "") })
 	cc := (&http3.Transport{}).NewClientConn(qconn)
-	register := func(port string) *http.Response {
+	register := func(path string) *http.Response {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, "CONNECT", "https://net.example.com", nil)
 		if err != nil {
@@ -1625,7 +1625,7 @@ func TestNetHTTP3Tunnel(t *testing.T) {
 		req.SetBasicAuth("nas.liner", netTestToken)
 		req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
 		req.Header.Set("User-Agent", TunnelUserAgent)
-		req.Header.Set("Location", HTTPTunnelReverseTCPPathPrefix+".liner/"+port+"/")
+		req.Header.Set("Location", HTTPTunnelReverseTCPPathPrefix+path+"/")
 		st, err := cc.OpenRequestStream(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -1642,7 +1642,13 @@ func TestNetHTTP3Tunnel(t *testing.T) {
 		}
 		return resp
 	}
-	resp := register("22")
+	return ctx, qconn, register
+}
+
+func TestNetHTTP3Tunnel(t *testing.T) {
+	s := netTestState(t)
+	ctx, qconn, register := netTestHTTP3(t, s)
+	resp := register(".liner/22")
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 || resp.Header.Get("x-tunnel-listen") != "240.1.0.10:22" || resp.Header.Get("x-tunnel-name") != "nas.liner:22" {
 		t.Fatal("wrong H3 response", resp.StatusCode)
@@ -1650,7 +1656,7 @@ func TestNetHTTP3Tunnel(t *testing.T) {
 	if resp.Header.Get("Sec-WebSocket-Accept") != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" || resp.Header.Get("Upgrade") != "" || resp.Header.Get("Connection") != "" {
 		t.Fatal("wrong H3 handshake headers")
 	}
-	second := register("2")
+	second := register(".liner/2")
 	second.Body.Close()
 	if second.StatusCode != 409 {
 		t.Fatal(second.StatusCode)

@@ -60,7 +60,7 @@ func (h *TunnelHandler) Load() error {
 		return nil
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || n == 0 || port[0] == '0' || addr[0] == '[' || name != "" && !validNetDeviceName(name) {
+	if err != nil || n == 0 || port[0] == '0' || addr[0] == '[' || name != "" && name != "exit" && !validNetDeviceName(name) {
 		return fmt.Errorf("invalid remote_listen addr: %s", addr)
 	}
 	u, err := url.Parse(dialerURL)
@@ -126,7 +126,11 @@ func (h *TunnelHandler) checkNetResponse(resp *http.Response, username string) e
 	}
 	device, ok := strings.CutSuffix(username, ".liner")
 	remote := h.Config.RemoteListen[0]
-	if !ok || !validNetDeviceName(device) || name != device+".liner:"+strconv.Itoa(int(h.netPort)) ||
+	want := device + ".liner:" + strconv.Itoa(int(h.netPort))
+	if strings.HasPrefix(remote, "exit.liner:") {
+		want = remote
+	}
+	if !ok || !validNetDeviceName(device) || name != want ||
 		!strings.HasPrefix(remote, ".liner:") && name != remote {
 		return &tunnelStatusError{status: http.StatusBadRequest}
 	}

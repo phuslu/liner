@@ -47,6 +47,27 @@ type netGroup struct {
 type netSnapshot struct {
 	byName map[string]netip.Addr
 	byAddr map[netip.Addr]*netDevice
+	routes []netRoute
+}
+
+type netRoute struct {
+	prefix  netip.Prefix
+	address netip.Addr // publish may replace the device pointer in byAddr.
+}
+
+func (snap *netSnapshot) lookupRoute(ip netip.Addr) (*netDevice, netip.Prefix) {
+	ip = ip.Unmap()
+	i, found := slices.BinarySearchFunc(snap.routes, ip, func(r netRoute, ip netip.Addr) int {
+		return r.prefix.Addr().Compare(ip)
+	})
+	if !found {
+		i--
+	}
+	if i < 0 || !snap.routes[i].prefix.Contains(ip) {
+		return nil, netip.Prefix{}
+	}
+	r := snap.routes[i]
+	return snap.byAddr[r.address], r.prefix
 }
 
 type netDevice struct {
@@ -58,8 +79,16 @@ type netDevice struct {
 	allowProxy  bool
 	ports       []uint16
 	allowNames  []string
+	routes      []netip.Prefix
+	exitNode    bool
+	exit        string
+	exitPort    uint16
 	generation  uint64
 	recent      *atomic.Pointer[netAuth]
+}
+
+func (d *netDevice) hasExit() bool {
+	return d.exitNode || len(d.routes) != 0
 }
 
 type netAdmin struct {
@@ -392,8 +421,9 @@ func openNetTable(path string) (*os.File, os.FileInfo, error) {
 }
 
 const (
-	netDeviceHeader = "username,password,group,address,allow_tunnel,allow_proxy,ports,allow_names"
-	netAdminHeader  = "username,password,allow_console"
+	netDeviceRequired = "username,password,group,address,allow_tunnel,allow_proxy,ports,allow_names"
+	netDeviceHeader   = netDeviceRequired + ",routes,exit_node,exit,exit_port"
+	netAdminHeader    = "username,password,allow_console"
 )
 
 func netCSVError(err error) error {
@@ -435,6 +465,42 @@ func parseNetPorts(s string) ([]uint16, error) {
 	return ports, nil
 }
 
+func parseNetRoutes(s string) ([]netip.Prefix, error) {
+	if s == "" {
+		return nil, nil
+	}
+	excluded := [...]netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+	var routes []netip.Prefix
+	for part := range strings.SplitSeq(s, "|") {
+		if len(routes) == 16 {
+			return nil, errors.New("too many routes")
+		}
+		p, err := netip.ParsePrefix(part)
+		if err != nil || p != p.Masked() {
+			return nil, errors.New("invalid route prefix")
+		}
+		if p.Addr().Is4In6() {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		if !p.Addr().Is4() {
+			return nil, errors.New("route must be IPv4")
+		}
+		for _, block := range excluded {
+			if p.Overlaps(block) {
+				return nil, errors.New("route overlaps reserved range")
+			}
+		}
+		routes = append(routes, p)
+	}
+	return routes, nil
+}
+
 func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, error) {
 	reader := csv.NewReader(r)
 	header, err := reader.Read()
@@ -442,20 +508,20 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 		return nil, errors.New("missing or invalid device header")
 	}
 	columns := make(map[string]int, len(header))
+	known := strings.Split(netDeviceHeader, ",")
 	for i, name := range header {
+		if !slices.Contains(known, name) {
+			return nil, errors.New("unknown device column")
+		}
 		if _, ok := columns[name]; ok {
 			return nil, errors.New("duplicate device column")
 		}
 		columns[name] = i
 	}
-	required := strings.Split(netDeviceHeader, ",")
-	for _, name := range required {
+	for name := range strings.SplitSeq(netDeviceRequired, ",") {
 		if _, ok := columns[name]; !ok {
 			return nil, fmt.Errorf("missing device column %s", name)
 		}
-	}
-	if len(columns) != len(required) {
-		return nil, errors.New("unknown device column")
 	}
 
 	snapshot := &netSnapshot{
@@ -465,7 +531,7 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 	for {
 		row, err := reader.Read()
 		if err == io.EOF {
-			return snapshot, nil
+			break
 		}
 		if err != nil {
 			return nil, netCSVError(err)
@@ -531,9 +597,60 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 		if allow != "" {
 			d.allowNames = strings.Split(allow, "|")
 		}
+		if i, ok := columns["routes"]; ok {
+			d.routes, err = parseNetRoutes(row[i])
+			if err != nil {
+				return nil, fmt.Errorf("line %d: routes: %w", line, err)
+			}
+			for _, p := range d.routes {
+				snapshot.routes = append(snapshot.routes, netRoute{p, addr})
+			}
+		}
+		if i, ok := columns["exit_node"]; ok {
+			if row[i] != "0" && row[i] != "1" {
+				return nil, fmt.Errorf("line %d: invalid exit_node", line)
+			}
+			d.exitNode = row[i] == "1"
+		}
+		if i, ok := columns["exit"]; ok {
+			d.exit = row[i]
+		}
+		if i, ok := columns["exit_port"]; ok && row[i] != "" {
+			port, err := strconv.ParseUint(row[i], 10, 16)
+			if err != nil || row[i][0] == '0' {
+				return nil, fmt.Errorf("line %d: invalid exit_port", line)
+			}
+			d.exitPort = uint16(port)
+		}
+		if d.hasExit() {
+			if !d.allowTunnel || len(d.ports) == 32 {
+				return nil, fmt.Errorf("line %d: exit requires an available service slot", line)
+			}
+			d.exitPort = cmp.Or(d.exitPort, 3128)
+		}
+		if slices.Contains(d.ports, d.exitPort) {
+			return nil, fmt.Errorf("line %d: exit_port conflicts with ports", line)
+		}
 		snapshot.byName[name] = addr
 		snapshot.byAddr[addr] = d
 	}
+	for _, d := range snapshot.byAddr {
+		if d.exit != "" {
+			dst := snapshot.byAddr[snapshot.byName[d.exit]]
+			if !d.allowProxy || dst == nil || !dst.exitNode {
+				return nil, errors.New("invalid device exit")
+			}
+		}
+	}
+	slices.SortFunc(snapshot.routes, func(a, b netRoute) int {
+		return a.prefix.Addr().Compare(b.prefix.Addr())
+	})
+	for i, r := range snapshot.routes {
+		if i > 0 && snapshot.routes[i-1].prefix.Overlaps(r.prefix) {
+			return nil, errors.New("overlapping device routes")
+		}
+	}
+	return snapshot, nil
 }
 
 func parseNetAdmins(r io.Reader) (map[string]netAdmin, error) {
@@ -587,6 +704,7 @@ type netState struct {
 	snapshot              atomic.Pointer[netSnapshot]
 	generation            atomic.Uint64
 	services              *xsync.Map[string, *netRegistration]
+	exits                 *xsync.Map[string, *netRegistration]
 
 	writeMu  sync.Mutex // Management writers take this before mu.
 	mu       sync.Mutex
@@ -667,6 +785,7 @@ func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, err
 		admins:    admins,
 		adminFile: ai,
 		services:  xsync.NewMap[string, *netRegistration](),
+		exits:     xsync.NewMap[string, *netRegistration](),
 		accounts:  make(map[string]*netAccount),
 		pending:   make(map[string]*netRegistration),
 		quic:      make(map[*quic.Conn]*netRegistration),
@@ -785,7 +904,9 @@ func (s *netState) publish(next *netSnapshot, info os.FileInfo) {
 			prev := old.byAddr[addr]
 			if prev != nil && prev.name == d.name && prev.group == d.group && prev.password == d.password &&
 				prev.allowTunnel == d.allowTunnel && prev.allowProxy == d.allowProxy &&
-				slices.Equal(prev.ports, d.ports) && slices.Equal(prev.allowNames, d.allowNames) {
+				slices.Equal(prev.ports, d.ports) && slices.Equal(prev.allowNames, d.allowNames) &&
+				slices.Equal(prev.routes, d.routes) && prev.exitNode == d.exitNode &&
+				prev.exit == d.exit && prev.exitPort == d.exitPort {
 				next.byAddr[addr] = prev
 				continue
 			}
@@ -813,6 +934,7 @@ func (s *netState) publish(next *netSnapshot, info os.FileInfo) {
 }
 
 type netRegistration struct {
+	exit       bool
 	md         *MemoryDialer
 	name       string
 	listen     netip.AddrPort
@@ -835,7 +957,13 @@ type netRegistration struct {
 }
 
 func (r *netRegistration) authorized(d *netDevice) bool {
-	return d != nil && d.name == r.name && d.address == r.listen.Addr() && d.allowTunnel && slices.Contains(d.ports, r.listen.Port())
+	if d == nil || d.name != r.name || d.address != r.listen.Addr() || !d.allowTunnel {
+		return false
+	}
+	if r.exit {
+		return d.hasExit() && d.exitPort == r.listen.Port()
+	}
+	return slices.Contains(d.ports, r.listen.Port())
 }
 
 func (s *netState) reserve(d *netDevice, port uint16, ip netip.Addr, qconn *quic.Conn) (*netRegistration, int) {
@@ -847,7 +975,10 @@ func (s *netState) reserve(d *netDevice, port uint16, ip netip.Addr, qconn *quic
 	if cur == nil || cur.generation != d.generation {
 		return nil, http.StatusUnauthorized
 	}
-	if !cur.allowTunnel || !slices.Contains(cur.ports, port) {
+	// netTunnelPort checked the wire name. The exit port is reserved for
+	// the lifetime of the device, even after all routes are withdrawn.
+	exit := port != 0 && port == cur.exitPort
+	if !cur.allowTunnel || exit && !cur.hasExit() || !exit && !slices.Contains(cur.ports, port) {
 		return nil, http.StatusForbidden
 	}
 	a := s.accounts[d.name]
@@ -874,6 +1005,7 @@ func (s *netState) reserve(d *netDevice, port uint16, ip netip.Addr, qconn *quic
 		}
 	}
 	r := &netRegistration{
+		exit:      exit,
 		name:      d.name,
 		listen:    listen,
 		remoteIP:  ip,
@@ -932,7 +1064,11 @@ func (s *netState) finishHandshake(r *netRegistration, ok bool) bool {
 	}
 	r.md.CreatedAt = time.Now().UnixNano()
 	a.online[key] = r
-	s.services.Store(key, r)
+	if r.exit {
+		s.exits.Store(r.name, r)
+	} else {
+		s.services.Store(key, r)
+	}
 	return true
 }
 
@@ -946,15 +1082,52 @@ func (r *netRegistration) Open(ctx context.Context) (net.Conn, error) {
 			break
 		}
 	}
-	conn, err := r.open(ctx)
+	var conn net.Conn
+	var err error
+	if r.exit {
+		// yamux observes ctx on the SYN queues, but not while taking
+		// streamLock. A late result still belongs to the opener.
+		type result struct {
+			conn net.Conn
+			err  error
+		}
+		opened := make(chan result)
+		go func() {
+			c, err := r.open(ctx)
+			select {
+			case opened <- result{c, err}:
+			case <-ctx.Done():
+				if c != nil {
+					abortNetConn(c)
+				}
+			}
+		}()
+		select {
+		case res := <-opened:
+			conn, err = res.conn, res.err
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	} else {
+		conn, err = r.open(ctx)
+	}
 	if err != nil {
 		r.release()
 		return nil, err
 	}
-	if _, ok := conn.(interface{ CloseWrite() error }); ok {
-		return &netHalfStream{netStream{Conn: conn, r: r}}, nil
+	c := &netHalfStream{netStream{Conn: conn, r: r, handedOff: !r.exit}}
+	if _, raw := conn.(*netQuicStreamConn); r.exit && !raw {
+		if deadline, ok := ctx.Deadline(); ok {
+			if err := conn.SetWriteDeadline(deadline); err != nil {
+				c.abort()
+				return nil, err
+			}
+		}
 	}
-	return &netStream{Conn: conn, r: r}, nil
+	if _, ok := conn.(interface{ CloseWrite() error }); ok {
+		return c, nil
+	}
+	return &c.netStream, nil
 }
 
 func (r *netRegistration) release() {
@@ -965,22 +1138,146 @@ func (r *netRegistration) release() {
 
 type netStream struct {
 	net.Conn
-	r    *netRegistration
-	once sync.Once
+	r         *netRegistration
+	state     atomic.Uint32
+	handedOff bool
 }
 
-func (c *netStream) Close() (err error) {
-	c.once.Do(func() {
-		err = c.Conn.Close()
-		c.r.release()
-	})
-	return
+const (
+	netStreamActive = iota
+	netStreamClosed
+	netStreamAborted
+)
+
+func (c *netStream) Read(b []byte) (int, error) {
+	if c.handedOff {
+		return c.Conn.Read(b)
+	}
+	// HTTPDialer has exhausted its response buffer without a header terminator.
+	if len(b) == 0 {
+		return 0, io.ErrShortBuffer
+	}
+	n, err := c.Conn.Read(b)
+	// QUIC can deliver FIN with the CONNECT response. HTTPDialer checks
+	// errors before consuming bytes, so let it parse the final data first.
+	if n > 0 && err == io.EOF {
+		err = nil
+	}
+	return n, err
+}
+
+func (c *netStream) Close() error {
+	if !c.handedOff {
+		c.abort()
+		return nil
+	}
+	if !c.state.CompareAndSwap(netStreamActive, netStreamClosed) {
+		return nil
+	}
+	c.r.release()
+	return c.Conn.Close()
+}
+
+func (c *netStream) abort() {
+	if !c.state.CompareAndSwap(netStreamActive, netStreamAborted) {
+		return
+	}
+	c.r.release()
+	abortNetConn(c.Conn)
+}
+
+func abortNetConn(conn net.Conn) {
+	if c, ok := conn.(*netQuicStreamConn); ok {
+		c.stream.CancelWrite(0)
+		c.stream.CancelRead(0)
+		return
+	}
+	// yamux queues FIN without a deadline, even on an expired stream.
+	_ = conn.SetDeadline(time.Now().Add(-time.Second))
+	go conn.Close()
 }
 
 type netHalfStream struct{ netStream }
 
 func (c *netHalfStream) CloseWrite() error {
 	return c.Conn.(interface{ CloseWrite() error }).CloseWrite()
+}
+
+type netExitDialer func(context.Context, string, string) (net.Conn, error)
+
+func (f netExitDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return f(ctx, network, address)
+}
+
+type netExitContext struct{ context.Context }
+
+func (ctx netExitContext) Value(key any) any {
+	// Only the authorized registration may carry this CONNECT.
+	switch key {
+	case DialerMemoryDialersContextKey, DialerHTTPHeaderContextKey:
+		return nil
+	}
+	return ctx.Context.Value(key)
+}
+
+func (r *netRegistration) dialExit(ctx context.Context, target string) (net.Conn, error) {
+	if !r.exit {
+		return nil, net.ErrClosed
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	host, port, err := net.SplitHostPort(r.md.Address)
+	if err != nil {
+		return nil, err
+	}
+	var stream *netStream
+	var stop func() bool
+	aborted := make(chan struct{})
+	d := HTTPDialer{Host: host, Port: port}
+	d.Dialer = netExitDialer(func(ctx context.Context, _, address string) (net.Conn, error) {
+		if address != r.md.Address {
+			return nil, net.InvalidAddrError(address)
+		}
+		conn, err := r.Open(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if half, ok := conn.(*netHalfStream); ok {
+			stream = &half.netStream
+		} else {
+			stream = conn.(*netStream)
+		}
+		stop = context.AfterFunc(ctx, func() {
+			stream.abort()
+			close(aborted)
+		})
+		return conn, nil
+	})
+	conn, err := d.DialContext(netExitContext{ctx}, "tcp", target)
+	if stop == nil {
+		return nil, err
+	}
+	if !stop() {
+		<-aborted
+		return nil, ctx.Err()
+	}
+	// HTTPDialer may return ConnWithData. Keep its buffered bytes intact.
+	if err == nil && ctx.Err() == nil {
+		err = stream.SetWriteDeadline(time.Time{})
+	}
+	// The timer callback may still be waiting to run at the deadline.
+	if deadline, _ := ctx.Deadline(); err == nil && !time.Now().Before(deadline) {
+		err = context.DeadlineExceeded
+	}
+	if err = cmp.Or(ctx.Err(), err); err != nil {
+		stream.abort()
+		return nil, err
+	}
+	if q, ok := stream.Conn.(*netQuicStreamConn); ok {
+		q.setup = false
+	}
+	stream.handedOff = true
+	return conn, nil
 }
 
 // The registration handler owns the session until Close returns. Detaching
@@ -995,7 +1292,11 @@ func (s *netState) detachLocked(r *netRegistration, drain bool) {
 		close(r.idle)
 	}
 	delete(a.online, key)
-	s.services.Delete(key)
+	if r.exit {
+		s.exits.Delete(r.name)
+	} else {
+		s.services.Delete(key)
+	}
 	s.occupied[r.listen.Addr()]++
 	r.since = time.Now()
 	if drain {
@@ -1136,7 +1437,11 @@ func netTunnelPort(path string, d *netDevice) (uint16, int) {
 	if err != nil {
 		return 0, http.StatusBadRequest
 	}
-	if host != ".liner" && host != d.name+".liner" || !slices.Contains(d.ports, uint16(n)) {
+	if host == "exit.liner" {
+		if uint16(n) != d.exitPort || !d.hasExit() {
+			return 0, http.StatusForbidden
+		}
+	} else if host != ".liner" && host != d.name+".liner" || !slices.Contains(d.ports, uint16(n)) {
 		return 0, http.StatusForbidden
 	}
 	return uint16(n), 0
@@ -1181,6 +1486,9 @@ func (h *NetTunnelHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) 
 	}
 
 	name := d.name + ".liner:" + strconv.Itoa(int(port))
+	if r.exit {
+		name = "exit.liner:" + strconv.Itoa(int(port))
+	}
 	peerDone, err := h.handshake(rw, req, ri, r, name)
 	if !h.State.finishHandshake(r, err == nil) {
 		log.Warn().Xid("trace_id", ri.TraceID).NetIPAddr("remote_ip", ip).Str("device", d.name).Str("listen", r.md.Address).Msg("net tunnel handshake failed or authorization changed")
@@ -1289,6 +1597,15 @@ func (s netQuicMemorySession) Open(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	c := &netQuicStreamConn{stream: stream, conn: s.conn, idle: s.idle}
+	if _, exit := ctx.(netExitContext); exit {
+		c.setup = true
+		if err := s.writeOpenFrame(ctx, c); err != nil {
+			abortNetConn(c)
+			return nil, err
+		}
+		return c, nil
+	}
 	if s.idle > 0 {
 		_ = stream.SetWriteDeadline(time.Now().Add(s.idle))
 	}
@@ -1297,11 +1614,19 @@ func (s netQuicMemorySession) Open(ctx context.Context) (net.Conn, error) {
 		_ = stream.Close()
 		return nil, err
 	}
-	return &netQuicStreamConn{
-		stream: stream,
-		conn:   s.conn,
-		idle:   s.idle,
-	}, nil
+	return c, nil
+}
+
+func (s netQuicMemorySession) writeOpenFrame(ctx context.Context, conn net.Conn) error {
+	deadline, _ := ctx.Deadline()
+	if idle := time.Now().Add(s.idle); s.idle > 0 && (deadline.IsZero() || idle.Before(deadline)) {
+		deadline = idle
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	_, err := conn.Write(s2b(HTTP3TunnelOpenFrame))
+	return err
 }
 
 func (s netQuicMemorySession) Close() error {
@@ -1312,6 +1637,7 @@ type netQuicStreamConn struct {
 	stream *quic.Stream
 	conn   *quic.Conn
 	idle   time.Duration
+	setup  bool // Don't extend the CONNECT deadline on first I/O.
 
 	// internal absolute timestamp
 	deadline atomic.Int64
@@ -1328,7 +1654,7 @@ func (c *netQuicStreamConn) Write(b []byte) (int, error) {
 }
 
 func (c *netQuicStreamConn) touch() {
-	if c.idle <= 0 {
+	if c.setup || c.idle <= 0 {
 		return
 	}
 	now := time.Now()
@@ -1377,33 +1703,80 @@ type NetForwardHandler struct {
 
 func (h *NetForwardHandler) Load(context.Context) error { return nil }
 
-func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netRegistration, string) {
+type netExitTarget struct {
+	device string
+	target string
+	route  netip.Prefix
+}
+
+func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netRegistration, netExitTarget, string) {
 	var dst *netDevice
+	var exit netExitTarget
 	var buf [21]byte
 	var key string
-	if strings.HasPrefix(host, "240.") && strings.Count(host, ".") == 3 {
-		ap, err := netip.ParseAddrPort(host)
-		if err != nil || ap.Port() == 0 {
-			return nil, "invalid address"
-		}
-		// The address index contains only validated group host addresses.
-		dst = snap.byAddr[ap.Addr()]
-		if dst == nil {
-			return nil, "unknown address"
-		}
-		key = string(ap.AppendTo(buf[:0]))
-	} else {
-		normalized, ok := normalizeNetName(host)
-		if !ok {
-			return nil, "invalid target"
-		}
+	if normalized, ok := normalizeNetName(host); ok {
 		name, port, _ := strings.Cut(normalized, ".liner:")
 		dst = snap.byAddr[snap.byName[name]]
 		if dst == nil {
-			return nil, "unknown name"
+			return nil, exit, "unknown name"
 		}
 		b := dst.address.AppendTo(buf[:0])
 		key = string(append(append(b, ':'), port...))
+	} else if ap, err := netip.ParseAddrPort(host); err == nil {
+		if ap.Port() == 0 || ap.Addr().Zone() != "" {
+			return nil, exit, "invalid address"
+		}
+		ip := ap.Addr().Unmap()
+		if IsMemoryAddress(ip) {
+			// Mesh services require an IPv4 authority, as in Phase 0.
+			if !ap.Addr().Is4() {
+				return nil, exit, "invalid address"
+			}
+			dst = snap.byAddr[ip]
+			if dst == nil {
+				return nil, exit, "unknown address"
+			}
+			key = string(ap.AppendTo(buf[:0]))
+		} else {
+			dst, exit.route = snap.lookupRoute(ip)
+			if dst == nil && !isPublicIP(ip) {
+				return nil, exit, "non-public address"
+			}
+			exit.target = netip.AddrPortFrom(ip, ap.Port()).String()
+		}
+	} else {
+		// The HTTP dialer writes the authority directly into its CONNECT line.
+		name, port, err := net.SplitHostPort(host)
+		n, parseErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || parseErr != nil || n == 0 || host[0] == '[' || len(name) > 254 || utf8.RuneCountInString(name) != len(name) {
+			return nil, exit, "invalid target"
+		}
+		domain := strings.ToLower(strings.TrimSuffix(name, "."))
+		if len(domain) > 253 || strings.HasSuffix(domain, ".liner") || domain == "liner" {
+			return nil, exit, "invalid target"
+		}
+		numeric := true
+		for label := range strings.SplitSeq(domain, ".") {
+			if !validNetLabel(label) {
+				return nil, exit, "invalid target"
+			}
+			if strings.Trim(label, "0123456789") != "" {
+				numeric = false
+			}
+		}
+		if numeric {
+			return nil, exit, "invalid address"
+		}
+		exit.target = host
+	}
+	if exit.target != "" {
+		if dst == nil {
+			dst = snap.byAddr[snap.byName[src.exit]]
+			if dst == nil || !dst.exitNode {
+				return nil, exit, "no exit selected"
+			}
+		}
+		exit.device = dst.name
 	}
 	for _, allow := range src.allowNames {
 		if group, ok := strings.CutPrefix(allow, "@"); ok {
@@ -1416,19 +1789,25 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 		} else if allow != "*" && allow != dst.name {
 			continue
 		}
-		r, _ := s.services.Load(key)
-		if r == nil || r.name != dst.name || r.generation.Load() != dst.generation {
-			return nil, "offline"
+		var r *netRegistration
+		if exit.device != "" {
+			r, _ = s.exits.Load(dst.name)
+		} else {
+			r, _ = s.services.Load(key)
 		}
-		return r, ""
+		if r == nil || r.name != dst.name || r.generation.Load() != dst.generation {
+			return nil, exit, "offline"
+		}
+		return r, exit, ""
 	}
-	return nil, "outside allow_names"
+	return nil, exit, "outside allow_names"
 }
 
 func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	ri := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo)
 	ip := ri.RemoteAddr.Addr()
 	var reason, username string
+	var exit netExitTarget
 	var receive, transmit int64
 	defer func() {
 		if reason != "" {
@@ -1437,11 +1816,20 @@ func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 				Str("reason", reason).Msg("net forward failed")
 		}
 		if h.Config.Forward.Log {
-			h.DataLogger.Log().Str("logger", "forward").Xid("trace_id", ri.TraceID).
+			event := h.DataLogger.Log().Str("logger", "forward").Xid("trace_id", ri.TraceID).
 				NetIPAddrPort("server_addr", ri.ServerAddr).Str("server_name", ri.TLSServerName).
 				NetIPAddr("remote_ip", ip).Str("username", username).
 				Str("http_proto", req.Proto).Str("http_method", req.Method).Str("http_host", req.Host).
-				Int64("receive_bytes", receive).Int64("transmit_bytes", transmit).Str("reason", reason).Msg("")
+				Int64("receive_bytes", receive).Int64("transmit_bytes", transmit).Str("reason", reason)
+			if exit.device != "" {
+				event.Str("exit_device", exit.device).Str("target", exit.target)
+				if exit.route.IsValid() {
+					event.Str("route", exit.route.String())
+				} else {
+					event.Bool("exit_node", true)
+				}
+			}
+			event.Msg("")
 		}
 	}()
 	if req.TLS == nil || !req.TLS.HandshakeComplete {
@@ -1469,12 +1857,18 @@ func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 		RejectRequest(rw, req)
 		return
 	}
-	r, reason := h.State.target(snap, src, req.Host)
+	r, exit, reason := h.State.target(snap, src, req.Host)
 	if r == nil {
 		rw.WriteHeader(http.StatusNotFound)
 		return
 	}
-	conn, err := r.md.DialContext(req.Context(), "tcp", r.md.Address)
+	var conn net.Conn
+	var err error
+	if r.exit {
+		conn, err = r.dialExit(req.Context(), exit.target)
+	} else {
+		conn, err = r.md.DialContext(req.Context(), "tcp", r.md.Address)
+	}
 	if err != nil {
 		reason = "open stream failed"
 		rw.WriteHeader(http.StatusBadGateway)

@@ -860,6 +860,22 @@ func (h *HTTPWebConsoleHandler) save(rows map[netip.Addr]*netDevice, rename func
 	if err := verify(); err != nil {
 		return err
 	}
+	// Cascade by name so moving an exit to a different address keeps its users.
+	prev := s.snapshot.Load()
+	removed := make(map[string]bool)
+	for _, d := range prev.byAddr {
+		if d.exitNode {
+			removed[d.name] = true
+		}
+	}
+	for _, d := range rows {
+		if d.exitNode {
+			delete(removed, d.name)
+		}
+		if old := prev.byAddr[prev.byName[d.name]]; old != nil && old.exitPort != 0 && old.exitPort != d.exitPort {
+			return errors.New("cannot change exit_port")
+		}
+	}
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
 	w.Write(strings.Split(netDeviceHeader, ","))
@@ -875,9 +891,22 @@ func (h *HTTPWebConsoleHandler) save(rows map[netip.Addr]*netDevice, rename func
 		for i, p := range d.ports {
 			ports[i] = strconv.Itoa(int(p))
 		}
+		routes := make([]string, len(d.routes))
+		for i, p := range d.routes {
+			routes[i] = p.String()
+		}
+		exit := d.exit
+		if removed[exit] {
+			exit = ""
+		}
+		var exitPort string
+		if d.exitPort != 0 {
+			exitPort = strconv.Itoa(int(d.exitPort))
+		}
 		w.Write([]string{
 			d.name, fmt.Sprintf("0x%x", d.password), d.group, addr.String(),
 			flag(d.allowTunnel), flag(d.allowProxy), strings.Join(ports, "|"), strings.Join(d.allowNames, "|"),
+			strings.Join(routes, "|"), flag(d.exitNode), exit, exitPort,
 		})
 	}
 	w.Flush()
@@ -988,6 +1017,9 @@ func (h *HTTPWebConsoleHandler) view(action string) any {
 		snap := s.snapshot.Load()
 		for _, a := range s.accounts {
 			for _, r := range a.online {
+				if r.exit {
+					continue
+				}
 				out.Items = append(out.Items, consoleService{
 					Name: r.name + ".liner:" + strconv.Itoa(int(r.listen.Port())), Address: r.md.Address, Group: snap.byAddr[r.listen.Addr()].group,
 					Since: time.Unix(0, r.md.CreatedAt).UTC(), Streams: r.streams.Load() & math.MaxInt64,

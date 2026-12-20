@@ -207,6 +207,12 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   These lookups use the calling handler's policy and skip mesh `allow_names`.
   Keep both legacy tunnel handlers on the raw table for registration and
   collision checks. Existing pooled connections can outlive exposure changes.
+- Keep exit registrations out of the service table. An approved route owns
+  its entire prefix even while offline. Never retry a failed route through
+  a selected full exit. Check the exit device against `allow_names` in both cases.
+- Exit setup has one ten-second budget through the CONNECT response. Abort
+  and normal close must release the stream exactly once. Never close a QUIC
+  send stream after CancelWrite. Sending a yamux FIN can block indefinitely.
 - Management writers take `writeMu` before the registration lock `mu`. Change
   drain and forced-close counters only under `mu`. Never nest the console
   rate limiter's `limitMu` with either lock.
