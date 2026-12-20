@@ -10,6 +10,9 @@ global:
   dns_server: https://8.8.8.8/dns-query
   set_process_name: /lib/systemd/systemd-timesyncd
 dialer:
+  # Full exit nodes use this for TCP targets outside approved subnets.
+  # A single non-public DNS answer rejects the entire dial.
+  # exitlocal: local://?public_only=true
   wireguard: local://wg0
   torsocks: socks5h://127.0.0.1:9050
   proxy1: https://user:passwd@proxy1.example.org:443/?user_agent=liner-1984
@@ -193,6 +196,9 @@ https:
           enabled: true
           tiny_auth: auth.example.org
           admin_table: admins.csv
+          # Optional device columns are routes (IPv4 CIDRs separated by |),
+          # exit_node (0 or 1), exit (device name) and exit_port (default 3128).
+          # An exit registers exit.liner:<exit_port> separately from services.
           device_table: devices.csv
           default_allow: '*'
           subnet: 240.128.0.0/16
