@@ -183,7 +183,15 @@ func (h *TunnelHandler) h3dail(ctx context.Context, u *url.URL) (*quic.Conn, err
 		err  error
 	}
 
-	hostport := net.JoinHostPort(cmp.Or(u.Query().Get("resolve"), u.Hostname()), cmp.Or(u.Port(), "443"))
+	host := cmp.Or(u.Query().Get("resolve"), u.Hostname())
+	if h.netPort != 0 && h.meshPin != nil {
+		var err error
+		host, err = h.meshPin.host()
+		if err != nil {
+			return nil, err
+		}
+	}
+	hostport := net.JoinHostPort(host, cmp.Or(u.Port(), "443"))
 	connc := make(chan *connerr, concurrency)
 	conns := make([]*connerr, 0, concurrency)
 	for range concurrency {

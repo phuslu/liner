@@ -42,6 +42,7 @@ type HTTPDialer struct {
 	Logger      *slog.Logger
 	DnsResolver *DnsResolver
 
+	meshPin   *tunMeshPin
 	mu        sync.Mutex
 	tlsConfig *chrometls.Config
 	tlsDialer chrometls.Dialer
@@ -91,10 +92,21 @@ func (d *HTTPDialer) DialContext(ctx context.Context, network, addr string) (net
 		return nil, errors.ErrUnsupported
 	}
 
-	hostport := net.JoinHostPort(cmp.Or(d.Resolve, d.Host), cmp.Or(d.Port, map[bool]string{false: "80", true: "443"}[d.TLS]))
+	port := cmp.Or(d.Port, map[bool]string{false: "80", true: "443"}[d.TLS])
+	hostport := net.JoinHostPort(cmp.Or(d.Resolve, d.Host), port)
 
 	dialer := d.Dialer
-	if md := MemoryDialerOf(ctx, network, hostport); md != nil {
+	md := MemoryDialerOf(ctx, network, hostport)
+	if d.meshPin != nil {
+		host, err := d.meshPin.host()
+		if err != nil {
+			return nil, fmt.Errorf("httpdialer: %w", err)
+		}
+		if md == nil {
+			hostport = net.JoinHostPort(host, port)
+		}
+	}
+	if md != nil {
 		if d.Logger != nil {
 			d.Logger.Info("http dialer switch to memory dialer", "memory_dialer_address", md.Address)
 		}

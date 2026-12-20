@@ -575,6 +575,25 @@ func main() {
 		dialers["local"] = dialer
 	}
 
+	var meshPin *tunMeshPin
+	for _, tc := range config.Tun {
+		if !tc.Mesh || tc.Enabled != nil && !*tc.Enabled {
+			continue
+		}
+		if meshPin != nil {
+			log.Fatal().Msg("only one mesh tun can own the net dialer")
+		}
+		meshPin = new(tunMeshPin)
+		switch d := dialers["net"].(type) {
+		case *HTTPDialer:
+			d.meshPin = meshPin
+		case *HTTP3Dialer:
+			d.meshPin = meshPin
+		default:
+			log.Fatal().Msg("invalid tun mesh net dialer")
+		}
+	}
+
 	// see http.DefaultTransport
 	transport := &http.Transport{
 		DialContext: dialer.DialContext,
@@ -1306,6 +1325,9 @@ func main() {
 			LocalDialer:     dialer,
 			Dialers:         config.Dialer,
 		}
+		if tunnel.Dialer == "net" {
+			h.meshPin = meshPin
+		}
 		if tunnel.Resolver != "" {
 			h.DnsResolver = must(dnsResolverPool.Get(tunnel.Resolver, 600*time.Second))
 		}
@@ -1471,6 +1493,7 @@ func main() {
 		}
 
 		if tunConfig.Mesh {
+			h.meshPin = meshPin
 			if err = h.setupMeshSelf(config.Dialer["net"], config.Tunnel); err != nil {
 				log.Fatal().Err(err).Msg("tun mesh entry setup error")
 			}

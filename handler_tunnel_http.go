@@ -38,41 +38,48 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 	}
 
 	host, port, ech := u.Hostname(), u.Port(), []byte{}
-	if u.Query().Get("ech") == "true" {
-		https, err := h.DnsResolver.Client.LookupHTTPS(ctx, host)
-		if h.netPort != 0 && err != nil {
-			return nil, h.netSetupError("lookup HTTPS", host, err)
-		}
-		log.Debug().Str("dns_server", h.DnsResolver.Client.Addr).Interface("https", https).AnErr("error", err).Msg("lookup https records")
-		if len(https) == 0 && err == nil {
-			err = fmt.Errorf("lookup https %v error: emtpy record", host)
-		}
+	if h.netPort != 0 && h.meshPin != nil {
+		host, err = h.meshPin.host()
 		if err != nil {
-			if h.netPort != 0 {
-				return nil, err
-			}
-			log.Error().Err(err).Str("tunnel_host", host).Str("tunnel_url", redactURL(dialerURL)).Msg("lookup https error")
 			return nil, err
 		}
-		if len(https[0].ECH) > 0 {
-			ech = https[0].ECH
+	} else {
+		if u.Query().Get("ech") == "true" {
+			https, err := h.DnsResolver.Client.LookupHTTPS(ctx, host)
+			if h.netPort != 0 && err != nil {
+				return nil, h.netSetupError("lookup HTTPS", host, err)
+			}
+			log.Debug().Str("dns_server", h.DnsResolver.Client.Addr).Interface("https", https).AnErr("error", err).Msg("lookup https records")
+			if len(https) == 0 && err == nil {
+				err = fmt.Errorf("lookup https %v error: emtpy record", host)
+			}
+			if err != nil {
+				if h.netPort != 0 {
+					return nil, err
+				}
+				log.Error().Err(err).Str("tunnel_host", host).Str("tunnel_url", redactURL(dialerURL)).Msg("lookup https error")
+				return nil, err
+			}
+			if len(https[0].ECH) > 0 {
+				ech = https[0].ECH
+			}
+			switch {
+			case len(https[0].IPv4Hint) > 0:
+				host = https[0].IPv4Hint[0].String()
+			case len(https[0].IPv6Hint) > 0:
+				host = https[0].IPv6Hint[0].String()
+			}
 		}
-		switch {
-		case len(https[0].IPv4Hint) > 0:
-			host = https[0].IPv4Hint[0].String()
-		case len(https[0].IPv6Hint) > 0:
-			host = https[0].IPv6Hint[0].String()
+		if resolve := u.Query().Get("resolve"); resolve != "" {
+			host = resolve
 		}
-	}
-	if resolve := u.Query().Get("resolve"); resolve != "" {
-		host = resolve
-	}
-	if _, err := netip.ParseAddr(host); err != nil {
-		ips, err := h.DnsResolver.LookupNetIP(ctx, "ip", host)
-		if err != nil {
-			return nil, h.netSetupError("lookup", u.Host, err)
+		if _, err := netip.ParseAddr(host); err != nil {
+			ips, err := h.DnsResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, h.netSetupError("lookup", u.Host, err)
+			}
+			host = ips[0].String()
 		}
-		host = ips[0].String()
 	}
 	if port == "" {
 		switch u.Scheme {
