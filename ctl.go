@@ -41,11 +41,11 @@ type ctlCommand struct {
 
 var ctlCommands = []ctlCommand{
 	{"join", "Join a network or refresh a generated configuration.",
-		"<url> <file.yaml> --role ROLE [--port P[,P]] [--route CIDR[,...]] [--exit] [--exit-port P] [--name NAME] [--address IP] [--transport http3|https] [--key-file PATH|-]\n  liner ctl join --refresh <url> <file.yaml> [--transport http3|https]",
-		"role port route exit exit-port name address transport key-file refresh", "join https://net.example.com nas.yaml --role service --port 22 --key-file nas.key\n  liner ctl join https://net.example.com gw.yaml --role service --route 192.168.1.0/24 --exit --exit-port 3129\n  liner ctl join --refresh https://net.example.com nas.yaml --transport https", 2},
+		"<url> <file.yaml> --role ROLE [--port P[,P]] [--route CIDR[,...]] [--exit] [--exit-port P] [--name NAME] [--address IP] [--transport http3|https] [--key-file PATH|-]\n  liner ctl join --refresh <url> <file.yaml> [--role ROLE] [--port P[,P]|''] [--route CIDR[,...]|''] [--exit[=false]] [--exit-port P] [--transport http3|https]",
+		"role port route exit exit-port name address transport key-file refresh", "join https://net.example.com nas.yaml --role service --port 22 --key-file nas.key\n  liner ctl join https://net.example.com gw.yaml --role service --route 192.168.1.0/24 --exit --exit-port 3129\n  liner ctl join --refresh https://net.example.com nas.yaml --transport https\n  liner ctl join --refresh https://net.example.com nas.yaml --port 22,8080", 2},
 	{"list devices", "List devices and their current grants.", "[--group GROUP]", "group", "list devices --group home", 0},
 	{"list services", "List online services.", "[--group GROUP]", "group", "list services", 0},
-	{"list pending", "List pending requests. Groups are assigned at approval, so --group does not filter this list.", "[--group GROUP]", "group", "list pending", 0},
+	{"list pending", "List pending joins and changes with current grants. --group does not filter this list.", "[--group GROUP]", "group", "list pending", 0},
 	{"list groups", "List network subnets, utilization and address conflicts.", "[--group GROUP]", "group", "list groups", 0},
 	{"list routes", "List approved routes and full exits, including offline devices.", "", "", "list routes", 0},
 	{"list keys", "List public join key IDs, bindings, expiration and usage.", "", "", "list keys", 0},
@@ -120,7 +120,7 @@ func (c *ctlRun) help(topic string) {
 	purpose := "Manage a Liner network and join devices."
 	descriptions := map[string]string{
 		"role":      "service, access or service,access",
-		"port":      "up to 32 comma-separated ports (1-65535), 31 with an exit. Use '' to clear on approve or set",
+		"port":      "up to 32 comma-separated ports (1-65535), 31 with an exit. Use '' to clear on refresh, approve or set",
 		"route":     "up to 16 comma-separated, non-overlapping IPv4 networks. Only narrow on approve or set, use '' to clear",
 		"exit":      "offer a full exit on join, approve or decline it with --exit or --exit=false on approve, select DEVICE or none on set",
 		"exit-port": "fixed port for --route or --exit (default 3128), distinct from service ports",
@@ -129,7 +129,7 @@ func (c *ctlRun) help(topic string) {
 		"group":     "network group name",
 		"address":   "device IPv4 address (or auto with set)",
 		"transport": "http3 (default) or https for the local dialer",
-		"refresh":   "rewrite the main file from current grants, preserving local declarations",
+		"refresh":   "read current grants and rewrite the main file. Capability flags submit changes and expansions require approval",
 		"allow":     "separate names or @groups with '|' or ','. Use '*' for all, '' for none",
 		"yes":       "required for deny, revoke, key revoke and set with --port, --route, --exit-node=false or --allow '*'",
 		"out":       "new private credential file",
@@ -138,8 +138,12 @@ func (c *ctlRun) help(topic string) {
 	}
 	switch topic {
 	case "join", "key create":
-		descriptions["role"] += ". Service requires --port, --route or --exit"
+		descriptions["role"] += ". A new service declaration requires --port, --route or --exit"
 		descriptions["exit"] = "offer this service device as a full exit"
+		if topic == "join" {
+			descriptions["exit"] += ". Use --exit=false to withdraw on refresh"
+			descriptions["refresh"] += ". Without a declaration, supply --role and all desired capabilities to request a change"
+		}
 	case "approve":
 		descriptions["exit"] = "approve a requested full exit, or decline it with --exit=false"
 	case "set":
@@ -218,7 +222,7 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 		}
 		if b, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && b.IsBoolFlag() {
 			switch {
-			case key == "exit-node" || key == "exit" && c.cmd == "approve" && eq:
+			case key == "exit-node" || key == "exit" && (c.cmd == "approve" || c.cmd == "join") && eq:
 				if v != "false" {
 					return c.usage("expected --" + key + "=false")
 				}
@@ -334,14 +338,13 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 		return c.adminToken()
 	}
 	if f["refresh"] != "" {
-		if _, ok := f["key-file"]; ok {
-			return c.usage("--refresh does not accept --key-file")
-		}
-		for _, k := range []string{"role", "name", "address", "port", "route", "exit", "exit-port"} {
+		for _, k := range []string{"key-file", "name", "address"} {
 			if _, ok := f[k]; ok {
-				return &ctlError{2, "invalid", "--refresh does not accept declarations", "收缩请管理员执行 `set --port`、`set --route` 或 `set --exit-node=false`，扩大请管理员吊销后重新加入"}
+				return c.usage("--refresh does not accept --" + k)
 			}
 		}
+	} else if c.cmd == "join" && f["exit"] == "false" {
+		return c.usage("--exit=false requires --refresh")
 	}
 	return c.remote()
 }
@@ -388,7 +391,8 @@ func (c *ctlRun) remote() *ctlError {
 	}
 	defer c.client.CloseIdleConnections()
 	roles := strings.Split(f["role"], ",")
-	if (c.cmd == "approve" || c.cmd == "key create" || c.cmd == "join" && f["refresh"] == "") && !validConsoleRoles(roles) {
+	_, hasRole := f["role"]
+	if (c.cmd == "approve" || c.cmd == "key create" || c.cmd == "join" && (f["refresh"] == "" || hasRole)) && !validConsoleRoles(roles) {
 		return c.usage("expected --role service, access or service,access")
 	}
 	ports, ok := ctlPorts(f["port"])
@@ -828,9 +832,13 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 		}
 		c.print(exits.Items, table.String())
 	case "pending":
-		table.WriteString("ID\tHOST\tNAME\tADDRESS\tROLES\tPORTS\tCODE\tFROM\tSUBMITTED\tROUTES\tEXIT_NODE\tEXIT_PORT\n")
+		table.WriteString("ID\tTYPE\tHOST\tNAME\tADDRESS\tROLES\tPORTS\tCODE\tFROM\tSUBMITTED\tROUTES\tEXIT_NODE\tEXIT_PORT\tCURRENT\n")
 		for _, j := range pending.Items {
-			fmt.Fprintf(&table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%t\t%d\n", j.ID, j.Host, j.Name, j.Address, strings.Join(j.Roles, ","), ctlPortString(j.Ports), j.Code, j.RemoteIP, j.Submitted.Format(time.RFC3339), strings.Join(j.Routes, ","), j.ExitNode, j.ExitPort)
+			var current string
+			if g := j.Current; g != nil {
+				current = fmt.Sprintf("group=%s roles=%s ports=%s allow=%s routes=%s exit_node=%t exit_port=%d exit=%s", g.Group, strings.Join(g.Roles, ","), ctlPortString(g.Ports), g.Allow, strings.Join(g.Routes, ","), g.ExitNode, g.ExitPort, g.Exit)
+			}
+			fmt.Fprintf(&table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%t\t%d\t%s\n", j.ID, j.Type, j.Host, j.Name, j.Address, strings.Join(j.Roles, ","), ctlPortString(j.Ports), j.Code, j.RemoteIP, j.Submitted.Format(time.RFC3339), strings.Join(j.Routes, ","), j.ExitNode, j.ExitPort, current)
 		}
 		c.print(pending.Items, table.String())
 	case "deny", "revoke":
@@ -997,8 +1005,7 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 		if v := values["transport"]; v != "" && v != "http3" && v != "https" {
 			return c.usage("invalid join declaration")
 		}
-		decl.transport = cmp.Or(f["transport"], values["transport"], u.Scheme)
-		decl.roles = nil
+		decl = ctlDeclaration{transport: cmp.Or(f["transport"], values["transport"], u.Scheme)}
 		if values["role"] != "" {
 			decl.roles = strings.Split(values["role"], ",")
 		}
@@ -1034,10 +1041,37 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 			return e
 		}
 		result = reply.Result
-		if result.ConsoleGrant == nil || result.Name != name {
+		if result.Status != "approved" || result.ConsoleGrant == nil || result.Name != name {
 			return ctlBadResponse()
 		}
-		if !declared {
+		_, role := f["role"]
+		_, port := f["port"]
+		_, route := f["route"]
+		_, exitPort := f["exit-port"]
+		if role || port || route || f["exit"] != "" || exitPort {
+			if !declared && (!role || slices.Contains(roles, "service") && len(ports) == 0 && len(routes) == 0 && f["exit"] != "true") {
+				return c.usage("without a declaration supply --role and for service at least one of --port, --route or --exit")
+			}
+			if role {
+				decl.roles = roles
+				if !slices.Contains(roles, "service") {
+					decl.ports, decl.routes, decl.exitNode = []uint16{}, nil, false
+				}
+			}
+			if port {
+				decl.ports = ports
+			}
+			if route {
+				decl.routes = routes
+			}
+			if f["exit"] != "" {
+				decl.exitNode = f["exit"] == "true"
+			}
+			result, e = c.change(&decl, result.ConsoleGrant, token)
+			if e != nil {
+				return e
+			}
+		} else if !declared {
 			decl.roles = result.Roles
 			decl.ports = result.Ports
 			decl.routes = result.Routes
@@ -1085,7 +1119,7 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 			Routes: routes, ExitNode: decl.exitNode, ExitPort: decl.exitPort,
 			TokenSHA256: digest, PairingSHA256: pairDigest,
 		}
-		result, e = c.enroll(in, pairing, key)
+		result, e = c.enroll(in, pairing, "", key)
 		if e != nil {
 			return e
 		}
@@ -1153,6 +1187,58 @@ browser PAC: http://127.0.0.1:8087/proxy.pac
 	return nil
 }
 
+func (c *ctlRun) change(d *ctlDeclaration, current *ConsoleGrant, token string) (consoleJoinResult, *ctlError) {
+	var zero consoleJoinResult
+	if _, ok := ctlGrantCapabilities(current); !ok {
+		return zero, ctlBadResponse()
+	}
+	if !validConsoleRoles(d.roles) {
+		return zero, c.usage("specify --role to change capabilities")
+	}
+	exit := d.exitNode || len(d.routes) > 0
+	if !slices.Contains(d.roles, "service") && (len(d.ports) > 0 || exit) {
+		return zero, c.usage("only service can publish ports or offer an exit")
+	}
+	if exit && len(d.ports) == 32 {
+		return zero, c.usage("an exit allows at most 31 service ports")
+	}
+	// A previous approval may have committed before the local file was saved.
+	if d.exitPort != 0 && d.exitPort != current.ExitPort || current.ExitPort == 0 && (current.ExitNode || len(current.Routes) > 0) {
+		return zero, ctlBadResponse()
+	}
+	d.exitPort = current.ExitPort
+	if v, ok := c.flags["exit-port"]; ok {
+		p, err := strconv.ParseUint(v, 10, 16)
+		if err != nil || p == 0 || !exit {
+			return zero, c.usage("expected --exit-port in 1-65535 with --route or --exit")
+		}
+		if d.exitPort != 0 && d.exitPort != uint16(p) {
+			return zero, c.usage("cannot change an established --exit-port")
+		}
+		d.exitPort = uint16(p)
+	}
+	in := consoleJoinRequest{Host: current.Name, Roles: d.roles, Ports: d.ports, Routes: d.routes, ExitNode: d.exitNode}
+	if exit {
+		d.exitPort = cmp.Or(d.exitPort, 3128)
+		in.ExitPort = d.exitPort
+	}
+	if slices.Contains(d.ports, d.exitPort) || exit && slices.Contains(current.Ports, d.exitPort) {
+		return zero, c.usage("exit port conflicts with service ports")
+	}
+	pairing, digest := ctlToken()
+	in.PairingSHA256 = digest
+	result, e := c.enroll(in, pairing, current.Name+".liner", token)
+	if e != nil {
+		return zero, e
+	}
+	if !d.accepts(current.Name, result.ConsoleGrant) || result.ExitPort == 0 && (current.ExitPort != 0 || result.ExitNode || len(result.Routes) > 0) {
+		return zero, ctlBadResponse()
+	}
+	// A first exit request may have been approved without any exit capability.
+	d.exitPort = result.ExitPort
+	return result, nil
+}
+
 func (c *ctlRun) approvalHint(in consoleJoinRequest, j consoleJoinResult) {
 	name := cmp.Or(in.Name, in.Host)
 	if !validNetDeviceName(name) {
@@ -1174,18 +1260,25 @@ func (c *ctlRun) approvalHint(in consoleJoinRequest, j consoleJoinResult) {
 	fmt.Fprintln(c.stderr, "\nwaiting for approval (timeout 10m)...")
 }
 
-func (c *ctlRun) enroll(in consoleJoinRequest, pairing, key string) (consoleJoinResult, *ctlError) {
+func (c *ctlRun) enroll(in consoleJoinRequest, pairing, user, credential string) (consoleJoinResult, *ctlError) {
 	var reply consoleResult[consoleJoinResult]
-	if e := c.request(context.Background(), "join", "", key, in, &reply); e != nil {
+	if e := c.request(context.Background(), "join", user, credential, in, &reply); e != nil {
 		return consoleJoinResult{}, e
 	}
 	j := reply.Result
+	if user != "" && j.Status == "approved" {
+		if j.ID != "" || j.Code != "" || j.ConsoleGrant == nil {
+			return consoleJoinResult{}, ctlBadResponse()
+		}
+		return j, nil
+	}
 	if len(j.ID) != 26 || strings.Trim(j.ID, "abcdefghijklmnopqrstuvwxyz234567") != "" {
 		return consoleJoinResult{}, ctlBadResponse()
 	}
 	pollInterval := cmp.Or(c.pollInterval, 2*time.Second)
 	delay := pollInterval
-	if key != "" {
+	keyed := user == "" && credential != ""
+	if keyed {
 		if j.Status != "approved" || j.Code != "" || j.ConsoleGrant != nil || j.Groups != nil || j.AvailableRoutes != nil {
 			return consoleJoinResult{}, ctlBadResponse()
 		}
@@ -1208,7 +1301,7 @@ func (c *ctlRun) enroll(in consoleJoinRequest, pairing, key string) (consoleJoin
 		case <-ctx.Done():
 			return consoleJoinResult{}, &ctlError{8, "timeout", "approval timed out", "ask the administrator to check the request before joining again"}
 		case <-progress.C:
-			if key == "" {
+			if !keyed {
 				fmt.Fprintf(c.stderr, "waiting for approval (%s elapsed)\n", time.Since(start).Truncate(time.Second))
 			}
 		case <-poll.C:
@@ -1220,15 +1313,21 @@ func (c *ctlRun) enroll(in consoleJoinRequest, pairing, key string) (consoleJoin
 			if e != nil {
 				return consoleJoinResult{}, e
 			}
-			if key != "" && (r.Result.Status == "pending" || r.Result.Code != "" || r.Result.ID != "" && r.Result.ID != j.ID) {
+			if r.Result.Code != "" || r.Result.ID != "" && r.Result.ID != j.ID {
 				return consoleJoinResult{}, ctlBadResponse()
 			}
 			switch r.Result.Status {
 			case "pending":
+				if keyed {
+					return consoleJoinResult{}, ctlBadResponse()
+				}
 				poll.Reset(pollInterval)
 			case "approved":
 				return r.Result, nil
 			case "denied", "expired":
+				if user != "" {
+					return consoleJoinResult{}, &ctlError{7, r.Result.Status, "change request " + r.Result.Status, "check with the administrator before retrying liner ctl join --refresh"}
+				}
 				return consoleJoinResult{}, &ctlError{7, r.Result.Status, "join request " + r.Result.Status, "ask the administrator, then run liner ctl join again"}
 			default:
 				return consoleJoinResult{}, ctlBadResponse()
@@ -1237,7 +1336,7 @@ func (c *ctlRun) enroll(in consoleJoinRequest, pairing, key string) (consoleJoin
 	}
 }
 
-// Initial approval may only narrow a declaration. Refresh intersects it instead.
+// Join and change approvals may only narrow a declaration. Read-only refresh intersects it instead.
 func (d ctlDeclaration) accepts(name string, grant *ConsoleGrant) bool {
 	if grant == nil || !validNetDeviceName(grant.Name) || name != "" && grant.Name != name {
 		return false
@@ -1271,8 +1370,27 @@ func (d ctlDeclaration) accepts(name string, grant *ConsoleGrant) bool {
 	return port == 0 || port == d.exitPort && !slices.Contains(d.ports, port)
 }
 
+func ctlGrantCapabilities(g *ConsoleGrant) ([]netip.Prefix, bool) {
+	if g == nil || !validNetDeviceName(g.Name) || !validConsoleRoles(g.Roles) || !validConsolePorts(g.Ports) || !validNetAllow(g.Allow) {
+		return nil, false
+	}
+	exit := len(g.Routes) > 0 || g.ExitNode
+	if (len(g.Ports) > 0 || exit) && !slices.Contains(g.Roles, "service") || exit && len(g.Ports) >= 32 {
+		return nil, false
+	}
+	port := g.ExitPort
+	if exit {
+		port = cmp.Or(port, 3128)
+	}
+	if slices.Contains(g.Ports, port) {
+		return nil, false
+	}
+	return consoleRoutes(g.Routes)
+}
+
 func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult) (string, *ctlError) {
-	if j.Status != "approved" || j.ConsoleGrant == nil || !validNetDeviceName(j.Name) || !validConsoleRoles(j.Roles) || !validConsolePorts(j.Ports) || !validNetAllow(j.Allow) {
+	routes, ok := ctlGrantCapabilities(j.ConsoleGrant)
+	if j.Status != "approved" || !ok {
 		return "", ctlBadResponse()
 	}
 	if len(d.roles) > 0 && !validConsoleRoles(d.roles) || d.transport != "http3" && d.transport != "https" {
@@ -1285,19 +1403,9 @@ func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult) (str
 	if (len(limit) > 0 || d.exitNode) && len(d.ports) >= 32 || slices.Contains(d.ports, d.exitPort) {
 		return "", ctlBadResponse()
 	}
-	routes, ok := consoleRoutes(j.Routes)
-	if !ok {
-		return "", ctlBadResponse()
-	}
 	port := j.ExitPort
 	if len(routes) > 0 || j.ExitNode {
 		port = cmp.Or(port, 3128)
-		if len(j.Ports) >= 32 || !slices.Contains(j.Roles, "service") {
-			return "", ctlBadResponse()
-		}
-	}
-	if slices.Contains(j.Ports, port) || len(j.Ports) > 0 && !slices.Contains(j.Roles, "service") {
-		return "", ctlBadResponse()
 	}
 	selected := j.Exit != "" && j.Exit != "none"
 	if selected && (!validNetDeviceName(j.Exit) || !slices.Contains(j.Roles, "access")) {

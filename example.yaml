@@ -346,6 +346,12 @@ tunnel:
   # Unused keys expire on entry restart. To revoke one earlier, use its public ID:
   #   liner ctl list keys
   #   liner ctl key revoke k_7m2qx4tb --yes
+  # On the enrolled device, request the full desired port list.
+  # Adding 8080 needs approval. Removing it takes effect immediately.
+  #   liner ctl join --refresh https://net.example.org files.yaml --port 22,8080
+  #   liner ctl join --refresh https://net.example.org files.yaml --port 22
+  # Restart only the instance using files.yaml after each successful change.
+  # Keep manual configuration in files.d/ or a separate instance.
   - remote_listen: ['.liner:22']
     proxy_pass: '127.0.0.1:22'
     dialer: net

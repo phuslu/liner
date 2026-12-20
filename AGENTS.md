@@ -199,6 +199,11 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   consumption and revocation under `writeMu`. Mark a key used only after
   saving and publishing the device. Return the secret once at issuance.
   The CLI writes it to a private file and sends it only on the initial join.
+- For a device change, authenticate Basic credentials against the snapshot
+  and recheck the device generation under `writeMu` at submission and approval.
+  Keep the existing token and address. Compare requested capabilities with
+  the current grant. Only expansions need approval. A plain `join --refresh`
+  or a transport-only refresh reads `/self` without submitting a change.
 - SSH client environment is allow-listed; other variables must never reach the
   session.
 
