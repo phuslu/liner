@@ -33,6 +33,7 @@ type TunnelHandler struct {
 
 	tlsDialer chrometls.Dialer
 	netPort   uint16 // zero for legacy tunnels
+	meshPin   *tunMeshPin
 	waitRetry func(context.Context, time.Duration)
 }
 
@@ -69,6 +70,9 @@ func (h *TunnelHandler) Load() error {
 	}
 	if scheme == "http" || scheme == "ws" || slices.Contains(u.Query()["insecure"], "true") {
 		return fmt.Errorf("tunnel: remote %s requires verified TLS", addr)
+	}
+	if h.meshPin != nil && scheme != "https" && scheme != "http3" {
+		return fmt.Errorf("tunnel: mesh pin requires https or http3: %w", errors.ErrUnsupported)
 	}
 	h.netPort = uint16(n)
 	h.waitRetry = func(ctx context.Context, delay time.Duration) {

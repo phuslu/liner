@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -38,8 +39,9 @@ type HTTP3Dialer struct {
 	TLSCache    *TLSClientSessionCache
 	Logger      *slog.Logger
 
-	mu   sync.Mutex
-	conn atomic.Pointer[http3ClientConn]
+	meshPin *tunMeshPin
+	mu      sync.Mutex
+	conn    atomic.Pointer[http3ClientConn]
 }
 
 const maxHTTP3DialRetries = 2
@@ -47,6 +49,14 @@ const maxHTTP3DialRetries = 2
 type http3ClientConn struct {
 	client *http3.ClientConn
 	conn   *quic.Conn
+	ip     *netip.Addr
+	refs   atomic.Int64 // For pinned connections, one per cache entry and established stream.
+}
+
+func (c *http3ClientConn) release() {
+	if c.ip != nil && c.refs.Add(-1) == 0 {
+		_ = c.conn.CloseWithError(0, "")
+	}
 }
 
 func (d *HTTP3Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -115,17 +125,17 @@ func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Co
 
 	var lastErr error
 	for i := range maxHTTP3DialRetries {
-		cc, qconn, err := d.dialClientConn(ctx)
+		c, err := d.dialClientConn(ctx)
 		if err != nil {
 			return nil, err
 		}
 
-		stream, resp, _, streamCancel, err := openHTTP3RequestStream(ctx, cc, req)
+		stream, resp, _, streamCancel, err := d.openHTTP3RequestStream(ctx, c, req)
 		if err != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			d.discardHTTP3ClientConn(qconn)
+			d.discardHTTP3ClientConn(c.conn)
 			lastErr = err
 			if d.Logger != nil {
 				d.Logger.Warn("http3 tcp dial retry after error", "attempt", i+1, "error", err)
@@ -142,6 +152,7 @@ func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Co
 			_ = resp.Body.Close()
 			streamCancel()
 			stream.CancelWrite(0)
+			c.release()
 			err := fmt.Errorf("proxy: read from %s error: status %d", d.Host, resp.StatusCode)
 			return nil, err
 		}
@@ -149,7 +160,7 @@ func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Co
 		return &http3Stream{
 			body:   resp.Body,
 			stream: stream,
-			conn:   qconn,
+			client: c,
 			closeRead: func(error) error {
 				stream.CancelRead(0)
 				return resp.Body.Close()
@@ -207,11 +218,12 @@ func (d *HTTP3Dialer) dialUDP(ctx context.Context, network, addr string) (net.Co
 
 	var lastErr error
 	for range maxHTTP3DialRetries {
-		cc, qconn, err := d.dialClientConn(ctx)
+		c, err := d.dialClientConn(ctx)
 		if err != nil {
 			return nil, err
 		}
 
+		cc, qconn := c.client, c.conn
 		select {
 		case <-cc.ReceivedSettings():
 		case <-ctx.Done():
@@ -235,7 +247,7 @@ func (d *HTTP3Dialer) dialUDP(ctx context.Context, network, addr string) (net.Co
 			return nil, errors.New("http3: server didn't enable HTTP Datagrams")
 		}
 
-		stream, resp, streamCtx, streamCancel, err := openHTTP3RequestStream(ctx, cc, req)
+		stream, resp, streamCtx, streamCancel, err := d.openHTTP3RequestStream(ctx, c, req)
 		if err != nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -256,13 +268,14 @@ func (d *HTTP3Dialer) dialUDP(ctx context.Context, network, addr string) (net.Co
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			streamCancel()
+			c.release()
 			err := fmt.Errorf("proxy: read from %s error: status %d", d.Host, resp.StatusCode)
 			return nil, err
 		}
 
 		return &http3Datagram{
 			stream: stream,
-			conn:   qconn,
+			client: c,
 			ctx:    streamCtx,
 			cancel: streamCancel,
 			closeRead: func(error) error {
@@ -281,11 +294,11 @@ func (d *HTTP3Dialer) dialUDP(ctx context.Context, network, addr string) (net.Co
 	return nil, lastErr
 }
 
-func openHTTP3RequestStream(ctx context.Context, cc *http3.ClientConn, req *http.Request) (*http3.RequestStream, *http.Response, context.Context, context.CancelFunc, error) {
+func (d *HTTP3Dialer) openHTTP3RequestStream(ctx context.Context, c *http3ClientConn, req *http.Request) (*http3.RequestStream, *http.Response, context.Context, context.CancelFunc, error) {
 	streamCtx, streamCancel := context.WithCancel(context.WithoutCancel(ctx))
 	stopDialCancel := context.AfterFunc(ctx, streamCancel)
 
-	stream, err := cc.OpenRequestStream(streamCtx)
+	stream, err := c.client.OpenRequestStream(streamCtx)
 	if err != nil {
 		stopDialCancel()
 		streamCancel()
@@ -300,6 +313,10 @@ func openHTTP3RequestStream(ctx context.Context, cc *http3.ClientConn, req *http
 		streamCancel()
 		stream.CancelRead(0)
 		stream.CancelWrite(0)
+	}
+	if c.ip != nil && d.meshPin.ip.Load() != c.ip {
+		cancelStream()
+		return nil, nil, nil, nil, errors.New("http3dialer: mesh pin changed")
 	}
 	stopRequestCancel := context.AfterFunc(ctx, cancelStream)
 
@@ -331,41 +348,90 @@ func openHTTP3RequestStream(ctx context.Context, cc *http3.ClientConn, req *http
 		return nil, nil, nil, nil, context.Canceled
 	}
 
+	if c.ip != nil {
+		// CONNECT can race a rebind. Take a stream reference only while cached.
+		for {
+			n := c.refs.Load()
+			if n != 0 {
+				if !c.refs.CompareAndSwap(n, n+1) {
+					continue
+				}
+				if d.conn.Load() == c && d.meshPin.ip.Load() == c.ip {
+					break
+				}
+				c.release()
+			}
+			cancelStream()
+			_ = resp.Body.Close()
+			return nil, nil, nil, nil, errors.New("http3dialer: mesh pin changed")
+		}
+	}
 	return stream, resp, streamCtx, streamCancel, nil
 }
 
-func (d *HTTP3Dialer) dialClientConn(ctx context.Context) (*http3.ClientConn, *quic.Conn, error) {
-	if c := d.conn.Load(); c != nil && c.conn.Context().Err() == nil {
-		return c.client, c.conn, nil
+func (d *HTTP3Dialer) cachedClientConn() (*http3ClientConn, *netip.Addr, error) {
+	c := d.conn.Load()
+	var ip *netip.Addr
+	if d.meshPin != nil {
+		ip = d.meshPin.ip.Load()
+	}
+	if c != nil && (c.ip != ip || c.conn.Context().Err() != nil) {
+		if c.ip != nil {
+			d.forgetHTTP3ClientConn(c.conn)
+		}
+		c = nil
+	}
+	if d.meshPin != nil && (ip == nil || !ip.IsValid()) {
+		return nil, nil, errors.New("http3dialer: mesh pin unavailable")
+	}
+	return c, ip, nil
+}
+
+func (d *HTTP3Dialer) dialClientConn(ctx context.Context) (*http3ClientConn, error) {
+	if c, _, err := d.cachedClientConn(); c != nil || err != nil {
+		return c, err
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if c := d.conn.Load(); c != nil && c.conn.Context().Err() == nil {
-		return c.client, c.conn, nil
+	c, ip, err := d.cachedClientConn()
+	if c != nil || err != nil {
+		return c, err
 	}
-
-	qconn, err := d.dialQUICConn(ctx)
+	host := cmp.Or(d.Resolve, d.Host)
+	if ip != nil {
+		// One snapshot supplies both the destination and the cache generation.
+		host = ip.String()
+	}
+	qconn, err := d.dialQUICConn(ctx, host)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	cc := (&http3.Transport{
 		DisableCompression: false,
 		EnableDatagrams:    true,
 	}).NewClientConn(qconn)
-	d.conn.Store(&http3ClientConn{client: cc, conn: qconn})
-	return cc, qconn, nil
+	c = &http3ClientConn{client: cc, conn: qconn, ip: ip}
+	if ip != nil {
+		c.refs.Store(1)
+	}
+	d.conn.Store(c)
+	if ip != nil && d.meshPin.ip.Load() != ip {
+		d.forgetHTTP3ClientConn(qconn)
+		return nil, errors.New("http3dialer: mesh pin changed")
+	}
+	return c, nil
 }
 
-func (d *HTTP3Dialer) dialQUICConn(ctx context.Context) (*quic.Conn, error) {
+func (d *HTTP3Dialer) dialQUICConn(ctx context.Context, host string) (*quic.Conn, error) {
 	const concurrency = 2
 	type connerr struct {
 		conn *quic.Conn
 		err  error
 	}
 
-	hostport := net.JoinHostPort(cmp.Or(d.Resolve, d.Host), cmp.Or(d.Port, "443"))
+	hostport := net.JoinHostPort(host, cmp.Or(d.Port, "443"))
 	var tlsCache tls.ClientSessionCache
 	if d.TLSCache != nil {
 		tlsCache = d.TLSCache
@@ -476,9 +542,8 @@ scoring:
 	return conns[0].conn, conns[0].err
 }
 
-// CloseIdleConnections closes the cached connection, so the next dial opens a
-// new one. The tun handler calls it once the local address changed: the
-// connection would otherwise keep taking requests until its idle timeout.
+// CloseIdleConnections drops the cached connection after a local address
+// change. Pinned connections drain existing streams before closing.
 func (d *HTTP3Dialer) CloseIdleConnections() {
 	if c := d.conn.Load(); c != nil {
 		d.closeHTTP3ClientConn(c.conn)
@@ -492,6 +557,7 @@ func (d *HTTP3Dialer) forgetHTTP3ClientConn(conn *quic.Conn) {
 			return
 		}
 		if d.conn.CompareAndSwap(c, nil) {
+			c.release()
 			return
 		}
 	}
@@ -499,7 +565,9 @@ func (d *HTTP3Dialer) forgetHTTP3ClientConn(conn *quic.Conn) {
 
 func (d *HTTP3Dialer) closeHTTP3ClientConn(conn *quic.Conn) {
 	d.forgetHTTP3ClientConn(conn)
-	_ = conn.CloseWithError(0, "")
+	if d.meshPin == nil {
+		_ = conn.CloseWithError(0, "")
+	}
 }
 
 func (d *HTTP3Dialer) discardHTTP3ClientConn(conn *quic.Conn) {
@@ -513,7 +581,7 @@ func (d *HTTP3Dialer) discardHTTP3ClientConn(conn *quic.Conn) {
 type http3Stream struct {
 	body       io.ReadCloser
 	stream     *http3.RequestStream
-	conn       *quic.Conn
+	client     *http3ClientConn
 	closeRead  func(error) error
 	closeWrite func(error) error
 	cancel     context.CancelFunc
@@ -556,11 +624,11 @@ func (c *http3Stream) CloseWrite() error {
 }
 
 func (c *http3Stream) RemoteAddr() net.Addr {
-	return c.conn.RemoteAddr()
+	return c.client.conn.RemoteAddr()
 }
 
 func (c *http3Stream) LocalAddr() net.Addr {
-	return c.conn.LocalAddr()
+	return c.client.conn.LocalAddr()
 }
 
 func (c *http3Stream) SetDeadline(t time.Time) error {
@@ -576,7 +644,7 @@ func (c *http3Stream) SetWriteDeadline(t time.Time) error {
 }
 
 func (c *http3Stream) QuicConn() *quic.Conn {
-	return c.conn
+	return c.client.conn
 }
 
 func (c *http3Stream) readError(err error) error {
@@ -638,12 +706,13 @@ func (c *http3Stream) closeWithError(err error) error {
 	if closeWrite != nil {
 		closeWriteErr = closeWrite(err)
 	}
+	c.client.release()
 	return errors.Join(closeReadErr, closeWriteErr)
 }
 
 type http3Datagram struct {
 	stream     *http3.RequestStream
-	conn       *quic.Conn
+	client     *http3ClientConn
 	ctx        context.Context
 	cancel     context.CancelFunc
 	closeRead  func(error) error
@@ -715,11 +784,11 @@ func (c *http3Datagram) Close() error {
 }
 
 func (c *http3Datagram) RemoteAddr() net.Addr {
-	return c.conn.RemoteAddr()
+	return c.client.conn.RemoteAddr()
 }
 
 func (c *http3Datagram) LocalAddr() net.Addr {
-	return c.conn.RemoteAddr()
+	return c.client.conn.RemoteAddr()
 }
 
 func (c *http3Datagram) SetDeadline(t time.Time) error {
@@ -745,7 +814,7 @@ func (c *http3Datagram) SetWriteDeadline(t time.Time) error {
 }
 
 func (c *http3Datagram) QuicConn() *quic.Conn {
-	return c.conn
+	return c.client.conn
 }
 
 func (c *http3Datagram) readError(err error) error {
@@ -807,5 +876,6 @@ func (c *http3Datagram) closeWithError(err error) error {
 	if closeWrite != nil {
 		closeWriteErr = closeWrite(err)
 	}
+	c.client.release()
 	return errors.Join(closeReadErr, closeWriteErr)
 }

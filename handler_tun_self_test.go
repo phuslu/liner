@@ -118,8 +118,20 @@ func TestTunMeshSelfDial(t *testing.T) {
 		}
 	}()
 	var calls, status atomic.Int32
+	pin := new(tunMeshPin)
+	publish := func() {
+		ip := netip.MustParseAddr("127.0.0.1")
+		pin.ip.Store(&ip)
+	}
+	var rebind atomic.Bool
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
+		if r.TLS.ServerName != "example.com" || !strings.HasPrefix(r.Host, "example.com:") {
+			t.Error("lost control request authority")
+		}
+		if rebind.Swap(false) {
+			publish()
+		}
 		name, token, ok := r.BasicAuth()
 		if !ok || name != "nas.liner" || token != netTestToken || r.Method != "GET" || r.URL.RequestURI() != "/console/api/self?tun=1" || r.Header.Get("Proxy-Authorization") != "" {
 			t.Error("unexpected control request")
@@ -139,15 +151,15 @@ func TestTunMeshSelfDial(t *testing.T) {
 	defer srv.Close()
 	remote := new(HTTP3Dialer)
 	local := &LocalDialer{Interface: "192.0.2.1", DnsResolver: &DnsResolver{}}
-	h := TunHandler{LocalDialer: local, Dialers: map[string]Dialer{"net": remote}}
+	h := TunHandler{meshPin: pin, LocalDialer: local, Dialers: map[string]Dialer{"net": remote}}
 	h.Config.Mesh = true
 	h.Config.Forward.Dialer = "net"
 	h.Config.Routes = []string{"10.201.0.0/24"}
 	if err := h.loadMeshRoutes(); err != nil {
 		t.Fatal(err)
 	}
-	entry := "http3://nas.liner:" + netTestToken + "@" + strings.TrimPrefix(srv.URL, "https://")
-	for _, raw := range []string{entry + "?insecure=true", entry + "/path", strings.Replace(entry, "http3", "http", 1), srv.URL} {
+	entry := "http3://nas.liner:" + netTestToken + "@" + strings.Replace(strings.TrimPrefix(srv.URL, "https://"), "127.0.0.1", "example.com", 1)
+	for _, raw := range []string{entry + "?insecure=true", strings.Replace(entry, "http3", "https", 1) + "?resolve=127.0.0.1", entry + "/path", strings.Replace(entry, "http3", "http", 1), srv.URL} {
 		if err := h.setupMeshSelf(raw, nil); err == nil || strings.Contains(err.Error(), netTestToken) {
 			t.Fatal("invalid entry accepted or credential reflected")
 		}
@@ -167,6 +179,10 @@ func TestTunMeshSelfDial(t *testing.T) {
 	if _, _, _, ok := h.prepareDial(&req); ok || calls.Load() != 0 {
 		t.Fatal("mesh UDP entered self lookup")
 	}
+	if h.currentMeshSelf(t.Context()) != nil || calls.Load() != 0 {
+		t.Fatal("requested grant before entry was ready")
+	}
+	publish()
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
@@ -181,6 +197,18 @@ func TestTunMeshSelfDial(t *testing.T) {
 	wg.Wait()
 	if calls.Load() != 1 || local.Interface != "192.0.2.1" {
 		t.Fatal("concurrent refresh or physical dialer changed")
+	}
+	pin.ip.Store(nil)
+	if h.currentMeshSelf(t.Context()) != nil {
+		t.Fatal("reused grant during rebind")
+	}
+	publish()
+	rebind.Store(true)
+	if h.currentMeshSelf(t.Context()) != nil || calls.Load() != 2 {
+		t.Fatal("accepted stale grant after rebind")
+	}
+	if h.currentMeshSelf(t.Context()) == nil || calls.Load() != 3 {
+		t.Fatal("failed to refresh grant on new network")
 	}
 	req.Network = "tcp"
 	ctx, d, _, ok := h.prepareDial(&req)
@@ -211,7 +239,7 @@ func TestTunMeshSelfDial(t *testing.T) {
 	h.meshSelf.Load().expires = time.Now().Add(-time.Second)
 	for _, code := range []int32{302, 401} {
 		status.Store(code)
-		h.meshRetryAfter = time.Time{}
+		publish()
 		before := calls.Load()
 		for range 2 {
 			if _, _, _, ok := h.prepareDial(&req); ok || req.meshProxy.IsValid() {
@@ -221,5 +249,10 @@ func TestTunMeshSelfDial(t *testing.T) {
 		if calls.Load() != before+1 {
 			t.Fatal("redirect followed or failed lookup retried immediately")
 		}
+	}
+	status.Store(0)
+	publish()
+	if h.currentMeshSelf(t.Context()) == nil {
+		t.Fatal("old network retry delay blocked a new grant")
 	}
 }

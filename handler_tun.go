@@ -95,12 +95,14 @@ type TunHandler struct {
 	local          atomic.Pointer[LocalDialer]
 	routes         []netip.Prefix
 	meshRoutes     []netip.Prefix
+	meshPin        *tunMeshPin
 	meshClient     *http.Client
 	meshEntry      *url.URL
 	meshTunnels    []TunnelConfig
 	meshSelf       atomic.Pointer[tunMeshSelf]
 	meshSelfMu     sync.Mutex
 	meshRetryAfter time.Time
+	meshRetryPin   *netip.Addr
 	bypass         []netip.Prefix
 	egressAddr     netip.Addr
 	egressIP       netip.Addr
@@ -208,7 +210,21 @@ func (h *TunHandler) loadMeshRoutes() error {
 	return nil
 }
 
+// A fresh pointer identifies each successful route installation, even if
+// the entry IP did not change. No address is usable during a rebind.
+type tunMeshPin struct {
+	ip atomic.Pointer[netip.Addr]
+}
+
+func (p *tunMeshPin) host() (string, error) {
+	if ip := p.ip.Load(); ip != nil {
+		return ip.String(), nil
+	}
+	return "", errors.New("tun mesh entry unavailable")
+}
+
 type tunMeshSelf struct {
+	pin     *netip.Addr
 	address netip.Addr
 	ports   map[uint16]netip.AddrPort
 	expires time.Time
@@ -227,8 +243,18 @@ func (h *TunHandler) setupMeshSelf(raw string, tunnels []TunnelConfig) error {
 	}
 	u.Scheme, u.Host, u.Path, u.RawQuery = "https", ctlEndpoint(u), "/console/api/self", "tun=1"
 	h.meshEntry, h.meshTunnels = u, tunnels
+	dial := tunLocalDialer{h}.DialContext
+	if h.meshPin != nil {
+		dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			host, err := h.meshPin.host()
+			if err != nil {
+				return nil, err
+			}
+			return (tunLocalDialer{h}).DialContext(ctx, network, net.JoinHostPort(host, u.Port()))
+		}
+	}
 	h.meshClient = &http.Client{
-		Transport:     &http.Transport{DialContext: tunLocalDialer{h}.DialContext, DisableKeepAlives: true},
+		Transport:     &http.Transport{DialContext: dial, DisableKeepAlives: true},
 		Timeout:       10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -305,22 +331,36 @@ func (h *TunHandler) meshGrant(j consoleJoinResult) (*tunMeshSelf, error) {
 // Only a fresh entry grant can authorize a local shortcut. Never reuse an
 // expired address after a timeout, revoke or failed refresh.
 func (h *TunHandler) currentMeshSelf(ctx context.Context) (self *tunMeshSelf) {
+	var pin *netip.Addr
+	if h.meshPin != nil {
+		pin = h.meshPin.ip.Load()
+		if pin == nil {
+			return nil
+		}
+	}
 	self = h.meshSelf.Load()
-	if self != nil && time.Now().Before(self.expires) {
+	if self != nil && self.pin == pin && time.Now().Before(self.expires) {
 		return self
 	}
 	h.meshSelfMu.Lock()
 	defer h.meshSelfMu.Unlock()
-	if self = h.meshSelf.Load(); self != nil && time.Now().Before(self.expires) {
+	if h.meshPin != nil {
+		pin = h.meshPin.ip.Load()
+		if pin == nil {
+			return nil
+		}
+	}
+	if self = h.meshSelf.Load(); self != nil && self.pin == pin && time.Now().Before(self.expires) {
 		return self
 	}
 	start := time.Now()
-	if start.Before(h.meshRetryAfter) || ctx.Err() != nil {
+	if ctx.Err() != nil || h.meshRetryPin == pin && start.Before(h.meshRetryAfter) {
 		return nil
 	}
 	defer func() {
-		if self == nil && ctx.Err() == nil {
+		if self == nil && ctx.Err() == nil && (h.meshPin == nil || h.meshPin.ip.Load() == pin) {
 			// Do not serialize a full HTTPS timeout for every queued connection.
+			h.meshRetryPin = pin
 			h.meshRetryAfter = time.Now().Add(time.Second)
 			log.Warn().Str("tun_name", h.name).Msg("tun mesh self refresh failed")
 		}
@@ -352,8 +392,9 @@ func (h *TunHandler) currentMeshSelf(ctx context.Context) (self *tunMeshSelf) {
 	if err != nil {
 		return nil
 	}
+	self.pin = pin
 	self.expires = start.Add(netNameTTL * time.Second)
-	if ctx.Err() != nil || !time.Now().Before(self.expires) {
+	if ctx.Err() != nil || !time.Now().Before(self.expires) || h.meshPin != nil && h.meshPin.ip.Load() != pin {
 		return nil
 	}
 	h.meshSelf.Store(self)
