@@ -1,0 +1,197 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/goccy/go-yaml"
+	"github.com/mileusna/useragent"
+)
+
+func checkCtlTun(t *testing.T, path string, declared bool, routes ...string) Config {
+	t.Helper()
+	data := must(os.ReadFile(path))
+	line, _, _ := strings.Cut(string(data), "\n")
+	if !strings.HasPrefix(line, "# liner-join: ") || strings.Contains(line, " tun=") != declared ||
+		declared && !slices.Contains(strings.Fields(line), "tun=true") {
+		t.Fatal("incorrect TUN declaration")
+	}
+	var cfg Config
+	if yaml.Unmarshal(data, &cfg) != nil || cfg.Dialer["net"] == "" {
+		t.Fatal("invalid configuration or missing device dialer")
+	}
+	if len(routes) == 0 {
+		if len(cfg.Tun) != 0 {
+			t.Fatal("unexpected TUN preview")
+		}
+		return cfg
+	}
+	if len(cfg.Tun) != 1 {
+		t.Fatalf("got %d TUN blocks, want one", len(cfg.Tun))
+	}
+	tun := cfg.Tun[0]
+	if tun.Enabled == nil || *tun.Enabled || !tun.Mesh || tun.Forward.Dialer != "net" || !slices.Equal(tun.Routes, routes) {
+		t.Fatalf("expected disabled mesh preview via net with routes %v", routes)
+	}
+	return cfg
+}
+
+func TestCtlTunRoutes(t *testing.T) {
+	cfg := newNetConfig(t)
+	c := cfg.Https[0].Web[0].Console
+	c.LAN = "10.200.0.0/16"
+	home := c.Groups["home"]
+	home.LAN = "10.201.0.0/24"
+	c.Groups["home"] = home
+	h := testConsole(t, cfg)
+	srv := httptest.NewTLSServer(&HTTPServerHandler{
+		Hostnames: []string{"127.0.0.1"}, WebHandler: h, GeoResolver: &GeoResolver{},
+		UserAgentMap: &CachingMap[string, useragent.UserAgent]{maps: [2]map[string]useragent.UserAgent{{"Go-http-client/1.1": {}}}},
+	})
+	defer srv.Close()
+	join := func(body string, args ...string) string {
+		t.Helper()
+		k := issueConsoleKey(t, h, body, 200)
+		dir := t.TempDir()
+		key, path := filepath.Join(dir, "join.key"), filepath.Join(dir, "mesh.yaml")
+		writeNetFile(t, key, k.Key)
+		runCtl(srv, 5*time.Second, append([]string{"join", srv.URL, path, "--tun", "--key-file", key}, args...)...).check(t, 0, k.Key)
+		if strings.Contains(string(must(os.ReadFile(path))), k.Key) {
+			t.Fatal("join key persisted in configuration")
+		}
+		return path
+	}
+	client := join(`{"name":"client","roles":["access"]}`)
+	if got := checkCtlTun(t, client, true, c.LAN, home.LAN); len(got.Http) != 1 || len(got.Tunnel) != 0 {
+		t.Fatal("expected access only")
+	}
+	exit := join(`{"name":"exitgw","roles":["service","access"],"exit_node":true}`, "--exit")
+	if got := checkCtlTun(t, exit, true, c.LAN, home.LAN); len(got.Http) != 2 || len(got.Tunnel) != 1 {
+		t.Fatal("expected full exit and access without a default route")
+	}
+	// Both gateways publish the same real prefix under different aliases.
+	gw := issueConsoleKey(t, h, `{"name":"gw","roles":["service"],"routes":["192.168.1.0/24 via 10.203.0.0/24"]}`, 200)
+	joinWithKey(t, h, gw.Key, keyJoinBody(`"roles":["service"],"routes":["192.168.1.0/24"]`), 200)
+	path := join(`{"name":"pc","roles":["service","access"],"routes":["192.168.1.0/24 via 10.202.0.0/24"],"allow":"*"}`, "--route=192.168.1.0/24")
+	const alias = "10.203.0.0/24"
+	got := checkCtlTun(t, path, true, c.LAN, home.LAN, alias)
+	if len(got.Tunnel) != 1 || !slices.ContainsFunc(got.Http, func(h HTTPConfig) bool {
+		return h.Forward.Dialer == "net" && strings.Contains(h.Forward.Policy, "10.202.0.0/24")
+	}) {
+		t.Fatal("own alias must remain available to the proxy and excluded from TUN")
+	}
+	consoleAPI(t, h, "set", `{"name":"pc","exit":"exitgw"}`, 200)
+	runCtl(srv, 0, "join", "--refresh", srv.URL, path).check(t, 0)
+	checkCtlTun(t, path, true, c.LAN, home.LAN, alias, "0.0.0.0/0")
+	consoleAPI(t, h, "set", `{"name":"pc","exit":"none","allow":"pc"}`, 200)
+	runCtl(srv, 0, "join", "--refresh", srv.URL, path).check(t, 0)
+	checkCtlTun(t, path, true, c.LAN, home.LAN)
+}
+
+func TestCtlTunRefresh(t *testing.T) {
+	const id = "abcdefghijklmnopqrstuvwxyz"
+	const lan = "10.200.0.0/16"
+	const route = "10.1.0.0/16"
+	grant := ConsoleGrant{Roles: []string{"service", "access"}, Ports: []uint16{22}}
+	old := ctlRouteResult(grant, route)
+	old.Groups[0].LAN = lan
+	upgraded := old
+	upgraded.TunRoutes = []string{route}
+	empty := ctlRouteResult(grant)
+	empty.AvailableRoutes, empty.TunRoutes = []string{}, []string{}
+	service := ctlRouteResult(ConsoleGrant{Roles: []string{"service"}, Ports: grant.Ports})
+	service.Groups[0].LAN = lan
+	requests := []struct {
+		action string
+		result consoleJoinResult
+	}{
+		{"join?tun=1", consoleJoinResult{Status: "pending", ID: id, Code: "ABCDEFGH"}},
+		{"join/" + id + "?tun=1", old},
+		{"self?tun=1", upgraded},
+		{"self", old},
+		{"self?tun=1", empty},
+		{"self?tun=1", service},
+	}
+	var calls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		i := int(calls.Add(1)) - 1
+		if i >= len(requests) || r.URL.RequestURI() != "/console/api/"+requests[i].action {
+			t.Errorf("unexpected request at step %d", i)
+			w.WriteHeader(400)
+			return
+		}
+		if i == 0 {
+			var in consoleJoinRequest
+			if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&in) != nil || !slices.Equal(in.Roles, grant.Roles) {
+				t.Error("expected inferred service and access roles")
+			}
+		} else if r.Method != "GET" {
+			t.Error("expected read-only poll or refresh")
+		}
+		json.NewEncoder(w).Encode(consoleResult[consoleJoinResult]{requests[i].result})
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "gw.yaml")
+	runCtl(srv, time.Second, "join", srv.URL, path, "--tun", "--transport=wss").check(t, 2)
+	runCtl(srv, time.Second, "join", srv.URL, path, "--tun", "--role=service", "--port=22").check(t, 2)
+	runCtl(srv, time.Second, "join", srv.URL, path, "--tun=false", "--role=access").check(t, 2)
+	run := func(args ...string) ctlOutput {
+		t.Helper()
+		out := runCtl(srv, 5*time.Second, append([]string{"join", srv.URL, path}, args...)...)
+		out.check(t, 0)
+		return out
+	}
+	checkOmitted := func(out ctlOutput, proxies int) string {
+		t.Helper()
+		cfg := checkCtlTun(t, path, true)
+		msg := strings.ToLower(out.err)
+		if !strings.Contains(msg, "warn") || !strings.Contains(msg, "tun") || len(cfg.Tunnel) != 1 || len(cfg.Http) != proxies {
+			t.Fatal("missing TUN warning or incorrect remaining listeners")
+		}
+		return cfg.Dialer["net"]
+	}
+	dialer := checkOmitted(run("--tun", "--port=22"), 1)
+	run("--refresh")
+	checkCtlTun(t, path, true, lan, route)
+	run("--refresh", "--tun=false")
+	if got := checkCtlTun(t, path, false); got.Dialer["net"] != dialer || len(got.Http) != 1 {
+		t.Fatal("disabling TUN changed device credentials or removed the proxy")
+	}
+	checkOmitted(run("--refresh", "--tun"), 1)
+	checkOmitted(run("--refresh"), 0)
+	if int(calls.Load()) != len(requests) {
+		t.Fatal("expected join, poll and four read-only refreshes")
+	}
+}
+
+func TestCtlTunBadResponse(t *testing.T) {
+	d := ctlDeclaration{roles: []string{"access"}, transport: "https", tun: true}
+	const a, b = "10.1.0.0/16", "10.2.0.0/16"
+	for _, tc := range []struct {
+		lan    string
+		routes []string
+	}{
+		{"8.8.0.0/16", []string{}},
+		{"10.3.0.0/24", []string{}},
+		{"10.3.0.1/16", []string{}},
+		{a, []string{a}},
+		{"", []string{"0.0.0.0/0"}},
+		{"", []string{"10.3.0.0/16"}},
+		{"", []string{b, a}},
+		{"", []string{a, a}},
+	} {
+		j := ctlRouteResult(ConsoleGrant{Roles: d.roles}, a, b)
+		j.Groups[0].LAN, j.TunRoutes = tc.lan, tc.routes
+		if data, e := d.config("net.example.com:443", "test", j); e == nil || data != "" {
+			t.Errorf("accepted LAN %q and routes %v", tc.lan, tc.routes)
+		}
+	}
+}

@@ -194,6 +194,7 @@ type TunConfig struct {
 	CaptivePortalProbeURL string   `json:"captive_portal_probe_url" yaml:"captive_portal_probe_url"`
 	Killswitch            bool     `json:"killswitch" yaml:"killswitch"`
 	Enabled               *bool    `json:"enabled" yaml:"enabled"`
+	Mesh                  bool     `json:"mesh" yaml:"mesh"`
 	Name                  string   `json:"name" yaml:"name"`
 	Address               string   `json:"address" yaml:"address"`
 	DisableIpv6           bool     `json:"disable_ipv6" yaml:"disable_ipv6"`
@@ -470,6 +471,10 @@ func NewConfig(filename string) (*Config, error) {
 		config.Tproxy[i].Forward.Dialer = read(config.Tproxy[i].Forward.Dialer)
 	}
 	for i := range config.Tun {
+		// Startup can install the killswitch before TunHandler.Load.
+		if tc := &config.Tun[i]; tc.Mesh && (tc.Enabled == nil || *tc.Enabled) {
+			return nil, errTunMeshUnsupported
+		}
 		config.Tun[i].Forward.Dialer = read(config.Tun[i].Forward.Dialer)
 	}
 	for i := range config.Tunnel {

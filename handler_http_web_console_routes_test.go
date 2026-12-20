@@ -177,7 +177,7 @@ func TestConsoleRouteAccessAndCascade(t *testing.T) {
 	consoleAPI(t, h, "set", `{"name":"pc","exit":"gw"}`, 200)
 	snap = s.snapshot.Load()
 	consoleAPI(t, h, "set", `{"name":"gw","routes":["10.0.0.64/26"]}`, 200)
-	if old := h.approved(snap, snap.byAddr[snap.byName["pc"]]); !slices.Equal(old.AvailableRoutes, []string{"10.0.0.0/25"}) {
+	if old := h.approved(snap, snap.byAddr[snap.byName["pc"]], false); !slices.Equal(old.AvailableRoutes, []string{"10.0.0.0/25"}) {
 		t.Fatal("mixed snapshots", old.AvailableRoutes)
 	}
 	pc = consoleDecode(t, consoleCheck(t, h, consoleRequest("join/"+id, "", consolePair), 200))
@@ -212,5 +212,41 @@ func TestConsoleRouteAccessAndCascade(t *testing.T) {
 	snap = reloaded.snapshot.Load()
 	if snap.byAddr[snap.byName["pc"]].exit != "" || snap.byAddr[gw.address].exitPort != 8888 || len(snap.routes) != 1 {
 		t.Fatal("incorrect persisted exits")
+	}
+}
+
+func TestConsoleTunRoutes(t *testing.T) {
+	cfg := newNetConfig(t)
+	writeNetFile(t, cfg.Https[0].Web[0].Console.DeviceTable, netGatewayRows())
+	h := testConsole(t, cfg)
+	const fields = `"roles":["service","access"],"routes":["10.0.0.0/24"]`
+	id := consoleRouteJoin(t, h, fields, 200)
+	const alias = "10.202.1.0/24"
+	body := fmt.Sprintf(`{"id":%q,"name":"pc","roles":["service","access"],"routes":["10.0.0.0/24 via `+alias+`"],"allow":"*"}`, id)
+	consoleAPI(t, h, "approve", body, 200)
+	all := []string{"10.0.0.0/24", alias}
+	if got := changeSelf(t, h); got.TunRoutes != nil || !slices.Equal(got.AvailableRoutes, all) {
+		t.Fatal("ordinary self changed")
+	}
+	check := func(got consoleJoinResult) {
+		t.Helper()
+		if !slices.Equal(got.AvailableRoutes, all) || !slices.Equal(got.TunRoutes, all[:1]) {
+			t.Fatalf("unexpected proxy and TUN routes: %v %v", got.AvailableRoutes, got.TunRoutes)
+		}
+	}
+	check(consoleDecode(t, consoleCheck(t, h, consoleRequest("join/"+id+"?tun=1", "", consolePair), 200)))
+	self := func() consoleJoinResult {
+		r := consoleRequest("self?tun=1", "", "")
+		r.SetBasicAuth("pc.liner", netTestToken)
+		return consoleDecode(t, consoleCheck(t, h, r, 200))
+	}
+	check(self())
+	r := changeRequest(fields)
+	r.URL.RawQuery = "tun=1"
+	r.RequestURI = r.URL.RequestURI()
+	check(consoleDecode(t, consoleCheck(t, h, r, 200)))
+	consoleAPI(t, h, "set", `{"name":"pc","allow":"pc"}`, 200)
+	if got := self(); !slices.Equal(got.AvailableRoutes, []string{alias}) || got.TunRoutes == nil || len(got.TunRoutes) != 0 {
+		t.Fatal("expected explicit empty TUN routes with only a self alias")
 	}
 }

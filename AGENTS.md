@@ -84,6 +84,12 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   declaration and record the exit port only once granted. Never send domain
   names through the unrestricted subnet dialer, even when DNS resolves them
   to an approved prefix.
+- `join --tun` stages a disabled mesh TUN alongside the existing proxy.
+  Keep active mesh TUN unsupported until platform routing and DNS are ready.
+  Only opt-in device responses include `tun_routes`. Derive these from the
+  same snapshot as `available_routes`, excluding the requesting gateway by
+  address even when it publishes aliases. Preserve the distinction between
+  an empty list and a missing field from an older server.
 - Defaults live at the point of use, never in a defaults table: zero means
   default, written as `cmp.Or(query, config, literal)`. Durations are integer
   seconds; a negative value usually disables the feature.
@@ -257,6 +263,10 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
 - HTTP/3 `CONNECT-UDP` relies on datagrams; keep client and server
   `EnableDatagrams` in sync.
 - SNI routing must not terminate TLS; keep `ErrTLSServerNameHijacked` intact.
+- In mesh TUN mode, classify explicit destination prefixes before private
+  address, process, domain and DNS handling. Pass the original TCP address
+  to net and drop UDP for those prefixes. Never add default-route halves or
+  physical bypass routes to the mesh prefix set.
 - TUN throughput choices (gVisor stack with gVisor GSO, high default MTU,
   batched I/O, buffer and headroom reuse) are deliberate. Do not reduce
   defaults as cleanup. TUN dial timeouts are setup-only.

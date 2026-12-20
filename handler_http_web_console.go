@@ -150,6 +150,7 @@ type consoleJoinResult struct {
 	*ConsoleGrant
 	Groups          []consoleSubnet `json:"groups,omitempty"`
 	AvailableRoutes []string        `json:"available_routes,omitzero"`
+	TunRoutes       []string        `json:"tun_routes,omitzero"`
 }
 
 type ConsoleGrant struct {
@@ -434,7 +435,7 @@ func (h *HTTPWebConsoleHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 				return
 			}
 			if action == "self" {
-				json.NewEncoder(w).Encode(consoleResult[consoleJoinResult]{h.approved(snap, d)})
+				json.NewEncoder(w).Encode(consoleResult[consoleJoinResult]{h.approved(snap, d, req.URL.Query().Get("tun") == "1")})
 				return
 			}
 			if !d.allowProxy {
@@ -590,7 +591,7 @@ func (h *HTTPWebConsoleHandler) invalidPoll() {
 	}
 }
 
-func (h *HTTPWebConsoleHandler) poll(id, key string, now time.Time) (consoleJoinResult, int) {
+func (h *HTTPWebConsoleHandler) poll(id, key string, now time.Time, tun bool) (consoleJoinResult, int) {
 	h.sweepJoins(now)
 	j := h.joins[id]
 	if j == nil || !checkNetPassword(key, j.pairing) {
@@ -603,7 +604,7 @@ func (h *HTTPWebConsoleHandler) poll(id, key string, now time.Time) (consoleJoin
 		snap := h.State.snapshot.Load()
 		d := snap.byAddr[snap.byName[j.approvedName]]
 		if d != nil && subtle.ConstantTimeCompare(d.password[:], j.token[:]) == 1 {
-			return h.approved(snap, d), 0
+			return h.approved(snap, d, tun), 0
 		}
 	}
 	return consoleJoinResult{Status: "expired"}, 0
@@ -651,9 +652,10 @@ func (h *HTTPWebConsoleHandler) anonymous(w http.ResponseWriter, req *http.Reque
 
 	var result consoleJoinResult
 	var status int
+	tun := req.URL.Query().Get("tun") == "1"
 	if id != "" {
 		h.State.writeMu.Lock()
-		result, status = h.poll(id, consoleBearer(req), time.Now())
+		result, status = h.poll(id, consoleBearer(req), time.Now(), tun)
 		h.State.writeMu.Unlock()
 		if status == 404 {
 			h.invalidPoll()
@@ -679,7 +681,7 @@ func (h *HTTPWebConsoleHandler) anonymous(w http.ResponseWriter, req *http.Reque
 				return
 			}
 		}
-		result, status = h.change(ip, device, in.consoleJoinRequest)
+		result, status = h.change(ip, device, in.consoleJoinRequest, tun)
 	} else {
 		// Ordinary joins must omit group, even an explicit null or empty string.
 		var in struct {
@@ -936,7 +938,7 @@ func (h *HTTPWebConsoleHandler) submit(ip netip.Addr, in consoleJoinRequest, sec
 	return h.queueJoin(ip, in, &consoleJoin{routes: routes, token: token, pairing: pairing}, now)
 }
 
-func (h *HTTPWebConsoleHandler) change(ip netip.Addr, device *netDevice, in consoleJoinRequest) (consoleJoinResult, int) {
+func (h *HTTPWebConsoleHandler) change(ip netip.Addr, device *netDevice, in consoleJoinRequest, tun bool) (consoleJoinResult, int) {
 	var result consoleJoinResult
 	pairing, ok := parseNetPassword(in.PairingSHA256)
 	if !ok {
@@ -999,7 +1001,7 @@ func (h *HTTPWebConsoleHandler) change(ip netip.Addr, device *netDevice, in cons
 	}
 	log.Info().Str("device", d.name).Str("action", "change").Msg("net console")
 	snap = s.snapshot.Load()
-	return h.approved(snap, snap.byAddr[d.address]), 0
+	return h.approved(snap, snap.byAddr[d.address], tun), 0
 }
 
 // Called under writeMu for both new devices and changes that need approval.
@@ -1067,7 +1069,7 @@ func (h *HTTPWebConsoleHandler) names(snap *netSnapshot, d *netDevice) consoleNa
 	return out
 }
 
-func (h *HTTPWebConsoleHandler) approved(snap *netSnapshot, d *netDevice) consoleJoinResult {
+func (h *HTTPWebConsoleHandler) approved(snap *netSnapshot, d *netDevice, tun bool) consoleJoinResult {
 	g := d.grant(nil)
 	out := consoleJoinResult{Status: "approved", ConsoleGrant: &g}
 	for _, name := range slices.Sorted(maps.Keys(h.State.groups)) {
@@ -1075,10 +1077,18 @@ func (h *HTTPWebConsoleHandler) approved(snap *netSnapshot, d *netDevice) consol
 	}
 	if d.allowProxy {
 		out.AvailableRoutes = []string{}
+		if tun {
+			out.TunRoutes = []string{}
+		}
 		for _, r := range snap.routes {
 			dst := snap.byAddr[r.address]
 			if d.allows(dst) {
-				out.AvailableRoutes = append(out.AvailableRoutes, r.prefix.String())
+				prefix := r.prefix.String()
+				out.AvailableRoutes = append(out.AvailableRoutes, prefix)
+				// Only the entry knows which visible aliases belong to this gateway.
+				if tun && r.address != d.address {
+					out.TunRoutes = append(out.TunRoutes, prefix)
+				}
 			}
 		}
 	}
@@ -1508,7 +1518,7 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 		}
 		snap = s.snapshot.Load()
 		saved := snap.byAddr[d.address]
-		out := h.approved(snap, saved)
+		out := h.approved(snap, saved, false)
 		if len(saved.aliases) != 0 {
 			out.Routes = consoleAliasStrings(saved.routes, saved.aliases)
 		}
