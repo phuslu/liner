@@ -195,3 +195,65 @@ func TestCtlTunBadResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestCtlTunAddressConflict(t *testing.T) {
+	const route = "198.19.0.0/24"
+	grant := ConsoleGrant{Roles: []string{"access"}}
+	result := ctlRouteResult(grant, route)
+	result.TunRoutes = []string{route}
+	var calls atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply := result
+		switch calls.Add(1) {
+		case 1:
+			reply = consoleJoinResult{Status: "pending", ID: "abcdefghijklmnopqrstuvwxyz", Code: "ABCDEFGH"}
+		case 2, 4:
+		case 3:
+			reply = ctlRouteResult(grant, "10.200.0.0/24")
+			reply.TunRoutes = reply.AvailableRoutes
+		default:
+			t.Error("unexpected request")
+		}
+		json.NewEncoder(w).Encode(consoleResult[consoleJoinResult]{reply})
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "mesh.yaml")
+	check := func(out ctlOutput) {
+		t.Helper()
+		out.check(t, 2)
+		for _, want := range []string{route, "198.18.0.0/15", "via"} {
+			if !strings.Contains(out.err, want) {
+				t.Errorf("missing conflict detail %s", want)
+			}
+		}
+	}
+	check(runCtl(srv, time.Second, "join", srv.URL, path, "--role=access", "--tun"))
+	proxy := checkCtlTun(t, path, true)
+	runCtl(srv, time.Second, "join", srv.URL, path, "--refresh").check(t, 0)
+	refreshed := checkCtlTun(t, path, true, "10.200.0.0/24")
+	if proxy.Dialer["net"] != refreshed.Dialer["net"] {
+		t.Fatal("changed device credentials")
+	}
+	before := must(os.ReadFile(path))
+	check(runCtl(srv, time.Second, "join", srv.URL, path, "--refresh"))
+	if string(before) != string(must(os.ReadFile(path))) {
+		t.Fatal("conflict overwrote working configuration")
+	}
+}
+
+func TestCtlTunConflictScope(t *testing.T) {
+	d := ctlDeclaration{roles: []string{"access"}, transport: "https", tun: true}
+	for _, route := range []string{"198.18.0.0/15", "198.18.0.1/32", "198.16.0.0/14"} {
+		j := ctlRouteResult(ConsoleGrant{Roles: d.roles}, route)
+		j.TunRoutes = []string{route}
+		if data, e := d.config("entry.example:443", "test", j); data != "" || e == nil || e.Code != "tun_conflict" {
+			t.Fatal("missed conflict", route)
+		}
+		j.TunRoutes = []string{}
+		j.Exit = "gateway"
+		cfg, _ := ctlRouteConfig(t, d, j)
+		if len(cfg.Tun) != 1 || !slices.Equal(cfg.Tun[0].Routes, []string{"0.0.0.0/0"}) {
+			t.Fatal("excluded or default route caused conflict")
+		}
+	}
+}

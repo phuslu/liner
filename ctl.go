@@ -1182,6 +1182,14 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 		}
 	}
 	data, e := decl.config(endpoint, token, result)
+	var conflict *ctlError
+	if !refresh && e != nil && e.Code == "tun_conflict" {
+		// Enrollment already consumed the join key. Keep the only copy of
+		// the device token and the declaration so --refresh can recover.
+		conflict = e
+		result.TunRoutes = nil
+		data, e = decl.config(endpoint, token, result)
+	}
 	if e != nil {
 		return e
 	}
@@ -1195,6 +1203,10 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 	file = nil
 	if e != nil {
 		return e
+	}
+	if conflict != nil {
+		conflict.Hint += ". Enrollment succeeded. The proxy configuration was saved without a TUN preview. Retry with --refresh"
+		return conflict
 	}
 	if decl.tun {
 		switch {
@@ -1540,6 +1552,17 @@ func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult) (str
 		for i, p := range prefixes {
 			if i > 0 && prefixes[i-1].Overlaps(p) {
 				return "", ctlBadResponse()
+			}
+		}
+		address, err := (&TunConfig{}).addressPrefix()
+		if err != nil {
+			return "", ctlBadResponse()
+		}
+		for _, p := range tunRoutes {
+			if p.Overlaps(address) {
+				return "", &ctlError{2, "tun_conflict",
+					fmt.Sprintf("mesh route %s overlaps TUN subnet %s", p, address.Masked()),
+					"ask the administrator to use a non-overlapping exit alias (real via alias) or change the group LAN"}
 			}
 		}
 		if selected {
