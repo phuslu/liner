@@ -188,6 +188,10 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   `auth_user.go`, comparing SHA-256 digests in constant time. Devices send
   `Authorization` for registration and `/console/api/self`, and
   `Proxy-Authorization` for access.
+- Only administrators assign exit route aliases (`real via alias`). Keep
+  gateway declarations and exit policies in real addresses. Advertise the
+  visible prefix to access clients. Authorize the selected gateway before
+  translating the destination and never route the translated address again.
 - Mesh handlers take the peer IP from `ri.RemoteAddr.Addr()`, never `RealIP`.
 - An optional group `lan` maps IPv4 host bits to the group's internal subnet
   at the entry. Keep the mapping out of the device table. A LAN match stays

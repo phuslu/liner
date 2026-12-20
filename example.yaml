@@ -339,6 +339,10 @@ tunnel:
   # Add --exit at join time to also offer a full TCP exit.
   # Once approved, an administrator can run:
   #   liner ctl list routes
+  #   liner ctl set gw --route '10.0.0.0/24 via 10.202.1.0/24' --yes
+  # Only administrators assign aliases (set, approve, key create).
+  # The gateway declares 10.0.0.0/24. Access clients receive 10.202.1.0/24.
+  # Use distinct aliases of the same prefix length for overlapping sites.
   #   liner ctl set laptop --exit gw
   #   liner ctl set laptop --exit none
   # After changes, refresh the affected devices and restart Liner.

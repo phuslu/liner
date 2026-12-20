@@ -136,6 +136,9 @@ func (c *ctlRun) help(topic string) {
 		"key-file":  "read a single-use join key from PATH or - for standard input. An omitted exit port uses the key binding",
 		"ttl":       "positive Go duration before the join key expires (default 1h)",
 	}
+	if topic == "approve" || topic == "set" || topic == "key create" {
+		descriptions["route"] += ". Map equal-sized networks with '192.168.1.0/24 via 10.202.1.0/24' (real via alias)"
+	}
 	switch topic {
 	case "join", "key create":
 		descriptions["role"] += ". A new service declaration requires --port, --route or --exit"
@@ -399,7 +402,7 @@ func (c *ctlRun) remote() *ctlError {
 	if !ok {
 		return c.usage("expected at most 32 distinct ports in 1-65535")
 	}
-	routes, ok := ctlRoutes(f["route"])
+	routes, ok := ctlRoutes(f["route"], c.cmd == "approve" || c.cmd == "set" || c.cmd == "key create")
 	if !ok {
 		return c.usage("expected at most 16 non-overlapping IPv4 networks")
 	}
@@ -468,9 +471,13 @@ func ctlPortString(ports []uint16) string {
 	return strings.Join(items, ",")
 }
 
-func ctlRoutes(s string) ([]string, bool) {
+func ctlRoutes(s string, admin bool) ([]string, bool) {
 	if s == "" {
 		return []string{}, true
+	}
+	if admin {
+		prefixes, aliases, ok := consoleAliasRoutes(strings.Split(s, ","))
+		return consoleAliasStrings(prefixes, aliases), ok
 	}
 	prefixes, ok := consoleRoutes(strings.Split(s, ","))
 	return consoleRouteStrings(prefixes), ok
@@ -620,8 +627,9 @@ func ctlValidKeyInfo(k consoleKeyInfo) bool {
 			return false
 		}
 	}
-	_, ok := consoleCapabilities(k.Roles, k.Ports, k.Routes, k.ExitNode, k.ExitPort)
-	return ok && (k.ExitNode || len(k.Routes) != 0) == (k.ExitPort != 0)
+	_, _, ok := consoleAliasRoutes(k.Routes)
+	exit := k.ExitNode || len(k.Routes) != 0
+	return ok && exit == (k.ExitPort != 0) && validConsoleCapabilities(k.Roles, k.Ports, exit, k.ExitPort)
 }
 
 func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlError {
@@ -1022,7 +1030,7 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 		if !ok || len(decl.roles) > 0 && !validConsoleRoles(decl.roles) {
 			return c.usage("invalid join declaration")
 		}
-		decl.routes, ok = ctlRoutes(values["routes"])
+		decl.routes, ok = ctlRoutes(values["routes"], false)
 		if !ok {
 			return c.usage("invalid routes in join declaration")
 		}

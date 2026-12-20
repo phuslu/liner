@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -46,10 +47,12 @@ type netGroup struct {
 
 // The indexes and their records are read-only after parsing.
 type netSnapshot struct {
-	byName map[string]netip.Addr
-	byAddr map[netip.Addr]*netDevice
-	lans   []netLAN
-	routes []netRoute
+	byName      map[string]netip.Addr
+	byAddr      map[netip.Addr]*netDevice
+	lans        []netLAN
+	routes      []netRoute // Visible prefixes only.
+	realByAlias map[netip.Prefix]netip.Prefix
+	direct      []netRoute // Aliased real prefixes. An invalid address blocks fallback.
 }
 
 type netLAN struct {
@@ -76,8 +79,12 @@ func (snap *netSnapshot) overlapsLAN(p netip.Prefix) bool {
 }
 
 func (l netLAN) internalAddr(ip netip.Addr) netip.Addr {
+	return replaceNetPrefix(ip, l.prefix, l.subnet)
+}
+
+func replaceNetPrefix(ip netip.Addr, prefix, subnet netip.Prefix) netip.Addr {
 	// Equal-length network prefixes have zero host bits, even across partial bytes.
-	addr, from, to := ip.As4(), l.prefix.Addr().As4(), l.subnet.Addr().As4()
+	addr, from, to := ip.As4(), prefix.Addr().As4(), subnet.Addr().As4()
 	for i := range addr {
 		addr[i] ^= from[i] ^ to[i]
 	}
@@ -89,19 +96,27 @@ type netRoute struct {
 	address netip.Addr // publish may replace the device pointer in byAddr.
 }
 
-func (snap *netSnapshot) lookupRoute(ip netip.Addr) (*netDevice, netip.Prefix) {
-	ip = ip.Unmap()
-	i, found := slices.BinarySearchFunc(snap.routes, ip, func(r netRoute, ip netip.Addr) int {
+func searchNetRoute(routes []netRoute, ip netip.Addr) (int, bool) {
+	return slices.BinarySearchFunc(routes, ip, func(r netRoute, ip netip.Addr) int {
+		if r.prefix.Contains(ip) {
+			return 0
+		}
 		return r.prefix.Addr().Compare(ip)
 	})
-	if !found {
-		i--
+}
+
+// A prefix without a device is a hidden real network, never a full-exit miss.
+func (snap *netSnapshot) lookupRoute(ip netip.Addr) (*netDevice, netip.Prefix) {
+	ip = ip.Unmap()
+	if i, ok := searchNetRoute(snap.routes, ip); ok {
+		r := snap.routes[i]
+		return snap.byAddr[r.address], r.prefix
 	}
-	if i < 0 || !snap.routes[i].prefix.Contains(ip) {
-		return nil, netip.Prefix{}
+	if i, ok := searchNetRoute(snap.direct, ip); ok {
+		r := snap.direct[i]
+		return snap.byAddr[r.address], r.prefix
 	}
-	r := snap.routes[i]
-	return snap.byAddr[r.address], r.prefix
+	return nil, netip.Prefix{}
 }
 
 type netDevice struct {
@@ -114,6 +129,7 @@ type netDevice struct {
 	ports       []uint16
 	allowNames  []string
 	routes      []netip.Prefix
+	aliases     map[netip.Prefix]netip.Prefix
 	exitNode    bool
 	exit        string
 	exitPort    uint16
@@ -529,8 +545,31 @@ func parseNetPorts(s string) ([]uint16, error) {
 }
 
 func parseNetRoutes(s string) ([]netip.Prefix, error) {
+	routes, _, err := parseNetRouteList(s, false)
+	return routes, err
+}
+
+func parseNetAliasRoutes(raw string) ([]netip.Prefix, map[netip.Prefix]netip.Prefix, error) {
+	routes, aliases, err := parseNetRouteList(raw, true)
+	if err != nil || len(routes) < 2 {
+		return routes, aliases, err
+	}
+	// Preserve the device's CSV order for grants and generation comparisons.
+	sorted := slices.Clone(routes)
+	slices.SortFunc(sorted, func(a, b netip.Prefix) int {
+		return a.Addr().Compare(b.Addr())
+	})
+	for i, p := range sorted {
+		if i > 0 && sorted[i-1].Overlaps(p) {
+			return nil, nil, errors.New("overlapping device routes")
+		}
+	}
+	return routes, aliases, nil
+}
+
+func parseNetRouteList(s string, allowAliases bool) ([]netip.Prefix, map[netip.Prefix]netip.Prefix, error) {
 	if s == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	excluded := [...]netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
@@ -539,29 +578,51 @@ func parseNetRoutes(s string) ([]netip.Prefix, error) {
 		netip.MustParsePrefix("224.0.0.0/4"),
 		netip.MustParsePrefix("240.0.0.0/4"),
 	}
-	var routes []netip.Prefix
-	for part := range strings.SplitSeq(s, "|") {
-		if len(routes) == 16 {
-			return nil, errors.New("too many routes")
-		}
+	parse := func(part string, allowMapped bool) (netip.Prefix, error) {
 		p, err := netip.ParsePrefix(part)
 		if err != nil || p != p.Masked() {
-			return nil, errors.New("invalid route prefix")
+			return netip.Prefix{}, errors.New("invalid route prefix")
 		}
-		if p.Addr().Is4In6() {
+		if allowMapped && p.Addr().Is4In6() {
 			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
 		}
 		if !p.Addr().Is4() {
-			return nil, errors.New("route must be IPv4")
+			return netip.Prefix{}, errors.New("route must be IPv4")
 		}
 		for _, block := range excluded {
 			if p.Overlaps(block) {
-				return nil, errors.New("route overlaps reserved range")
+				return netip.Prefix{}, errors.New("route overlaps reserved range")
 			}
+		}
+		return p, nil
+	}
+	var routes []netip.Prefix
+	var aliases map[netip.Prefix]netip.Prefix
+	for part := range strings.SplitSeq(s, "|") {
+		if len(routes) == 16 {
+			return nil, nil, errors.New("too many routes")
+		}
+		real, via, ok := strings.Cut(part, " via ")
+		if ok && !allowAliases {
+			return nil, nil, errors.New("invalid route prefix")
+		}
+		p, err := parse(real, !ok)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok {
+			alias, err := parse(via, false)
+			if err != nil || alias.Bits() != p.Bits() || alias.Overlaps(p) {
+				return nil, nil, errors.New("invalid route alias")
+			}
+			if aliases == nil {
+				aliases = make(map[netip.Prefix]netip.Prefix)
+			}
+			aliases[p] = alias
 		}
 		routes = append(routes, p)
 	}
-	return routes, nil
+	return routes, aliases, nil
 }
 
 func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, error) {
@@ -669,11 +730,19 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 			d.allowNames = strings.Split(allow, "|")
 		}
 		if i, ok := columns["routes"]; ok {
-			d.routes, err = parseNetRoutes(row[i])
+			d.routes, d.aliases, err = parseNetAliasRoutes(row[i])
 			if err != nil {
 				return nil, fmt.Errorf("line %d: routes: %w", line, err)
 			}
 			for _, p := range d.routes {
+				if alias, ok := d.aliases[p]; ok {
+					if snapshot.realByAlias == nil {
+						snapshot.realByAlias = make(map[netip.Prefix]netip.Prefix)
+					}
+					snapshot.realByAlias[alias] = p
+					snapshot.direct = append(snapshot.direct, netRoute{p, addr})
+					p = alias
+				}
 				if snapshot.overlapsLAN(p) {
 					return nil, fmt.Errorf("line %d: route %s overlaps lan", line, p)
 				}
@@ -724,6 +793,26 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 			return nil, errors.New("overlapping device routes")
 		}
 	}
+
+	// Overlapping CIDRs nest. Sort parents first and keep the entire outer
+	// prefix blocked, including addresses outside any conflicting child.
+	slices.SortFunc(snapshot.direct, func(a, b netRoute) int {
+		return cmp.Or(a.prefix.Addr().Compare(b.prefix.Addr()), cmp.Compare(a.prefix.Bits(), b.prefix.Bits()))
+	})
+	direct := snapshot.direct[:0]
+	for _, r := range snapshot.direct {
+		if n := len(direct); n > 0 && direct[n-1].prefix.Overlaps(r.prefix) {
+			direct[n-1].address = netip.Addr{}
+			continue
+		}
+		// Search returns the containing visible route or the next one.
+		i, _ := searchNetRoute(snapshot.routes, r.prefix.Addr())
+		if snapshot.overlapsLAN(r.prefix) || i < len(snapshot.routes) && snapshot.routes[i].prefix.Overlaps(r.prefix) {
+			r.address = netip.Addr{}
+		}
+		direct = append(direct, r)
+	}
+	snapshot.direct = direct
 	return snapshot, nil
 }
 
@@ -979,7 +1068,7 @@ func (s *netState) publish(next *netSnapshot, info os.FileInfo) {
 			if prev != nil && prev.name == d.name && prev.group == d.group && prev.password == d.password &&
 				prev.allowTunnel == d.allowTunnel && prev.allowProxy == d.allowProxy &&
 				slices.Equal(prev.ports, d.ports) && slices.Equal(prev.allowNames, d.allowNames) &&
-				slices.Equal(prev.routes, d.routes) && prev.exitNode == d.exitNode &&
+				slices.Equal(prev.routes, d.routes) && maps.Equal(prev.aliases, d.aliases) && prev.exitNode == d.exitNode &&
 				prev.exit == d.exit && prev.exitPort == d.exitPort {
 				next.byAddr[addr] = prev
 				continue
@@ -1786,6 +1875,7 @@ type netExitTarget struct {
 func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netRegistration, netExitTarget, string) {
 	var dst *netDevice
 	var exit netExitTarget
+	var target netip.AddrPort
 	var buf [21]byte
 	var key string
 	if normalized, ok := normalizeNetName(host); ok {
@@ -1818,10 +1908,14 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 			key = string(netip.AddrPortFrom(ip, ap.Port()).AppendTo(buf[:0]))
 		} else {
 			dst, exit.route = snap.lookupRoute(ip)
+			if dst == nil && exit.route.IsValid() {
+				return nil, exit, "hidden route"
+			}
 			if dst == nil && !isPublicIP(ip) {
 				return nil, exit, "non-public address"
 			}
-			exit.target = netip.AddrPortFrom(ip, ap.Port()).String()
+			target = netip.AddrPortFrom(ip, ap.Port())
+			exit.target = host
 		}
 	} else {
 		// The HTTP dialer writes the authority directly into its CONNECT line.
@@ -1877,6 +1971,14 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 		if r == nil || r.name != dst.name || r.generation.Load() != dst.generation {
 			return nil, exit, "offline"
 		}
+		if target.IsValid() {
+			// Translate only on the authorized exit. Never route the restored IP again.
+			if real, ok := snap.realByAlias[exit.route]; ok {
+				ip := replaceNetPrefix(target.Addr(), exit.route, real)
+				target = netip.AddrPortFrom(ip, target.Port())
+			}
+			exit.target = target.String()
+		}
 		return r, exit, ""
 	}
 	return nil, exit, "outside allow_names"
@@ -1890,9 +1992,13 @@ func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 	var receive, transmit int64
 	defer func() {
 		if reason != "" {
-			log.Warn().Xid("trace_id", ri.TraceID).NetIPAddrPort("server_addr", ri.ServerAddr).
+			event := log.Warn().Xid("trace_id", ri.TraceID).NetIPAddrPort("server_addr", ri.ServerAddr).
 				NetIPAddr("remote_ip", ip).Str("username", username).Str("http_host", req.Host).
-				Str("reason", reason).Msg("net forward failed")
+				Str("reason", reason)
+			if exit.device != "" && exit.target != req.Host {
+				event.Str("exit_device", exit.device).Str("target", exit.target)
+			}
+			event.Msg("net forward failed")
 		}
 		if h.Config.Forward.Log {
 			event := h.DataLogger.Log().Str("logger", "forward").Xid("trace_id", ri.TraceID).
