@@ -233,7 +233,7 @@ function edit(action,item){
   address.readOnly=approve&&!!item.address
   ports=field('授权端口',item.ports.join(','),null,issue?'逗号分隔。服务角色至少绑定端口、网段或全量出口其中一项。':'逗号分隔，只能收窄。留空收回全部端口。')
   if(issue){
-   routes=field('路由网段','',null,'多个 IPv4 网段用逗号分隔')
+   routes=field('路由网段','',null,'逗号分隔。可用 192.168.1.0/24 via 10.202.1.0/24 指定等长别名。')
    full=field('提供全量出口','否',['否','是'])
    exitPort=field('出口端口','',null,'有出口时默认为 3128')
    exitPort.type='number'
@@ -242,7 +242,7 @@ function edit(action,item){
    ttl=field('有效期','1h',null,'例如 30m、1h 或 24h')
   }
   if(item.exit_port)field('出口端口',item.exit_port).readOnly=true
-  if(item.routes?.length)routes=field('路由网段',item.routes.join(','),null,'逗号分隔，只能收窄。留空收回全部网段。')
+  if(item.routes?.length)routes=field('路由网段',item.routes.join(','),null,'逗号分隔，真实网段只能收窄。用「真实网段 via 等长别名网段」设置别名。留空收回全部网段。')
   if(item.exit_node)full=field('提供全量出口','是',['是','否'],set?'关闭会清除所有设备对该出口的选择。':'')
   if(set&&item.roles.includes('access')){
    exit=field('选用全量出口',item.exit||'none',['none',...devices.filter(d=>d.exit_node).map(d=>d.name)],'所选设备必须在访问范围内。')

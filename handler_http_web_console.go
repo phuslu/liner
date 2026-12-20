@@ -232,6 +232,7 @@ type consoleKey struct {
 	consoleKeyInfo
 	digest  [sha256.Size]byte
 	routes  []netip.Prefix
+	aliases map[netip.Prefix]netip.Prefix
 	address netip.Addr
 	joinID  string
 }
@@ -704,24 +705,27 @@ func validConsolePorts(ports []uint16) bool {
 }
 
 func consoleRoutes(routes []string) ([]netip.Prefix, bool) {
+	prefixes, aliases, ok := consoleAliasRoutes(routes)
+	if !ok || len(aliases) != 0 {
+		return nil, false
+	}
+	return prefixes, true
+}
+
+func consoleAliasRoutes(routes []string) ([]netip.Prefix, map[netip.Prefix]netip.Prefix, bool) {
 	for _, route := range routes {
 		if route == "" || strings.Contains(route, "|") {
-			return nil, false
+			return nil, nil, false
 		}
 	}
-	prefixes, err := parseNetRoutes(strings.Join(routes, "|"))
+	prefixes, aliases, err := parseNetAliasRoutes(strings.Join(routes, "|"))
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	slices.SortFunc(prefixes, func(a, b netip.Prefix) int {
 		return a.Addr().Compare(b.Addr())
 	})
-	for i, p := range prefixes {
-		if i > 0 && prefixes[i-1].Overlaps(p) {
-			return nil, false
-		}
-	}
-	return prefixes, true
+	return prefixes, aliases, true
 }
 
 func consoleRoutesSubset(routes, limit []netip.Prefix) bool {
@@ -742,26 +746,55 @@ func consoleRoutesSubset(routes, limit []netip.Prefix) bool {
 }
 
 func consoleRouteStrings(routes []netip.Prefix) []string {
+	return consoleAliasStrings(routes, nil)
+}
+
+func consoleAliasStrings(routes []netip.Prefix, aliases map[netip.Prefix]netip.Prefix) []string {
 	out := make([]string, len(routes))
 	for i, p := range routes {
 		out[i] = p.String()
+		if alias, ok := aliases[p]; ok {
+			out[i] += " via " + alias.String()
+		}
 	}
 	return out
 }
 
-func consoleCapabilities(roles []string, ports []uint16, routes []string, exitNode bool, exitPort uint16) ([]netip.Prefix, bool) {
-	exit := exitNode || len(routes) != 0
-	if !validConsoleRoles(roles) || !validConsolePorts(ports) || slices.Contains(roles, "service") != (len(ports) > 0 || exit) {
-		return nil, false
-	}
-	if exit {
-		if len(ports) == 32 || slices.Contains(ports, exitPort) {
-			return nil, false
+func consoleInheritAliases(routes []netip.Prefix, aliases map[netip.Prefix]netip.Prefix) (map[netip.Prefix]netip.Prefix, bool) {
+	var next map[netip.Prefix]netip.Prefix
+	for real, alias := range aliases {
+		for _, p := range routes {
+			if !real.Overlaps(p) {
+				continue
+			}
+			// A set-wise subset may merge routes across an alias boundary.
+			if p.Bits() < real.Bits() {
+				return nil, false
+			}
+			if next == nil {
+				next = make(map[netip.Prefix]netip.Prefix)
+			}
+			next[p] = netip.PrefixFrom(replaceNetPrefix(p.Addr(), real, alias), p.Bits())
 		}
-	} else if exitPort != 0 {
+	}
+	return next, true
+}
+
+func consoleCapabilities(roles []string, ports []uint16, routes []string, exitNode bool, exitPort uint16) ([]netip.Prefix, bool) {
+	if !validConsoleCapabilities(roles, ports, exitNode || len(routes) != 0, exitPort) {
 		return nil, false
 	}
 	return consoleRoutes(routes)
+}
+
+func validConsoleCapabilities(roles []string, ports []uint16, exit bool, exitPort uint16) bool {
+	if !validConsoleRoles(roles) || !validConsolePorts(ports) || slices.Contains(roles, "service") != (len(ports) > 0 || exit) {
+		return false
+	}
+	if exit {
+		return len(ports) < 32 && !slices.Contains(ports, exitPort)
+	}
+	return exitPort == 0
 }
 
 func (h *HTTPWebConsoleHandler) submit(ip netip.Addr, in consoleJoinRequest, secret string) (consoleJoinResult, int) {
@@ -835,10 +868,14 @@ func (h *HTTPWebConsoleHandler) submit(ip netip.Addr, in consoleJoinRequest, sec
 		if !consoleRoutesSubset(routes, key.routes) {
 			return result, 403
 		}
+		aliases, ok := consoleInheritAliases(routes, key.aliases)
+		if !ok {
+			return result, 403
+		}
 		d := &netDevice{
 			name: key.Name, group: key.Group, password: token, ports: in.Ports,
 			allowTunnel: slices.Contains(in.Roles, "service"), allowProxy: slices.Contains(in.Roles, "access"),
-			routes: routes, exitNode: in.ExitNode, exitPort: exitPort,
+			routes: routes, aliases: aliases, exitNode: in.ExitNode, exitPort: exitPort,
 		}
 		if key.Allow != "" {
 			d.allowNames = strings.Split(key.Allow, "|")
@@ -914,11 +951,12 @@ func (h *HTTPWebConsoleHandler) change(ip netip.Addr, device *netDevice, in cons
 	d.allowTunnel = slices.Contains(in.Roles, "service")
 	d.allowProxy = slices.Contains(in.Roles, "access")
 	d.ports, d.routes, d.exitNode = in.Ports, routes, in.ExitNode
+	d.aliases, ok = consoleInheritAliases(routes, prev.aliases)
 	_, subset := consolePorts(&in.Ports, prev.ports)
 	if d.allowTunnel && !prev.allowTunnel || d.allowProxy && !prev.allowProxy || d.exitNode && !prev.exitNode ||
-		!subset || !consoleRoutesSubset(routes, prev.routes) {
+		!subset || !ok || !consoleRoutesSubset(routes, prev.routes) {
 		return h.queueJoin(ip, in, &consoleJoin{
-			consolePending: consolePending{Current: new(prev.grant())},
+			consolePending: consolePending{Current: new(prev.grant(prev.aliases))},
 			generation:     prev.generation, routes: routes, token: prev.password, pairing: pairing,
 		}, now)
 	}
@@ -971,10 +1009,10 @@ func (h *HTTPWebConsoleHandler) queueJoin(ip netip.Addr, in consoleJoinRequest, 
 	return consoleJoinResult{Status: pending.status, ID: pending.ID, Code: pending.Code}, 0
 }
 
-func (d *netDevice) grant() ConsoleGrant {
+func (d *netDevice) grant(aliases map[netip.Prefix]netip.Prefix) ConsoleGrant {
 	g := ConsoleGrant{
 		Name: d.name, Group: d.group, Address: d.address.String(), Ports: append([]uint16{}, d.ports...), Allow: strings.Join(d.allowNames, "|"),
-		Routes: consoleRouteStrings(d.routes), ExitNode: d.exitNode, ExitPort: d.exitPort, Exit: d.exit,
+		Routes: consoleAliasStrings(d.routes, aliases), ExitNode: d.exitNode, ExitPort: d.exitPort, Exit: d.exit,
 	}
 	if d.allowTunnel {
 		g.Roles = append(g.Roles, "service")
@@ -986,7 +1024,7 @@ func (d *netDevice) grant() ConsoleGrant {
 }
 
 func (h *HTTPWebConsoleHandler) approved(snap *netSnapshot, d *netDevice) consoleJoinResult {
-	g := d.grant()
+	g := d.grant(nil)
 	out := consoleJoinResult{Status: "approved", ConsoleGrant: &g}
 	for _, name := range slices.Sorted(maps.Keys(h.State.groups)) {
 		out.Groups = append(out.Groups, h.State.groups[name].consoleSubnet(name))
@@ -1014,20 +1052,32 @@ func (h *HTTPWebConsoleHandler) allocateNew(snap *netSnapshot, d *netDevice, req
 	return h.allocate(snap, d, requested, key)
 }
 
+func consoleAliasConflict(routes []netip.Prefix, aliases map[netip.Prefix]netip.Prefix) bool {
+	for real, alias := range aliases {
+		for _, other := range routes {
+			if other != real && alias.Overlaps(cmp.Or(aliases[other], other)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func consoleRouteConflict(snap *netSnapshot, d *netDevice) bool {
-	for _, p := range d.routes {
+	if consoleAliasConflict(d.routes, d.aliases) {
+		return true
+	}
+	// A set may also move the device to a different address.
+	old := snap.byName[d.name]
+	for _, real := range d.routes {
+		p := cmp.Or(d.aliases[real], real)
 		if snap.overlapsLAN(p) {
 			return true
 		}
-		i, _ := slices.BinarySearchFunc(snap.routes, p.Addr(), func(r netRoute, addr netip.Addr) int {
-			return r.prefix.Addr().Compare(addr)
-		})
-		if i > 0 && snap.routes[i-1].prefix.Overlaps(p) {
-			i--
-		}
+		i, _ := searchNetRoute(snap.routes, p.Addr())
 		// A wider prefix can cover both this device's old routes and another device's.
 		for ; i < len(snap.routes) && snap.routes[i].prefix.Overlaps(p); i++ {
-			if snap.routes[i].address != d.address {
+			if snap.routes[i].address != old {
 				return true
 			}
 		}
@@ -1097,12 +1147,9 @@ func consolePorts(ports *[]uint16, current []uint16) ([]uint16, bool) {
 	return *ports, true
 }
 
-func consoleNarrowRoutes(routes *[]string, current []netip.Prefix) ([]netip.Prefix, bool) {
-	if routes == nil {
-		return current, true
-	}
-	next, ok := consoleRoutes(*routes)
-	return next, ok && consoleRoutesSubset(next, current)
+func consoleNarrowRoutes(routes []string, current []netip.Prefix) ([]netip.Prefix, map[netip.Prefix]netip.Prefix, bool) {
+	next, aliases, ok := consoleAliasRoutes(routes)
+	return next, aliases, ok && consoleRoutesSubset(next, current)
 }
 
 // Called under writeMu. A short TTL must not cut off retries during pickup.
@@ -1132,9 +1179,13 @@ func (h *HTTPWebConsoleHandler) createKey(in consoleKeyRequest, user string, now
 	if in.ExitNode || len(in.Routes) != 0 {
 		port = cmp.Or(port, 3128)
 	}
-	routes, ok := consoleCapabilities(in.Roles, in.Ports, in.Routes, in.ExitNode, port)
-	if !ok {
+	routes, aliases, ok := consoleAliasRoutes(in.Routes)
+	if !ok || !validConsoleCapabilities(in.Roles, in.Ports, in.ExitNode || len(routes) != 0, port) {
 		return nil, 400
+	}
+	// A key binds an upper limit. Check the granted subset against the snapshot at consumption.
+	if consoleAliasConflict(routes, aliases) {
+		return nil, 409
 	}
 	snap := h.State.snapshot.Load()
 	if _, exists := snap.byName[in.Name]; exists {
@@ -1163,10 +1214,10 @@ func (h *HTTPWebConsoleHandler) createKey(in consoleKeyRequest, user string, now
 	k := &consoleKey{
 		consoleKeyInfo: consoleKeyInfo{
 			ID: id, Name: in.Name, Group: group, Address: in.Address, Roles: in.Roles,
-			Ports: append([]uint16{}, in.Ports...), Routes: consoleRouteStrings(routes),
+			Ports: append([]uint16{}, in.Ports...), Routes: consoleAliasStrings(routes, aliases),
 			ExitNode: in.ExitNode, ExitPort: port, Allow: allow, Expires: now.Add(ttl),
 		},
-		digest: sha256.Sum256(s2b(secret)), routes: routes, address: d.address,
+		digest: sha256.Sum256(s2b(secret)), routes: routes, aliases: aliases, address: d.address,
 	}
 	h.keys[id] = k
 	if k.address.IsValid() {
@@ -1256,7 +1307,7 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 				return nil, 400
 			}
 			d = *prev
-			d.ports, d.routes, d.exitNode = nil, nil, false
+			d.ports, d.routes, d.aliases, d.exitNode = nil, nil, nil, false
 		} else {
 			d.group = cmp.Or(approve.Group, "default")
 			d.password = j.token
@@ -1278,15 +1329,22 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 		if !ok || !d.allowTunnel && approve.Ports != nil && len(ports) > 0 {
 			return nil, 400
 		}
-		routes, ok := consoleNarrowRoutes(approve.Routes, j.routes)
-		if !ok || !d.allowTunnel && approve.Routes != nil && len(routes) > 0 ||
+		if !d.allowTunnel && approve.Routes != nil && len(*approve.Routes) > 0 ||
 			approve.ExitPort != nil && *approve.ExitPort != j.ExitPort ||
 			approve.ExitNode != nil && *approve.ExitNode && (!j.ExitNode || !d.allowTunnel) {
 			return nil, 400
 		}
 		if d.allowTunnel {
 			d.ports = ports
-			d.routes = routes
+			d.routes = j.routes
+			if approve.Routes != nil {
+				d.routes, d.aliases, ok = consoleNarrowRoutes(*approve.Routes, j.routes)
+			} else if prev != nil {
+				d.aliases, ok = consoleInheritAliases(j.routes, prev.aliases)
+			}
+			if !ok {
+				return nil, 400
+			}
 			d.exitNode = j.ExitNode && (approve.ExitNode == nil || *approve.ExitNode)
 			if d.hasExit() {
 				d.exitPort = j.ExitPort
@@ -1339,9 +1397,14 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 				return nil, 400
 			}
 			d.ports = ports
-			d.routes, ok = consoleNarrowRoutes(set.Routes, d.routes)
-			if !ok {
-				return nil, 400
+			if set.Routes != nil {
+				d.routes, d.aliases, ok = consoleNarrowRoutes(*set.Routes, prev.routes)
+				if !ok {
+					return nil, 400
+				}
+				if consoleRouteConflict(snap, &d) {
+					return nil, 409
+				}
 			}
 			if set.ExitNode != nil {
 				if *set.ExitNode {
@@ -1400,7 +1463,12 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 			j.status, j.approvedName = "approved", d.name
 		}
 		snap = s.snapshot.Load()
-		result = h.approved(snap, snap.byAddr[d.address])
+		saved := snap.byAddr[d.address]
+		out := h.approved(snap, saved)
+		if len(saved.aliases) != 0 {
+			out.Routes = consoleAliasStrings(saved.routes, saved.aliases)
+		}
+		result = out
 	}
 	log.Info().Str("console_user", user).Str("device", d.name).Str("action", action).Msg("net console")
 	return result, 0
@@ -1457,7 +1525,7 @@ func (h *HTTPWebConsoleHandler) save(rows map[netip.Addr]*netDevice, rename func
 		for i, p := range d.ports {
 			ports[i] = strconv.Itoa(int(p))
 		}
-		routes := consoleRouteStrings(d.routes)
+		routes := consoleAliasStrings(d.routes, d.aliases)
 		exit := d.exit
 		if removed[exit] {
 			exit = ""
@@ -1602,7 +1670,7 @@ func (h *HTTPWebConsoleHandler) view(action string) any {
 			}
 			_, online := s.exits.Load(d.name)
 			out.Items = append(out.Items, consoleRoute{
-				Name: d.name, Routes: consoleRouteStrings(d.routes), ExitNode: d.exitNode, ExitPort: d.exitPort, Online: online,
+				Name: d.name, Routes: consoleAliasStrings(d.routes, d.aliases), ExitNode: d.exitNode, ExitPort: d.exitPort, Online: online,
 			})
 		}
 		s.mu.Unlock()
@@ -1639,7 +1707,7 @@ func (h *HTTPWebConsoleHandler) view(action string) any {
 		for _, name := range slices.Sorted(maps.Keys(snap.byName)) {
 			item := accounts[name]
 			d := snap.byAddr[snap.byName[name]]
-			item.ConsoleGrant = d.grant()
+			item.ConsoleGrant = d.grant(d.aliases)
 			if last := d.recent.Load(); last != nil {
 				item.LastAuth = last.at.UTC().Format(time.RFC3339)
 				item.RemoteIP = last.ip.String()
