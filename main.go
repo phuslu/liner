@@ -39,6 +39,7 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	http3qlog "github.com/quic-go/quic-go/http3/qlog"
 	"github.com/quic-go/quic-go/qlog"
 	"github.com/robfig/cron/v3"
 	"github.com/smallnest/ringbuffer"
@@ -137,7 +138,7 @@ func main() {
 
 	config, err := NewConfig(filename)
 	if err != nil {
-		log.Fatal().Err(err).Str("filename", filename).Msg("NewConfig() error")
+		log.Fatal().Err(err).Str("filename", redactURL(filename)).Msg("NewConfig() error")
 		os.Exit(1)
 	}
 
@@ -541,7 +542,7 @@ func main() {
 				Dialer:         underlay,
 			}
 		default:
-			log.Fatal().Str("dialer_scheme", u.Scheme).Msgf("unsupported dialer=%+v", u)
+			log.Fatal().Str("dialer_scheme", u.Scheme).Msgf("unsupported dialer=%s", redactURL(u.String()))
 		}
 		return nil
 	}
@@ -556,7 +557,7 @@ func main() {
 			}
 			u, err := url.Parse(line)
 			if err != nil {
-				log.Fatal().Err(err).Str("dialer_url", s).Msg("parse dailer url failed")
+				log.Fatal().Err(errors.New("invalid dialer URL")).Str("dialer_name", name).Str("dialer_url", "[redacted]").Msg("parse dailer url failed")
 			}
 			d = dialerof(u, d)
 		}
@@ -912,7 +913,7 @@ func main() {
 					MaxIncomingStreams:         16384, // for long running http3 dialers and tunnels
 					MaxStreamReceiveWindow:     12 * 1024 * 1024,
 					MaxConnectionReceiveWindow: 200 * 1024 * 1024,
-					Tracer:                     qlog.DefaultConnectionTracer,
+					Tracer:                     http3qlog.RedactHeaders(qlog.DefaultConnectionTracer, redactHeader),
 					BBROptions:                 quic.BBROptions{FlexibleAppLimited: true},
 				},
 				ConnContext: tlsConfigurator.HTTP3ConnContext,

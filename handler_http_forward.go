@@ -247,7 +247,7 @@ func (h *HTTPForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request
 	}
 
 	if policyName != "bypass_auth" && (ri.ProxyUserInfo.Username == "" || proxyAuthError != nil) {
-		log.Warn().Err(err).Context(ri.LogContext).Str("username", ri.ProxyUserInfo.Username).Str("proxy_authorization", req.Header.Get("proxy-authorization")).Msg("auth error")
+		log.Warn().Err(err).Context(ri.LogContext).Str("username", ri.ProxyUserInfo.Username).Str("proxy_authorization", redactHeader("Proxy-Authorization", req.Header.Get("Proxy-Authorization"))).Msg("auth error")
 		RejectRequest(rw, req)
 		return
 	}
@@ -260,7 +260,7 @@ func (h *HTTPForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request
 			}
 		}
 		if !browser {
-			log.Warn().Err(err).Context(ri.LogContext).Str("username", ri.ProxyUserInfo.Username).Str("proxy_authorization", req.Header.Get("proxy-authorization")).Msg("user is not allow client")
+			log.Warn().Err(err).Context(ri.LogContext).Str("username", ri.ProxyUserInfo.Username).Str("proxy_authorization", redactHeader("Proxy-Authorization", req.Header.Get("Proxy-Authorization"))).Msg("user is not allow client")
 			RejectRequest(rw, req)
 			return
 		}
@@ -418,7 +418,7 @@ func (h *HTTPForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request
 		userLog = false
 	}
 
-	log.Info().Context(ri.LogContext).Str("req_method", req.Method).Str("req_host", req.Host).Str("geosite", geosite.Site).Any("req_header", req.Header).Str("username", ri.ProxyUserInfo.Username).Any("user_attrs", ri.ProxyUserInfo.Attrs).Str("forward_policy_name", policyName).Str("forward_dialer_value", dialerValue).Str("http_domain", domain).Int64("speed_limit", speedLimit).Msg("forward request")
+	log.Info().Context(ri.LogContext).Str("req_method", req.Method).Str("req_host", req.Host).Str("geosite", geosite.Site).Object("req_header", HTTPHeaderMarshalLogObject(req.Header)).Str("username", ri.ProxyUserInfo.Username).Any("user_attrs", ri.ProxyUserInfo.Attrs).Str("forward_policy_name", policyName).Str("forward_dialer_value", dialerValue).Str("http_domain", domain).Int64("speed_limit", speedLimit).Msg("forward request")
 
 	var dialerName = dialerValue
 	var disableIPv6 = h.Config.Forward.DisableIpv6
@@ -530,7 +530,7 @@ func (h *HTTPForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request
 			}
 		}
 
-		log.Debug().Context(ri.LogContext).Str("geosite", geosite.Site).Any("req_header", req.Header).NetAddr("conn_remote_addr", conn.RemoteAddr()).Msg("dial host ok")
+		log.Debug().Context(ri.LogContext).Str("geosite", geosite.Site).Object("req_header", HTTPHeaderMarshalLogObject(req.Header)).NetAddr("conn_remote_addr", conn.RemoteAddr()).Msg("dial host ok")
 
 		switch network {
 		case "udp", "udp4", "udp6":

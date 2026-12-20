@@ -79,8 +79,8 @@ func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Co
 		req.Header.Add("x-forwarded-idletimeout", d.IdleTimeout.String())
 	}
 	if header, _ := ctx.Value(DialerHTTPHeaderContextKey).(http.Header); header != nil {
-		if d.Logger != nil {
-			d.Logger.Debug("http3 dialer set extras headers", "dialer_http_header", header)
+		if d.Logger != nil && d.Logger.Enabled(ctx, slog.LevelDebug) {
+			d.Logger.Debug("http3 dialer set extras headers", "dialer_http_header", HTTPHeaderMarshalLogObject(header))
 		}
 		for key, values := range header {
 			for _, value := range values {
@@ -108,8 +108,8 @@ func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Co
 		req.Header.Set("Upgrade", "websocket")
 		req.Header.Set("Sec-WebSocket-Version", "13")
 		req.Header.Set("Sec-WebSocket-Key", key)
-		if d.Logger != nil {
-			d.Logger.Debug("http3dialer websocket request", "req_url", req.URL, "req_header", req.Header)
+		if d.Logger != nil && d.Logger.Enabled(ctx, slog.LevelDebug) {
+			d.Logger.Debug("http3dialer websocket request", "req_url", redactURL(req.URL.String()), "req_header", HTTPHeaderMarshalLogObject(req.Header))
 		}
 	}
 
@@ -133,16 +133,16 @@ func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Co
 			continue
 		}
 
-		if d.Logger != nil {
-			d.Logger.Debug("http3dialer websocket response", "resp_statuscode", resp.StatusCode, "resp_header", resp.Header)
+		if d.Logger != nil && d.Logger.Enabled(ctx, slog.LevelDebug) {
+			d.Logger.Debug("http3dialer websocket response", "resp_statuscode", resp.StatusCode, "resp_header", HTTPHeaderMarshalLogObject(resp.Header))
 		}
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusSwitchingProtocols {
-			data, _ := io.ReadAll(resp.Body)
+			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			streamCancel()
 			stream.CancelWrite(0)
-			err := errors.New("proxy: read from " + d.Host + " error: " + resp.Status + ": " + string(data))
+			err := fmt.Errorf("proxy: read from %s error: status %d", d.Host, resp.StatusCode)
 			return nil, err
 		}
 
@@ -191,8 +191,8 @@ func (d *HTTP3Dialer) dialUDP(ctx context.Context, network, addr string) (net.Co
 		},
 	}
 	if header, _ := ctx.Value(DialerHTTPHeaderContextKey).(http.Header); header != nil {
-		if d.Logger != nil {
-			d.Logger.Debug("http3 udp dialer set extras headers", "dialer_http_header", header)
+		if d.Logger != nil && d.Logger.Enabled(ctx, slog.LevelDebug) {
+			d.Logger.Debug("http3 udp dialer set extras headers", "dialer_http_header", HTTPHeaderMarshalLogObject(header))
 		}
 		for key, values := range header {
 			for _, value := range values {
@@ -248,15 +248,15 @@ func (d *HTTP3Dialer) dialUDP(ctx context.Context, network, addr string) (net.Co
 			continue
 		}
 
-		if d.Logger != nil {
-			d.Logger.Debug("http3 udp dialer response", "resp_statuscode", resp.StatusCode, "resp_header", resp.Header)
+		if d.Logger != nil && d.Logger.Enabled(ctx, slog.LevelDebug) {
+			d.Logger.Debug("http3 udp dialer response", "resp_statuscode", resp.StatusCode, "resp_header", HTTPHeaderMarshalLogObject(resp.Header))
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			data, _ := io.ReadAll(resp.Body)
+			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			streamCancel()
-			err := errors.New("proxy: read from " + d.Host + " error: " + resp.Status + ": " + string(data))
+			err := fmt.Errorf("proxy: read from %s error: status %d", d.Host, resp.StatusCode)
 			return nil, err
 		}
 

@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -295,20 +300,32 @@ type Config struct {
 }
 
 func NewConfig(filename string) (*Config, error) {
-	datas := [][]byte{}
-	if data, err := ReadFile(filename); err == nil {
+	source := filename
+	data, err := ReadFile(source)
+	if err == nil {
 		if s := strings.TrimSpace(string(data)); strings.HasPrefix(s, "https://") {
-			data, err = ReadFile(s)
-			if err != nil {
-				return nil, err
-			}
-			datas = append(datas, data)
-		} else {
-			datas = append(datas, data)
+			source = s
+			data, err = ReadFile(source)
 		}
-	} else {
-		return nil, err
 	}
+	if err != nil {
+		name := redactURL(source)
+		switch e := err.(type) {
+		case *fs.PathError:
+			if e.Path != name {
+				e = &fs.PathError{Op: e.Op, Path: name, Err: e.Err}
+			}
+			return nil, fmt.Errorf("read config %s: %w", name, e)
+		case *url.Error:
+			return nil, fmt.Errorf("read config %s: %w", name, e.Err)
+		case readFileStatusError:
+			return nil, fmt.Errorf("read config %s: unexpected http status: %d", name, e.code)
+		default:
+			return nil, fmt.Errorf("read config %s: %T", name, err)
+		}
+	}
+	filenames := []string{filename}
+	datas := [][]byte{data}
 
 	if strings.HasSuffix(filename, ".yaml") || strings.HasSuffix(filename, ".json") {
 		dir, ext := filename[:len(filename)-len(filepath.Ext(filename))]+".d", filepath.Ext(filename)
@@ -316,6 +333,7 @@ func NewConfig(filename string) (*Config, error) {
 			for _, entry := range entries {
 				if name := entry.Name(); strings.HasSuffix(name, ext) {
 					if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+						filenames = append(filenames, filepath.Join(dir, name))
 						datas = append(datas, data)
 					}
 				}
@@ -324,7 +342,7 @@ func NewConfig(filename string) (*Config, error) {
 	}
 
 	configs := []*Config{}
-	for _, data := range datas {
+	for i, data := range datas {
 		c := new(Config)
 		var err error
 		switch {
@@ -339,10 +357,33 @@ func NewConfig(filename string) (*Config, error) {
 				err = yaml.Unmarshal(data, c)
 			}
 		default:
-			err = fmt.Errorf("format of %s not supportted", filename)
+			return nil, fmt.Errorf("format of %s not supportted", redactURL(filename))
 		}
 		if err != nil {
-			return nil, fmt.Errorf("yaml.Decode(%#v) error: %w", filename, err)
+			name := redactURL(filenames[i])
+			if e, ok := errors.AsType[yaml.Error](err); ok {
+				msg := e.GetMessage()
+				if t := e.GetToken(); t != nil && t.Position != nil {
+					// Even without source context, tag conversions and overflows can echo the scalar.
+					msg = strings.ReplaceAll(msg, strconv.Quote(t.Value), "[redacted]")
+					if overflow, ok := e.(*yaml.OverflowError); ok {
+						msg = strings.Replace(msg, overflow.SrcNum, "[redacted]", 1)
+					}
+					return nil, fmt.Errorf("%s:%d:%d: %s", name, t.Position.Line, t.Position.Column, msg)
+				}
+				return nil, fmt.Errorf("%s: %T", name, err)
+			}
+			var offset int64
+			switch e := err.(type) {
+			case *json.SyntaxError:
+				offset = e.Offset
+			case *json.UnmarshalTypeError:
+				offset = e.Offset
+			default:
+				return nil, fmt.Errorf("%s: %T", name, err)
+			}
+			before := data[:min(max(offset-1, 0), int64(len(data)))]
+			return nil, fmt.Errorf("%s:%d:%d: %s", name, 1+bytes.Count(before, []byte{'\n'}), len(before)-bytes.LastIndexByte(before, '\n'), err.Error())
 		}
 		configs = append(configs, c)
 	}

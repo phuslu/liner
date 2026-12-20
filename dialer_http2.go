@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -203,10 +204,10 @@ func (d *HTTP2Dialer) DialContext(ctx context.Context, network, addr string) (ne
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		data, _ := io.ReadAll(resp.Body)
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		streamCancel()
-		err := errors.New("proxy: read from " + d.Host + " error: " + resp.Status + ": " + string(data))
+		err := fmt.Errorf("proxy: read from %s error: status %d", d.Host, resp.StatusCode)
 		_ = pw.CloseWithError(err)
 		return nil, err
 	}
