@@ -140,6 +140,7 @@ type consolePending struct {
 
 type consoleGroup struct {
 	consoleSubnet
+	Expose      bool     `json:"expose"`
 	Capacity    int      `json:"capacity"`
 	Used        int      `json:"used"`
 	Utilization float64  `json:"utilization"`
@@ -953,7 +954,13 @@ func (h *HTTPWebConsoleHandler) view(action string) any {
 		s.writeMu.Unlock()
 		for _, name := range slices.Sorted(maps.Keys(s.groups)) {
 			g := s.groups[name]
-			item := consoleGroup{consoleSubnet: consoleSubnet{name, g.subnet.String()}, Capacity: 1<<(32-g.subnet.Bits()) - 2, Used: len(g.owners), Conflicts: []string{}}
+			item := consoleGroup{
+				consoleSubnet: consoleSubnet{name, g.subnet.String()},
+				Expose:        g.expose,
+				Capacity:      1<<(32-g.subnet.Bits()) - 2,
+				Used:          len(g.owners),
+				Conflicts:     []string{},
+			}
 			for addr, d := range snap.byAddr {
 				if d.group == name && g.owners[addr] == "" {
 					item.Used++

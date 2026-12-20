@@ -126,6 +126,7 @@ type HTTPConsoleConfig struct {
 }
 
 type HTTPConsoleGroup struct {
+	Expose   bool              `json:"expose" yaml:"expose"`
 	Subnet   string            `json:"subnet" yaml:"subnet"`
 	Reserved map[string]string `json:"reserved" yaml:"reserved"`
 }

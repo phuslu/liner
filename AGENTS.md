@@ -203,6 +203,10 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   approach was tried and reverted.
 - Keep reads of the mesh service table and device snapshot lock-free. Stop
   revoked registrations from opening streams before publishing a new snapshot.
+- Only explicitly exposed groups share services with process-wide dialers.
+  These lookups use the calling handler's policy and skip mesh `allow_names`.
+  Keep both legacy tunnel handlers on the raw table for registration and
+  collision checks. Existing pooled connections can outlive exposure changes.
 - Management writers take `writeMu` before the registration lock `mu`. Change
   drain and forced-close counters only under `mu`. Never nest the console
   rate limiter's `limitMu` with either lock.
