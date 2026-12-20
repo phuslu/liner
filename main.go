@@ -715,7 +715,7 @@ func main() {
 		if len(server.Web) == 1 && server.Web[0].Console != nil && server.Web[0].Console.Enabled {
 			handler.ForwardHandler = &NetForwardHandler{Config: server, State: network, DataLogger: dataLogger}
 			handler.TunnelHandler = &NetTunnelHandler{Config: server, State: network}
-			handler.WebHandler = netNotFound{}
+			handler.WebHandler = &HTTPWebConsoleHandler{State: network, Config: server.Web[0].Console, ServerName: server.ServerName[0], Transport: transport}
 		} else {
 			handler.ForwardHandler = &HTTPForwardHandler{
 				Config:         server,

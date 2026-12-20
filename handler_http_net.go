@@ -605,7 +605,7 @@ func loadNetTable(path, header string) (*os.File, os.FileInfo, error) {
 	if err != nil || f != nil {
 		return f, info, err
 	}
-	f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	f, err = createPrivateFile(path)
 	if err != nil {
 		return nil, nil, errors.New("cannot create table")
 	}
@@ -707,19 +707,23 @@ func netOverlaps(groups map[string]netGroup, listens []string) bool {
 	return false
 }
 
-func checkNetPassword(token string, password [sha256.Size]byte) bool {
+func netTokenDigest(token string) (digest [sha256.Size]byte, ok bool) {
 	// The last base32 digit of 256 bits carries only one bit.
 	if len(token) != 52 || token[51] != 'a' && token[51] != 'q' {
-		return false
+		return digest, false
 	}
 	for i := range len(token) {
 		c := token[i]
 		if !(c >= 'a' && c <= 'z' || c >= '2' && c <= '7') {
-			return false
+			return digest, false
 		}
 	}
-	digest := sha256.Sum256(s2b(token))
-	return subtle.ConstantTimeCompare(digest[:], password[:]) == 1
+	return sha256.Sum256(s2b(token)), true
+}
+
+func checkNetPassword(token string, password [sha256.Size]byte) bool {
+	digest, ok := netTokenDigest(token)
+	return ok && subtle.ConstantTimeCompare(digest[:], password[:]) == 1
 }
 
 func (snap *netSnapshot) authenticate(u *AuthUserInfo, ip netip.Addr) *netDevice {

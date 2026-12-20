@@ -1,0 +1,1015 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	_ "embed"
+	"encoding/base32"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/phuslu/log"
+)
+
+//go:embed console.html
+var consoleHTML string
+
+type consoleJoinRequest struct {
+	Host          string   `json:"host"`
+	Name          string   `json:"name,omitempty"`
+	Address       string   `json:"address,omitempty"`
+	Roles         []string `json:"roles"`
+	Ports         []uint16 `json:"ports"`
+	TokenSHA256   string   `json:"token_sha256"`
+	PairingSHA256 string   `json:"pairing_sha256"`
+}
+
+type consoleApproveRequest struct {
+	ID      string    `json:"id"`
+	Name    string    `json:"name"`
+	Group   string    `json:"group,omitempty"`
+	Address string    `json:"address,omitempty"`
+	Roles   []string  `json:"roles"`
+	Ports   *[]uint16 `json:"ports,omitempty"`
+	Allow   *string   `json:"allow,omitempty"`
+}
+
+type consoleSetRequest struct {
+	Name    string    `json:"name"`
+	Group   *string   `json:"group,omitempty"`
+	Address *string   `json:"address,omitempty"`
+	Ports   *[]uint16 `json:"ports,omitempty"`
+	Allow   *string   `json:"allow,omitempty"`
+}
+
+type consoleDenyRequest struct {
+	ID string `json:"id"`
+}
+
+type consoleRevokeRequest struct {
+	Name string `json:"name"`
+}
+
+type consoleResult[T any] struct {
+	Result T `json:"result"`
+}
+
+type consoleList[T any] struct {
+	Items   []T `json:"items"`
+	Forcing int `json:"forcing,omitempty"`
+}
+
+type consoleErrorResponse struct {
+	Error struct {
+		Code       string `json:"code"`
+		Message    string `json:"message"`
+		RetryAfter int    `json:"retry_after,omitempty"`
+	} `json:"error"`
+}
+
+type consoleJoinResult struct {
+	Status string `json:"status"`
+	ID     string `json:"id,omitempty"`
+	Code   string `json:"code,omitempty"`
+	*ConsoleGrant
+	Groups []consoleSubnet `json:"groups,omitempty"`
+}
+
+type ConsoleGrant struct {
+	Name    string   `json:"name"`
+	Address string   `json:"address"`
+	Group   string   `json:"group"`
+	Roles   []string `json:"roles"`
+	Ports   []uint16 `json:"ports"`
+	Allow   string   `json:"allow"`
+}
+
+type consoleSubnet struct {
+	Name   string `json:"name"`
+	Subnet string `json:"subnet"`
+}
+
+type consoleDevice struct {
+	ConsoleGrant
+	Online   bool   `json:"online"`
+	LastAuth string `json:"last_auth,omitempty"`
+	RemoteIP string `json:"remote_ip,omitempty"`
+	Forcing  int    `json:"forcing"`
+}
+
+type consoleService struct {
+	Name    string    `json:"name"`
+	Address string    `json:"address"`
+	Group   string    `json:"group"`
+	Since   time.Time `json:"since"`
+	Streams int64     `json:"streams"`
+}
+
+type consolePending struct {
+	ID        string     `json:"id"`
+	Code      string     `json:"code"`
+	Host      string     `json:"host"`
+	Name      string     `json:"name"`
+	Address   string     `json:"address"`
+	Roles     []string   `json:"roles"`
+	Ports     []uint16   `json:"ports"`
+	RemoteIP  netip.Addr `json:"remote_ip"`
+	Submitted time.Time  `json:"submitted"`
+}
+
+type consoleGroup struct {
+	consoleSubnet
+	Capacity    int      `json:"capacity"`
+	Used        int      `json:"used"`
+	Utilization float64  `json:"utilization"`
+	Conflicts   []string `json:"conflicts"`
+}
+
+type consoleJoin struct {
+	consolePending
+	token, pairing       [sha256.Size]byte
+	status, approvedName string
+}
+
+type HTTPWebConsoleHandler struct {
+	Config     *HTTPConsoleConfig
+	State      *netState
+	ServerName string
+	Transport  *http.Transport
+
+	active atomic.Int32
+
+	// State.writeMu protects the join lifecycle.
+	joins         map[string]*consoleJoin
+	nextJoinSweep time.Time
+
+	limitMu            sync.Mutex // Never nested with State.writeMu or State.mu.
+	submissions, polls []time.Time
+	submitIP, pollIP   map[netip.Addr][]time.Time
+	pollID             map[string]time.Time
+	nextSweep          time.Time
+	invalid            int
+}
+
+func (h *HTTPWebConsoleHandler) Load(context.Context) error {
+	if h.Config.TinyAuth != "" {
+		tr := h.Transport.Clone()
+		tr.DialTLS = nil
+		tr.DialTLSContext = nil
+		tr.TLSClientConfig = &tls.Config{}
+		if h.Transport.TLSClientConfig != nil {
+			tr.TLSClientConfig.RootCAs = h.Transport.TLSClientConfig.RootCAs
+		}
+		h.Transport = tr
+	}
+	h.joins = make(map[string]*consoleJoin)
+	h.submitIP = make(map[netip.Addr][]time.Time)
+	h.pollIP = make(map[netip.Addr][]time.Time)
+	h.pollID = make(map[string]time.Time)
+	return nil
+}
+
+func consoleError(w http.ResponseWriter, status, retry int) {
+	var resp consoleErrorResponse
+	switch status {
+	case 400:
+		resp.Error.Code = "invalid"
+	case 401:
+		resp.Error.Code = "unauthorized"
+	case 403:
+		resp.Error.Code = "forbidden"
+	case 404:
+		resp.Error.Code = "not_found"
+	case 409:
+		resp.Error.Code = "conflict"
+	case 425:
+		resp.Error.Code = "too_early"
+	case 429:
+		resp.Error.Code = "rate_limited"
+		resp.Error.RetryAfter = max(1, retry)
+		w.Header().Set("Retry-After", strconv.Itoa(resp.Error.RetryAfter))
+	default:
+		resp.Error.Code = "internal"
+	}
+	resp.Error.Message = http.StatusText(status)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(resp)
+}
+
+func consoleBearer(req *http.Request) string {
+	scheme, token, _ := strings.Cut(req.Header.Get("Authorization"), " ")
+	if len(req.Header.Values("Authorization")) != 1 || !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+	return token
+}
+
+func (h *HTTPWebConsoleHandler) admin(req *http.Request, page bool) (string, int) {
+	var name, cookie string
+	for _, c := range req.Cookies() {
+		if strings.HasPrefix(c.Name, "tinyauth-session-") {
+			if cookie != "" {
+				return "", 403
+			}
+			cookie = c.Name + "=" + c.Value
+		}
+	}
+	if req.Header.Values("Authorization") != nil {
+		digest, ok := netTokenDigest(consoleBearer(req))
+		if !ok {
+			return "", 401
+		}
+		for user, a := range h.State.admins {
+			if subtle.ConstantTimeCompare(digest[:], a.password[:]) == 1 {
+				name = user
+			}
+		}
+		if name == "" {
+			return "", 401
+		}
+	}
+	if page || cookie != "" {
+		if cookie == "" || h.Config.TinyAuth == "" {
+			return "", 401
+		}
+		ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
+		defer cancel()
+		info, _, err := queryTinyAuth(ctx, h.Transport, h.Config.TinyAuth, cookie, 64<<10)
+		if err != nil || info.Status != 200 || !info.Auth.Authenticated || info.Totp.Pending || info.Auth.Username == "" {
+			return "", 401
+		}
+		if name != "" && name != info.Auth.Username {
+			return "", 403
+		}
+		name = info.Auth.Username
+	}
+	if name == "" {
+		return "", 401
+	}
+	if !h.State.admins[name].allowConsole {
+		return "", 403
+	}
+	return name, 0
+}
+
+func (h *HTTPWebConsoleHandler) origin(req *http.Request) string {
+	origin := "https://" + h.ServerName
+	if ri, _ := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo); ri != nil {
+		if port := ri.ServerAddr.Port(); port != 0 && port != 443 {
+			origin += ":" + strconv.Itoa(int(port))
+		}
+	}
+	return origin
+}
+
+func (h *HTTPWebConsoleHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	path := req.URL.Path
+	page := path == "/console/" && req.Method == "GET"
+	action, api := strings.CutPrefix(path, "/console/api/")
+	id, poll := strings.CutPrefix(action, "join/")
+	switch {
+	case page:
+	case !api:
+		consoleError(w, 404, 0)
+		return
+	case req.Method == "GET" && (poll && id != "" && !strings.Contains(id, "/") ||
+		slices.Contains([]string{"self", "devices", "services", "pending", "groups"}, action)):
+	case req.Method == "POST" && slices.Contains([]string{"join", "approve", "deny", "revoke", "set"}, action):
+		if req.TLS == nil || !req.TLS.HandshakeComplete {
+			consoleError(w, 425, 0)
+			return
+		}
+		if req.Header.Values("Cookie") != nil || req.Header.Values("Origin") != nil || req.Header.Values("Sec-Fetch-Site") != nil {
+			if len(req.Header.Values("Sec-Fetch-Site")) != 1 || req.Header.Get("Sec-Fetch-Site") != "same-origin" ||
+				len(req.Header.Values("Origin")) != 1 || !strings.EqualFold(req.Header.Get("Origin"), h.origin(req)) {
+				consoleError(w, 403, 0)
+				return
+			}
+		}
+	default:
+		consoleError(w, 404, 0)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if poll || action == "join" || action == "self" {
+		ri := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo)
+		ip := ri.RemoteAddr.Addr()
+		if action == "self" {
+			d := h.State.snapshot.Load().authenticate(&ri.AuthUserInfo, ip)
+			if d == nil {
+				consoleError(w, 401, 0)
+				return
+			}
+			json.NewEncoder(w).Encode(consoleResult[consoleJoinResult]{h.approved(d)})
+			return
+		}
+		if !poll {
+			id = ""
+		}
+		h.anonymous(w, req, ip, id)
+		return
+	}
+	user, status := h.admin(req, page)
+	if page {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		switch {
+		case h.Config.TinyAuth == "":
+			io.WriteString(w, "Web console login is not configured. Use <code>liner ctl</code> instead.")
+		case status == 401:
+			back := h.origin(req) + req.URL.RequestURI()
+			http.Redirect(w, req, "https://"+h.Config.TinyAuth+"/login?redirect_uri="+url.QueryEscape(back), http.StatusFound)
+		case status != 0:
+			http.Error(w, "Forbidden", status)
+		default:
+			io.WriteString(w, consoleHTML)
+		}
+		return
+	}
+	if status != 0 {
+		consoleError(w, status, 0)
+		return
+	}
+	if req.Method == "GET" {
+		json.NewEncoder(w).Encode(h.view(action))
+		return
+	}
+	req.Body = http.MaxBytesReader(w, req.Body, 64<<10)
+	result, status := h.write(req, user, action)
+	if status != 0 {
+		consoleError(w, status, 0)
+		return
+	}
+	json.NewEncoder(w).Encode(consoleResult[any]{result})
+}
+
+func decodeConsole(r io.Reader, dst any) error {
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	err := dec.Decode(new(any))
+	if err == nil {
+		return errors.New("extra JSON value")
+	}
+	if err == io.EOF {
+		return nil
+	}
+	return err
+}
+
+func consoleWindow(times []time.Time, now time.Time) []time.Time {
+	for len(times) > 0 && now.Sub(times[0]) >= time.Minute {
+		times = times[1:]
+	}
+	return times
+}
+
+func (h *HTTPWebConsoleHandler) limit(ip netip.Addr, id string) int {
+	h.limitMu.Lock()
+	defer h.limitMu.Unlock()
+	now := time.Now()
+	if !now.Before(h.nextSweep) {
+		h.nextSweep = now.Add(time.Minute)
+		expired := func(_ netip.Addr, times []time.Time) bool { return len(consoleWindow(times, now)) == 0 }
+		maps.DeleteFunc(h.submitIP, expired)
+		maps.DeleteFunc(h.pollIP, expired)
+		maps.DeleteFunc(h.pollID, func(_ string, t time.Time) bool { return now.Sub(t) >= time.Second })
+		if len(h.submitIP) == 0 {
+			h.submitIP = make(map[netip.Addr][]time.Time)
+		}
+		if len(h.pollIP) == 0 {
+			h.pollIP = make(map[netip.Addr][]time.Time)
+		}
+		if len(h.pollID) == 0 {
+			h.pollID = make(map[string]time.Time)
+		}
+	}
+	retry := func(t time.Time) int { return int(math.Ceil((time.Minute - now.Sub(t)).Seconds())) }
+	if id == "" {
+		h.submissions = consoleWindow(h.submissions, now)
+		if len(h.submissions) >= 60 {
+			return retry(h.submissions[0])
+		}
+		times := consoleWindow(h.submitIP[ip], now)
+		if len(times) >= 10 {
+			return retry(times[0])
+		}
+		h.submitIP[ip] = append(times, now)
+		h.submissions = append(h.submissions, now)
+		return 0
+	}
+	h.polls = consoleWindow(h.polls, now)
+	if len(h.polls) >= 600 {
+		return retry(h.polls[0])
+	}
+	times := consoleWindow(h.pollIP[ip], now)
+	if len(times) >= 120 {
+		return retry(times[0])
+	}
+	h.pollIP[ip] = append(times, now)
+	h.polls = append(h.polls, now)
+	if len(id) == 26 {
+		if now.Sub(h.pollID[id]) < time.Second {
+			return 1
+		}
+		h.pollID[id] = now
+	}
+	return 0
+}
+
+func (j *consoleJoin) expired(now time.Time) bool {
+	return now.Sub(j.Submitted) >= 10*time.Minute
+}
+
+// Called under State.writeMu.
+func (h *HTTPWebConsoleHandler) sweepJoins(now time.Time) {
+	if now.Before(h.nextJoinSweep) {
+		return
+	}
+	h.nextJoinSweep = now.Add(time.Minute)
+	maps.DeleteFunc(h.joins, func(_ string, j *consoleJoin) bool { return now.Sub(j.Submitted) >= 20*time.Minute })
+	if len(h.joins) == 0 {
+		h.joins = make(map[string]*consoleJoin)
+	}
+}
+
+func (h *HTTPWebConsoleHandler) invalidPoll() {
+	h.limitMu.Lock()
+	defer h.limitMu.Unlock()
+	h.invalid++
+	if h.invalid == 1 {
+		time.AfterFunc(time.Minute, func() {
+			h.limitMu.Lock()
+			n := h.invalid
+			h.invalid = 0
+			h.limitMu.Unlock()
+			log.Warn().Int("count", n).Msg("invalid net join polls in last minute")
+		})
+	}
+}
+
+func (h *HTTPWebConsoleHandler) poll(id, key string, now time.Time) (consoleJoinResult, int) {
+	h.sweepJoins(now)
+	j := h.joins[id]
+	if j == nil || !checkNetPassword(key, j.pairing) {
+		return consoleJoinResult{}, 404
+	}
+	if !j.expired(now) {
+		if j.status != "approved" {
+			return consoleJoinResult{Status: j.status}, 0
+		}
+		snap := h.State.snapshot.Load()
+		d := snap.byAddr[snap.byName[j.approvedName]]
+		if d != nil && subtle.ConstantTimeCompare(d.password[:], j.token[:]) == 1 {
+			return h.approved(d), 0
+		}
+	}
+	return consoleJoinResult{Status: "expired"}, 0
+}
+
+func (h *HTTPWebConsoleHandler) anonymous(w http.ResponseWriter, req *http.Request, ip netip.Addr, id string) {
+	active := h.active.Add(1)
+	defer h.active.Add(-1)
+	if active > 32 {
+		consoleError(w, 429, 1)
+		return
+	}
+	if retry := h.limit(ip, id); retry != 0 {
+		consoleError(w, 429, retry)
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	if rc.SetReadDeadline(time.Now().Add(10*time.Second)) == nil {
+		defer rc.SetReadDeadline(time.Time{})
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, req.Body, 8192))
+	if _, oversized := errors.AsType[*http.MaxBytesError](err); oversized && id == "" {
+		consoleError(w, 429, 1)
+		return
+	}
+	if err != nil || id != "" && len(data) != 0 {
+		consoleError(w, 400, 0)
+		return
+	}
+
+	var result consoleJoinResult
+	var status int
+	if id != "" {
+		h.State.writeMu.Lock()
+		result, status = h.poll(id, consoleBearer(req), time.Now())
+		h.State.writeMu.Unlock()
+		if status == 404 {
+			h.invalidPoll()
+		}
+	} else {
+		var in consoleJoinRequest
+		if decodeConsole(bytes.NewReader(data), &in) != nil {
+			consoleError(w, 400, 0)
+			return
+		}
+		result, status = h.submit(ip, in)
+	}
+	if status != 0 {
+		consoleError(w, status, 1)
+		return
+	}
+	json.NewEncoder(w).Encode(consoleResult[consoleJoinResult]{result})
+}
+
+func validConsoleRoles(roles []string) bool {
+	n := 0
+	if slices.Contains(roles, "service") {
+		n++
+	}
+	if slices.Contains(roles, "access") {
+		n++
+	}
+	return n > 0 && n == len(roles)
+}
+
+func validConsolePorts(ports []uint16) bool {
+	if len(ports) > 32 {
+		return false
+	}
+	slices.Sort(ports)
+	for i, p := range ports {
+		if p == 0 || i > 0 && ports[i-1] == p {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *HTTPWebConsoleHandler) submit(ip netip.Addr, in consoleJoinRequest) (consoleJoinResult, int) {
+	var result consoleJoinResult
+	token, ok := parseNetPassword(in.TokenSHA256)
+	pairing, valid := parseNetPassword(in.PairingSHA256)
+	if !ok || !valid || !validNetLabel(in.Host) || in.Name != "" && !validNetDeviceName(in.Name) ||
+		!validConsoleRoles(in.Roles) || !validConsolePorts(in.Ports) || slices.Contains(in.Roles, "service") != (len(in.Ports) > 0) {
+		return result, 400
+	}
+	if in.Address != "" {
+		addr, err := netip.ParseAddr(in.Address)
+		if err != nil || !IsMemoryAddress(addr) {
+			return result, 400
+		}
+	}
+	h.State.writeMu.Lock()
+	defer h.State.writeMu.Unlock()
+	now := time.Now()
+	h.sweepJoins(now)
+	total, from := 0, 0
+	for _, j := range h.joins {
+		if j.status == "pending" && !j.expired(now) {
+			total++
+			if j.RemoteIP == ip {
+				from++
+			}
+		}
+	}
+	if total >= 64 || from >= 4 {
+		return result, 429
+	}
+
+	var b [21]byte
+	rand.Read(b[:])
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
+	result = consoleJoinResult{Status: "pending", ID: strings.ToLower(enc.EncodeToString(b[:16])), Code: enc.EncodeToString(b[16:])}
+	h.joins[result.ID] = &consoleJoin{
+		consolePending: consolePending{
+			ID: result.ID, Code: result.Code, Host: in.Host, Name: in.Name, Address: in.Address,
+			Roles: in.Roles, Ports: append([]uint16{}, in.Ports...), RemoteIP: ip, Submitted: now,
+		},
+		token: token, pairing: pairing, status: "pending",
+	}
+	return result, 0
+}
+
+func (d *netDevice) grant() ConsoleGrant {
+	g := ConsoleGrant{Name: d.name, Group: d.group, Address: d.address.String(), Ports: append([]uint16{}, d.ports...), Allow: strings.Join(d.allowNames, "|")}
+	if d.allowTunnel {
+		g.Roles = append(g.Roles, "service")
+	}
+	if d.allowProxy {
+		g.Roles = append(g.Roles, "access")
+	}
+	return g
+}
+
+func (h *HTTPWebConsoleHandler) approved(d *netDevice) consoleJoinResult {
+	g := d.grant()
+	out := consoleJoinResult{Status: "approved", ConsoleGrant: &g}
+	for _, name := range slices.Sorted(maps.Keys(h.State.groups)) {
+		out.Groups = append(out.Groups, consoleSubnet{name, h.State.groups[name].subnet.String()})
+	}
+	return out
+}
+
+// Called under writeMu. The old address remains assigned until publication.
+func (s *netState) allocate(snap *netSnapshot, d *netDevice, requested string) int {
+	g, ok := s.groups[d.group]
+	if !ok {
+		return 400
+	}
+	reserved := g.reserved[d.name]
+	if reserved.IsValid() {
+		if requested != "" && requested != reserved.String() {
+			return 409
+		}
+		requested = reserved.String()
+	}
+	if requested != "" && requested != "auto" {
+		addr, err := netip.ParseAddr(requested)
+		if err != nil || !g.host(addr) {
+			return 400
+		}
+		if addr == d.address {
+			return 0
+		}
+		s.mu.Lock()
+		busy := s.occupied[addr] != 0
+		s.mu.Unlock()
+		if busy || snap.byAddr[addr] != nil || g.owners[addr] != "" && addr != reserved {
+			return 409
+		}
+		d.address = addr
+		return 0
+	}
+	for addr := g.subnet.Addr().Next(); g.host(addr); addr = addr.Next() {
+		if g.owners[addr] != "" || snap.byAddr[addr] != nil {
+			continue
+		}
+		s.mu.Lock()
+		busy := s.occupied[addr] != 0
+		s.mu.Unlock()
+		if !busy {
+			d.address = addr
+			return 0
+		}
+	}
+	return 409
+}
+
+func consolePorts(ports *[]uint16, current []uint16) ([]uint16, bool) {
+	if ports == nil {
+		return current, true
+	}
+	if !validConsolePorts(*ports) {
+		return nil, false
+	}
+	for _, p := range *ports {
+		if !slices.Contains(current, p) {
+			return nil, false
+		}
+	}
+	return *ports, true
+}
+
+func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (any, int) {
+	var approve consoleApproveRequest
+	var deny consoleDenyRequest
+	var revoke consoleRevokeRequest
+	var set consoleSetRequest
+	var input any
+	switch action {
+	case "approve":
+		input = &approve
+	case "deny":
+		input = &deny
+	case "revoke":
+		input = &revoke
+	case "set":
+		input = &set
+	}
+	if decodeConsole(req.Body, input) != nil {
+		return nil, 400
+	}
+
+	s := h.State
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	snap := s.snapshot.Load()
+	var j *consoleJoin
+	var d netDevice
+	var allow *string
+	var result any
+	if action == "approve" || action == "deny" {
+		id := cmp.Or(approve.ID, deny.ID)
+		if id == "" {
+			return nil, 400
+		}
+		j = h.joins[id]
+		if j == nil {
+			return nil, 404
+		}
+		if j.status != "pending" || j.expired(time.Now()) {
+			return nil, 409
+		}
+		if action == "deny" {
+			j.status = "denied"
+			log.Info().Str("console_user", user).Str("device", j.Name).Str("action", action).Msg("net console")
+			return consoleJoinResult{Status: j.status}, 0
+		}
+		d.name = approve.Name
+		d.group = cmp.Or(approve.Group, "default")
+		d.password = j.token
+		if !validNetDeviceName(d.name) || !validConsoleRoles(approve.Roles) ||
+			j.Name != "" && j.Name != d.name || j.Address != "" && approve.Address != "" && approve.Address != j.Address ||
+			approve.Address == "auto" {
+			return nil, 400
+		}
+		for _, role := range approve.Roles {
+			if !slices.Contains(j.Roles, role) {
+				return nil, 400
+			}
+		}
+		d.allowTunnel = slices.Contains(approve.Roles, "service")
+		d.allowProxy = slices.Contains(approve.Roles, "access")
+		ports, ok := consolePorts(approve.Ports, j.Ports)
+		if !ok || !d.allowTunnel && approve.Ports != nil && len(ports) > 0 {
+			return nil, 400
+		}
+		if d.allowTunnel {
+			d.ports = ports
+		}
+		if _, exists := snap.byName[d.name]; exists {
+			return nil, 409
+		}
+		if status := s.allocate(snap, &d, cmp.Or(approve.Address, j.Address)); status != 0 {
+			return nil, status
+		}
+		defaultAllow := "*"
+		allow = cmp.Or(approve.Allow, h.Config.DefaultAllow, &defaultAllow)
+	} else {
+		name := cmp.Or(set.Name, revoke.Name)
+		if !validNetDeviceName(name) {
+			return nil, 400
+		}
+		prev := snap.byAddr[snap.byName[name]]
+		if prev == nil {
+			return nil, 404
+		}
+		d = *prev
+		if action == "set" {
+			if set.Group == nil && set.Address == nil && set.Ports == nil && set.Allow == nil {
+				return nil, 400
+			}
+			if set.Group != nil {
+				d.group = *set.Group
+			}
+			if set.Address != nil || d.group != prev.group {
+				var addr string
+				if set.Address != nil {
+					addr = *set.Address
+					if addr == "" {
+						return nil, 400
+					}
+				}
+				if status := s.allocate(snap, &d, addr); status != 0 {
+					return nil, status
+				}
+			}
+			ports, ok := consolePorts(set.Ports, d.ports)
+			if !ok {
+				return nil, 400
+			}
+			d.ports = ports
+			allow = set.Allow
+		}
+	}
+	if allow != nil {
+		if !validNetAllow(*allow) {
+			return nil, 400
+		}
+		d.allowNames = nil
+		if *allow != "" {
+			d.allowNames = strings.Split(*allow, "|")
+		}
+	}
+	rows := maps.Clone(snap.byAddr)
+	delete(rows, snap.byName[d.name])
+	if action != "revoke" {
+		rows[d.address] = &d
+	}
+	if err := h.save(rows, os.Rename); err != nil {
+		log.Error().Err(err).Str("action", action).Msg("cannot update net device table")
+		return nil, 500
+	}
+	switch action {
+	case "approve":
+		j.status, j.approvedName = "approved", d.name
+		result = h.approved(&d)
+	case "revoke":
+		// A subsequent join can even reuse the same token digest.
+		for _, old := range h.joins {
+			if old.approvedName == d.name {
+				old.status = "expired"
+			}
+		}
+		result = revoke
+	case "set":
+		result = h.approved(&d)
+	}
+	log.Info().Str("console_user", user).Str("device", d.name).Str("action", action).Msg("net console")
+	return result, 0
+}
+
+func sameConsoleTable(path string, recorded os.FileInfo) bool {
+	f, info, err := openNetTable(path)
+	if err != nil || f == nil {
+		return false
+	}
+	f.Close()
+	return os.SameFile(info, recorded)
+}
+
+func (h *HTTPWebConsoleHandler) save(rows map[netip.Addr]*netDevice, rename func(string, string) error) error {
+	s, c := h.State, h.Config
+	verify := func() error {
+		if !sameConsoleTable(c.DeviceTable, s.deviceFile) || !sameConsoleTable(c.AdminTable, s.adminFile) {
+			return errors.New("net table missing or replaced at runtime; restart required")
+		}
+		return nil
+	}
+	if err := verify(); err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+	w.Write(strings.Split(netDeviceHeader, ","))
+	flag := func(b bool) string {
+		if b {
+			return "1"
+		}
+		return "0"
+	}
+	for _, addr := range slices.SortedFunc(maps.Keys(rows), netip.Addr.Compare) {
+		d := rows[addr]
+		ports := make([]string, len(d.ports))
+		for i, p := range d.ports {
+			ports[i] = strconv.Itoa(int(p))
+		}
+		w.Write([]string{
+			d.name, fmt.Sprintf("0x%x", d.password), d.group, addr.String(),
+			flag(d.allowTunnel), flag(d.allowProxy), strings.Join(ports, "|"), strings.Join(d.allowNames, "|"),
+		})
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return err
+	}
+	next, err := parseNetDevices(bytes.NewReader(buf.Bytes()), s.groups)
+	if err != nil {
+		return fmt.Errorf("invalid candidate table: %w", err)
+	}
+
+	tmp := filepath.Join(filepath.Dir(c.DeviceTable), ".devices-"+rand.Text())
+	f, err := createPrivateFile(tmp)
+	if err != nil {
+		return err
+	}
+	var info os.FileInfo
+	if _, err = f.Write(buf.Bytes()); err == nil {
+		err = f.Sync()
+	}
+	if err == nil {
+		info, err = f.Stat()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = verify()
+	}
+	if err == nil {
+		err = rename(tmp, c.DeviceTable)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	s.publish(next, info)
+	return nil
+}
+
+func (h *HTTPWebConsoleHandler) view(action string) any {
+	s := h.State
+	switch action {
+	case "pending":
+		out := consoleList[consolePending]{Items: []consolePending{}}
+		s.writeMu.Lock()
+		now := time.Now()
+		for _, j := range h.joins {
+			if j.status == "pending" && !j.expired(now) {
+				item := j.consolePending
+				item.Roles = slices.Clone(item.Roles)
+				item.Ports = slices.Clone(item.Ports)
+				out.Items = append(out.Items, item)
+			}
+		}
+		s.writeMu.Unlock()
+		slices.SortFunc(out.Items, func(a, b consolePending) int { return a.Submitted.Compare(b.Submitted) })
+		return out
+	case "groups":
+		out := consoleList[consoleGroup]{Items: []consoleGroup{}}
+		requests := map[netip.Addr][]string{}
+		s.writeMu.Lock()
+		now := time.Now()
+		for _, j := range h.joins {
+			if j.Address != "" && j.status == "pending" && !j.expired(now) {
+				addr, _ := netip.ParseAddr(j.Address)
+				requests[addr] = append(requests[addr], j.Name)
+			}
+		}
+		s.mu.Lock()
+		snap := s.snapshot.Load()
+		occupied := maps.Clone(s.occupied)
+		s.mu.Unlock()
+		s.writeMu.Unlock()
+		for _, name := range slices.Sorted(maps.Keys(s.groups)) {
+			g := s.groups[name]
+			item := consoleGroup{consoleSubnet: consoleSubnet{name, g.subnet.String()}, Capacity: 1<<(32-g.subnet.Bits()) - 2, Used: len(g.owners), Conflicts: []string{}}
+			for addr, d := range snap.byAddr {
+				if d.group == name && g.owners[addr] == "" {
+					item.Used++
+				}
+			}
+			for addr := range occupied {
+				if g.subnet.Contains(addr) && snap.byAddr[addr] == nil && g.owners[addr] == "" {
+					item.Used++
+				}
+			}
+			for addr, names := range requests {
+				if g.subnet.Contains(addr) && (!g.host(addr) || len(names) > 1 || snap.byAddr[addr] != nil || occupied[addr] > 0 ||
+					g.owners[addr] != "" && g.owners[addr] != names[0]) {
+					item.Conflicts = append(item.Conflicts, addr.String())
+				}
+			}
+			item.Utilization = float64(item.Used) / float64(item.Capacity)
+			slices.Sort(item.Conflicts)
+			out.Items = append(out.Items, item)
+		}
+		return out
+	case "services":
+		out := consoleList[consoleService]{Items: []consoleService{}}
+		s.mu.Lock()
+		snap := s.snapshot.Load()
+		for _, a := range s.accounts {
+			for _, r := range a.online {
+				out.Items = append(out.Items, consoleService{
+					Name: r.name + ".liner:" + strconv.Itoa(int(r.listen.Port())), Address: r.md.Address, Group: snap.byAddr[r.listen.Addr()].group,
+					Since: time.Unix(0, r.md.CreatedAt).UTC(), Streams: r.streams.Load() & math.MaxInt64,
+				})
+			}
+		}
+		s.mu.Unlock()
+		slices.SortFunc(out.Items, func(a, b consoleService) int { return cmp.Compare(a.Name, b.Name) })
+		return out
+	default:
+		out := consoleList[consoleDevice]{Items: []consoleDevice{}}
+		s.mu.Lock()
+		snap := s.snapshot.Load()
+		accounts := make(map[string]consoleDevice, len(s.accounts))
+		for name, a := range s.accounts {
+			out.Forcing += a.forcing
+			accounts[name] = consoleDevice{Online: len(a.online) > 0, Forcing: a.forcing}
+		}
+		s.mu.Unlock()
+		for _, name := range slices.Sorted(maps.Keys(snap.byName)) {
+			item := accounts[name]
+			d := snap.byAddr[snap.byName[name]]
+			item.ConsoleGrant = d.grant()
+			if last := d.recent.Load(); last != nil {
+				item.LastAuth = last.at.UTC().Format(time.RFC3339)
+				item.RemoteIP = last.ip.String()
+			}
+			out.Items = append(out.Items, item)
+		}
+		return out
+	}
+}

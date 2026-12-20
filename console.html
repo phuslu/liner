@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Liner · 组网控制台</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f6f8;color:#1c2938;font:14px/1.6 system-ui,sans-serif}
+main,header>div{max-width:1220px;margin:auto;padding:0 4%}
+header{background:#172736;color:white}
+header>div,.bar,.actions,summary div{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header>div{padding-block:16px}
+strong{font-size:20px;letter-spacing:.03em}
+header small{margin-left:auto;color:#b7ddd8}
+h1{font-size:25px;margin:26px 0 4px}
+h2{font-size:18px;margin:0}
+.bar{justify-content:space-between;margin:26px 0 10px}
+section,details,dialog{background:white;border:1px solid #dae0e6;border-radius:10px;overflow:auto}
+section,details{margin-bottom:12px}
+summary{cursor:pointer;padding:12px 16px;font-weight:600;color:#116657}
+table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left;font-size:13px}
+th,td{padding:12px 16px;border-bottom:1px solid #edf0f3}
+th{color:#5c697a;font-weight:500;background:#fafbfc}
+tr:last-child td{border:0}
+tr.focus{background:#fff4cb}
+button,select,input{font:inherit;padding:6px 10px;background:white;color:inherit;border:1px solid #c7ced6;border-radius:6px}
+button,select{cursor:pointer}
+button:hover{background:#e7f5f1}
+button.primary{background:#076858;color:white;border-color:#076858}
+button.danger,#error,#notice{color:#af3426}
+button:disabled{opacity:.5}
+p{margin:0;color:#647284}
+section>p{padding:18px}
+dialog{width:min(440px,96%);padding:24px;max-height:95vh;color:inherit}
+dialog::backdrop{background:#15273975}
+label{display:block;margin:10px 0;font-weight:500}
+input,form select{width:100%;margin-top:3px}
+small{color:#677584}
+form .actions{justify-content:end;margin-top:18px}
+#note{white-space:pre-line;overflow-wrap:anywhere}
+footer{padding:16px 0 36px;color:#647284}
+</style>
+<header><div><strong>Liner</strong> / 组网控制台 <small id="sync">正在连接…</small></div></header>
+<main>
+<h1>设备与服务</h1>
+<p id="stats"></p><p id="notice" role="alert"></p>
+<div class="bar"><h2 id="waiting">待批准</h2><small>请与设备持有人核对确认码</small></div>
+<section id="pending"></section>
+<div class="bar"><h2>已分配设备</h2><select id="filter" aria-label="筛选分组"></select></div>
+<div id="devices"></div>
+<div class="bar"><h2>在线服务</h2></div>
+<section id="services"></section>
+<div class="bar"><h2>地址池</h2><small>使用量含静态保留和排空中的地址</small></div>
+<section id="groups"></section>
+<footer>每 5 秒自动刷新 · 服务在线表示至少有一个端口已登记</footer>
+</main>
+<dialog id="edit">
+<form id="form">
+<h2 id="title"></h2>
+<p id="note"></p>
+<div id="fields"></div>
+<p id="error" role="alert"></p>
+<div class="actions"><button type="button" id="cancel">取消</button><button class="primary" id="submit">确认</button></div>
+</form>
+</dialog>
+<script>
+'use strict'
+const $=id=>document.getElementById(id)
+function el(tag,text){
+ const e=document.createElement(tag)
+ if(text!==undefined)e.textContent=text
+ return e
+}
+const labels={approve:'批准',deny:'拒绝',set:'修改',revoke:'吊销'}
+const errors={unauthorized:'登录已过期，请刷新页面',forbidden:'没有操作权限或来源不符',conflict:'名称或地址冲突、地址池已满，或申请已处理',invalid:'请检查分组、地址、角色、端口和访问范围',not_found:'记录不存在',internal:'写入失败，请检查入口日志',too_early:'握手尚未完成，请稍后再操作'}
+async function api(path,body){
+ const resp=await fetch('/console/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})
+ const data=await resp.json()
+ if(!resp.ok)throw Error(errors[data.error.code]||data.error.message)
+ return data
+}
+function table(root,headers,rows,empty){
+ root.replaceChildren()
+ if(!rows.length){root.append(el('p',empty));return}
+ const t=el('table'),head=t.createTHead().insertRow(),body=t.createTBody()
+ for(const title of headers.split(' '))head.append(el('th',title))
+ for(const cells of rows){
+  const row=body.insertRow()
+  for(const value of cells){
+   const cell=row.insertCell()
+   if(value instanceof Node)cell.append(value)
+   else cell.textContent=value===''?'—':value
+  }
+ }
+ root.append(t)
+}
+function buttons(item,...actions){
+ const bar=el('div')
+ bar.className='actions'
+ for(const a of actions){
+  const b=el('button',labels[a])
+  b.className=a==='approve'?'primary':a==='set'?'':'danger'
+  b.onclick=()=>edit(a,item)
+  bar.append(b)
+ }
+ return bar
+}
+const date=v=>v?new Date(v).toLocaleString():''
+const code=v=>v.slice(0,4)+'-'+v.slice(4)
+const collapsed=new Set()
+let groups=[],devices=[],located='',loading=false
+function showDevices(){
+ $('devices').replaceChildren()
+ for(const g of groups){
+  if($('filter').value && $('filter').value!==g.name)continue
+  const list=devices.filter(d=>d.group===g.name)
+  const box=el('details')
+  box.open=!collapsed.has(g.name)
+  box.ontoggle=()=>{if(box.isConnected)box.open?collapsed.delete(g.name):collapsed.add(g.name)}
+  box.append(el('summary',g.name+' · '+list.length))
+  const root=el('div')
+  table(root,'设备 地址 角色 授权端口 访问范围 服务 最近认证 来源 操作',list.map(d=>[
+   d.name,d.address,d.roles.join(', '),d.ports.join(', '),d.allow||'拒绝全部',
+   (d.online?'在线':'离线')+(d.forcing?' · 强制关闭中 '+d.forcing:''),date(d.last_auth),d.remote_ip||'',buttons(d,'set','revoke')
+  ]),'暂无设备')
+  box.append(root)
+  $('devices').append(box)
+ }
+}
+$('filter').onchange=showDevices
+async function refresh(){
+ if(loading)return
+ loading=true
+ try{
+  const [p,d,s,g]=await Promise.all(['pending','devices','services','groups'].map(path=>api(path)))
+  groups=g.items
+  devices=d.items
+  $('stats').textContent=devices.length+' 台已分配 · '+s.items.length+' 项在线服务 · '+(d.forcing||0)+' 个会话强制关闭中'
+  $('waiting').textContent='待批准 · '+p.items.length
+  table($('pending'),'确认码 主机名 申请名称 指定地址 角色 端口 来源 提交时间 加入ID 操作',p.items.map(j=>[
+   code(j.code),j.host,j.name,j.address,j.roles.join(', '),j.ports.join(', '),j.remote_ip,date(j.submitted),j.id,buttons(j,'approve','deny')
+  ]),'暂无加入申请')
+  const id=new URLSearchParams(location.hash.slice(1)).get('join')
+  const index=p.items.findIndex(j=>j.id===id)
+  if(index>=0){
+   const row=$('pending').querySelector('tbody').rows[index]
+   row.className='focus'
+   if(located!==id){row.scrollIntoView({block:'center'});located=id}
+  }
+  const prev=$('filter').value
+  $('filter').replaceChildren(new Option('全部分组',''),...groups.map(g=>new Option(g.name,g.name)))
+  $('filter').value=prev
+  showDevices()
+  table($('services'),'服务 内部地址 分组 上线时间 活动流',s.items.map(v=>[v.name,v.address,v.group,date(v.since),v.streams]),'暂无在线服务')
+  table($('groups'),'分组 网段 已用/可用总数 使用率 申请冲突',groups.map(v=>[
+   v.name,v.subnet,v.used+' / '+v.capacity,(100*v.utilization).toFixed(2)+'%',v.conflicts.join(', ')
+  ]),'暂无分组')
+  $('sync').textContent='已更新 '+new Date().toLocaleTimeString()
+  $('notice').textContent=''
+ }catch(err){$('notice').textContent=err.message;$('sync').textContent='刷新失败'}
+ finally{loading=false}
+}
+function edit(action,item){
+ const approve=action==='approve',set=action==='set'
+ const fields=$('fields')
+ fields.replaceChildren()
+ $('title').textContent=labels[action]+(approve||action==='deny'?'加入申请':'设备')
+ $('note').textContent=item.id?item.host+' · '+item.remote_ip+'\n确认码 '+code(item.code):item.name+' · '+item.address
+ $('error').textContent=''
+ $('submit').textContent=labels[action]
+ function field(title,value,choices,tip){
+  const label=el('label',title),e=el(choices?'select':'input')
+  if(choices)for(const v of choices)e.append(new Option(v,v))
+  e.value=value
+  label.append(e)
+  fields.append(label)
+  if(tip)fields.append(el('small',tip))
+  return e
+ }
+ let name,group,address,roles,ports,allow
+ if(approve||set){
+  if(approve){
+   name=field('设备名',item.name||item.host)
+   name.readOnly=!!item.name
+   name.required=true
+   const all=item.roles.join(',')
+   roles=field('批准角色',all,[...new Set([all,...item.roles])])
+  }
+  group=field('分组',item.group||'default',groups.map(g=>g.name))
+  address=field('地址',item.address,null,set?'填 auto 重新分配。换组时保留原值则按新组分配。':'留空按分组分配')
+  address.readOnly=approve&&!!item.address
+  ports=field('授权端口',item.ports.join(','),null,'逗号分隔，只能收窄。留空收回全部端口。')
+  if(approve){
+   roles.onchange=()=>{ports.disabled=!roles.value.includes('service')}
+   roles.onchange()
+  }
+  allow=field('访问范围',item.allow||'',null,'* 全部，@own 同组，@home|nas 指定组或设备，留空拒绝全部。')
+ }
+ let useDefault
+ if(approve){
+  useDefault=field('访问规则','使用入口默认值',['使用入口默认值','自定义'])
+  allow.disabled=true
+  useDefault.onchange=()=>{allow.disabled=useDefault.selectedIndex===0}
+ }
+ $('form').onsubmit=async e=>{
+  e.preventDefault()
+  const data=item.id?{id:item.id}:{name:item.name}
+  if(approve){data.name=name.value;data.roles=roles.value.split(',')}
+  if(approve||set){
+   if(group.value!==item.group)data.group=group.value
+   if(address.value!==item.address)data.address=address.value
+   if(!allow.disabled&&allow.value!==item.allow)data.allow=allow.value
+   if(!ports.disabled&&ports.value!==item.ports.join(','))data.ports=ports.value?ports.value.split(',').map(Number):[]
+   if(set&&Object.keys(data).length===1){$('error').textContent='尚未修改任何字段';return}
+  }
+  $('submit').disabled=true
+  try{await api(action,data);$('edit').close();await refresh()}
+  catch(err){$('error').textContent=err.message}
+  finally{$('submit').disabled=false}
+ }
+ $('edit').showModal()
+}
+$('cancel').onclick=()=>$('edit').close()
+window.addEventListener('hashchange',()=>{located='';refresh()})
+refresh()
+setInterval(refresh,5000)
+</script>
+</html>
