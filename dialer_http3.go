@@ -114,7 +114,7 @@ func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Co
 	}
 
 	var lastErr error
-	for range maxHTTP3DialRetries {
+	for i := range maxHTTP3DialRetries {
 		cc, qconn, err := d.dialClientConn(ctx)
 		if err != nil {
 			return nil, err
@@ -128,7 +128,7 @@ func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Co
 			d.discardHTTP3ClientConn(qconn)
 			lastErr = err
 			if d.Logger != nil {
-				d.Logger.Debug("http3 tcp dial retry after error", "error", err)
+				d.Logger.Warn("http3 tcp dial retry after error", "attempt", i+1, "error", err)
 			}
 			continue
 		}

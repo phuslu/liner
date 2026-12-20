@@ -7,9 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"reflect"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/phuslu/chrometls"
@@ -27,6 +32,8 @@ type TunnelHandler struct {
 	Dialers         map[string]string
 
 	tlsDialer chrometls.Dialer
+	netPort   uint16 // zero for legacy tunnels
+	waitRetry func(context.Context, time.Duration)
 }
 
 func (h *TunnelHandler) Load() error {
@@ -34,11 +41,119 @@ func (h *TunnelHandler) Load() error {
 		return fmt.Errorf("invalid tunnel remote listen: %v", h.Config.RemoteListen)
 	}
 
+	h.netPort = 0
+	dialerURL := h.Dialers[h.Config.Dialer]
+	scheme, _, _ := strings.Cut(dialerURL, "://")
+	switch scheme {
+	case "http", "ws", "https", "wss", "http2", "http3", "quic":
+	default:
+		return nil
+	}
+
+	addr := h.Config.RemoteListen[0]
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		host, _, _ = strings.Cut(addr, ":")
+	}
+	name, ok := strings.CutSuffix(host, ".liner")
+	if !ok {
+		return nil
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 || port[0] == '0' || addr[0] == '[' || name != "" && !validNetDeviceName(name) {
+		return fmt.Errorf("invalid remote_listen addr: %s", addr)
+	}
+	u, err := url.Parse(dialerURL)
+	if err != nil {
+		return fmt.Errorf("invalid dialer %s URL: %T", h.Config.Dialer, err)
+	}
+	if scheme == "http" || scheme == "ws" || slices.Contains(u.Query()["insecure"], "true") {
+		return fmt.Errorf("tunnel: remote %s requires verified TLS", addr)
+	}
+	h.netPort = uint16(n)
+	h.waitRetry = func(ctx context.Context, delay time.Duration) {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+	}
 	return nil
 }
 
+type tunnelStatusError struct {
+	status     int
+	retryAfter string
+}
+
+func (e *tunnelStatusError) Error() string {
+	return fmt.Sprintf("tunnel: status %d", e.status)
+}
+
+// HTTP/2 GOAWAY debug data and QUIC close reasons can contain arbitrary peer text.
+func (h *TunnelHandler) netSetupError(op, host string, err error) error {
+	if h.netPort == 0 {
+		return err
+	}
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		return fmt.Errorf("tunnel: %s %s: %w", op, host, errno)
+	}
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return fmt.Errorf("tunnel: %s %s: timeout", op, host)
+	}
+	if errors.Is(err, io.EOF) {
+		return fmt.Errorf("tunnel: %s %s: %w", op, host, io.EOF)
+	}
+	return fmt.Errorf("tunnel: %s %s: %T", op, host, err)
+}
+
+func (h *TunnelHandler) checkNetResponse(resp *http.Response, username string) error {
+	if resp.StatusCode != http.StatusSwitchingProtocols && resp.StatusCode != http.StatusOK {
+		e := &tunnelStatusError{status: resp.StatusCode}
+		if e.status == http.StatusTooManyRequests {
+			e.retryAfter = resp.Header.Get("Retry-After")
+		}
+		return e
+	}
+
+	listen := resp.Header.Get("X-Tunnel-Listen")
+	name := resp.Header.Get("X-Tunnel-Name")
+	addr, err := netip.ParseAddrPort(listen)
+	if err != nil || addr.String() != listen || !IsMemoryAddress(addr.Addr()) || addr.Port() != h.netPort ||
+		len(resp.Header.Values("X-Tunnel-Listen")) != 1 || len(resp.Header.Values("X-Tunnel-Name")) != 1 {
+		return &tunnelStatusError{status: http.StatusBadRequest}
+	}
+	device, ok := strings.CutSuffix(username, ".liner")
+	remote := h.Config.RemoteListen[0]
+	if !ok || !validNetDeviceName(device) || name != device+".liner:"+strconv.Itoa(int(h.netPort)) ||
+		!strings.HasPrefix(remote, ".liner:") && name != remote {
+		return &tunnelStatusError{status: http.StatusBadRequest}
+	}
+	log.Info().Str("remote_listen", remote).Str("dialer", h.Config.Dialer).Msgf("tunnel assigned %s (%s)", addr, name)
+	return nil
+}
+
+func tunnelRetryDelay(attempt, status int, retryAfter string) time.Duration {
+	switch status {
+	case 400, 401, 403, 404, 409:
+		return time.Minute
+	case 429:
+		n, err := strconv.ParseUint(retryAfter, 10, 64)
+		if err != nil {
+			return time.Minute
+		}
+		return time.Duration(min(300, max(10, n))) * time.Second
+	}
+	// Equal jitter, in whole seconds, with a one-second floor.
+	limit := min(60, 1<<min(attempt-1, 6))
+	return time.Duration(limit-int(log.Fastrandn(uint32(limit/2+1)))) * time.Second
+}
+
 func (h *TunnelHandler) Serve(ctx context.Context) {
-	loop := func(ctx context.Context) bool {
+	var attempt int
+	var canceled <-chan struct{}
+	loop := func(ctx context.Context) error {
 		dialerURL := h.Dialers[h.Config.Dialer]
 		dialerScheme, _, _ := strings.Cut(dialerURL, "://")
 
@@ -57,14 +172,16 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 			log.Fatal().Str("tunnel_dialer_name", h.Config.Dialer).Str("tunnel_dialer_scheme", dialerScheme).Msg("dialer tunnel is unsupported")
 		}
 		if err != nil {
-			log.Error().Err(err).Msgf("Failed to listen remote %s", h.Config.RemoteListen[0])
-			time.Sleep(2 * time.Second)
-			return true
+			return err
 		}
 
 		defer ln.Close()
 
-		log.Info().Msgf("Listening on remote %s", h.Config.RemoteListen[0])
+		if h.netPort != 0 {
+			attempt = 0
+		} else {
+			log.Info().Msgf("Listening on remote %s", h.Config.RemoteListen[0])
+		}
 
 		exit := make(chan error, 1)
 		go func() {
@@ -73,6 +190,9 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 				rconn, err := ln.Accept()
 				if err != nil || rconn == nil || reflect.ValueOf(rconn).IsNil() {
 					exit <- err
+					if h.netPort != 0 {
+						return
+					}
 					log.Error().Err(err).Any("rconn", rconn).Msg("Failed to accept remote connection")
 					time.Sleep(10 * time.Millisecond)
 					ln.Close()
@@ -90,17 +210,58 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 		}
 
 		select {
+		case <-canceled:
 		case <-exit:
 			log.Info().Msg("tunnel listener accepting is exit")
 		case <-done:
 			log.Info().Msg("tunnel listener connection is done")
 		}
 
-		return true
+		return nil
+	}
+
+	if h.netPort != 0 {
+		canceled = ctx.Done()
+		for ctx.Err() == nil {
+			err := loop(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			attempt++
+			var status int
+			var retryAfter string
+			reason := "session ended"
+			warn := log.Warn()
+			if e, ok := errors.AsType[*tunnelStatusError](err); ok {
+				status, retryAfter = e.status, e.retryAfter
+				reason = "registration rejected"
+				if status == http.StatusBadRequest {
+					log.Error().Str("remote_listen", h.Config.RemoteListen[0]).Str("dialer", h.Config.Dialer).Int("status", status).Msg("invalid tunnel registration or assignment")
+				}
+			} else if err != nil {
+				reason = "network error"
+				warn.Err(err)
+			}
+			delay := tunnelRetryDelay(attempt, status, retryAfter)
+			warn.
+				Str("remote_listen", h.Config.RemoteListen[0]).
+				Str("dialer", h.Config.Dialer).
+				Int("attempt", attempt).
+				Int("status", status).
+				Str("reason", reason).
+				Int("retry_after", int(delay/time.Second)).
+				Msg("tunnel retry")
+			h.waitRetry(ctx, delay)
+		}
+		return
 	}
 
 	last := time.Now()
-	for loop(ctx) {
+	for {
+		if err := loop(ctx); err != nil {
+			log.Error().Err(err).Msgf("Failed to listen remote %s", h.Config.RemoteListen[0])
+			time.Sleep(2 * time.Second)
+		}
 		delay := time.Duration(5+log.Fastrandn(10)) * time.Second
 		if time.Since(last) > 1*time.Minute {
 			delay = 2 * time.Second

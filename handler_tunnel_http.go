@@ -31,17 +31,26 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 		return nil, fmt.Errorf("invalid dialer %s URL: %T", dialerName, err)
 	}
 	if u.User == nil {
+		if h.netPort != 0 {
+			return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, u.Host)
+		}
 		return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, redactURL(dialerURL))
 	}
 
 	host, port, ech := u.Hostname(), u.Port(), []byte{}
 	if u.Query().Get("ech") == "true" {
 		https, err := h.DnsResolver.Client.LookupHTTPS(ctx, host)
+		if h.netPort != 0 && err != nil {
+			return nil, h.netSetupError("lookup HTTPS", host, err)
+		}
 		log.Debug().Str("dns_server", h.DnsResolver.Client.Addr).Interface("https", https).AnErr("error", err).Msg("lookup https records")
 		if len(https) == 0 && err == nil {
 			err = fmt.Errorf("lookup https %v error: emtpy record", host)
 		}
 		if err != nil {
+			if h.netPort != 0 {
+				return nil, err
+			}
 			log.Error().Err(err).Str("tunnel_host", host).Str("tunnel_url", redactURL(dialerURL)).Msg("lookup https error")
 			return nil, err
 		}
@@ -61,7 +70,7 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 	if _, err := netip.ParseAddr(host); err != nil {
 		ips, err := h.DnsResolver.LookupNetIP(ctx, "ip", host)
 		if err != nil {
-			return nil, err
+			return nil, h.netSetupError("lookup", u.Host, err)
 		}
 		host = ips[0].String()
 	}
@@ -79,6 +88,7 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 	log.Info().Str("dialer_name", dialerName).Str("hostport", hostport).Msg("connecting tunnel hostport")
 	conn, err := h.LocalDialer.DialContext(ctx, "tcp", hostport)
 	if err != nil {
+		err = h.netSetupError("dial", hostport, err)
 		log.Error().Err(err).Str("tunnel_host", hostport).Msg("connect tunnel host error")
 		return nil, err
 	}
@@ -115,12 +125,14 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 		tlsConn, err := h.tlsDialer.Client(conn, tlsConfig)
 		if err != nil {
 			_ = conn.Close()
+			err = h.netSetupError("TLS client", hostport, err)
 			log.Error().Err(err).Str("tunnel_host", hostport).Msg("handshake tunnel host error")
 			return nil, err
 		}
 		err = tlsConn.HandshakeContext(ctx)
 		if err != nil {
 			_ = tlsConn.Close()
+			err = h.netSetupError("TLS handshake", hostport, err)
 			log.Error().Err(err).Str("tunnel_host", hostport).Msg("handshake tunnel host error")
 			return nil, err
 		}
@@ -154,7 +166,9 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 	}
 	buf = buf.Str("\r\n")
 
-	if e := log.Info(); e.Enabled() {
+	if h.netPort != 0 {
+		log.Info().NetAddr("tunnel_conn_addr", conn.RemoteAddr()).Msg("send tunnel request")
+	} else if e := log.Info(); e.Enabled() {
 		request := make([]byte, 0, len(buf)+len("[redacted]"))
 		request = append(request, buf[:authStart]...)
 		request = append(request, "[redacted]"...)
@@ -165,13 +179,25 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 	conn.SetDeadline(time.Now().Add(time.Duration(cmp.Or(h.Config.DialTimeout, 10)) * time.Second))
 	defer conn.SetDeadline(time.Time{})
 
+	var established bool
+	if h.netPort != 0 {
+		defer func() {
+			if !established {
+				_ = conn.Close()
+			}
+		}()
+	}
 	_, err = conn.Write(buf)
 	if err != nil {
-		return nil, err
+		return nil, h.netSetupError("write request", hostport, err)
 	}
 
 	// see https://github.com/golang/go/issues/5373
+	const maxNetHeaderBytes = 16 << 10
 	buf = buf[:cap(buf)]
+	if h.netPort != 0 && len(buf) > maxNetHeaderBytes {
+		buf = buf[:maxNetHeaderBytes:maxNetHeaderBytes]
+	}
 	for i := range buf {
 		buf[i] = 0
 	}
@@ -185,7 +211,7 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, err
+			return nil, h.netSetupError("read response", hostport, err)
 		}
 		total += n
 		buf = buf[n:]
@@ -196,6 +222,15 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 			}
 			break
 		}
+		if h.netPort != 0 && len(buf) == 0 {
+			if total >= maxNetHeaderBytes {
+				return nil, &tunnelStatusError{status: http.StatusBadRequest}
+			}
+			next := make(AppendableBytes, min(2*total, maxNetHeaderBytes))
+			copy(next, b)
+			b = next
+			buf = b[total:]
+		}
 	}
 
 	b = bytes.TrimRight(b, "\x00")
@@ -203,7 +238,11 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 	if err != nil {
 		return nil, fmt.Errorf("tunnel: failed to read remote %s via %s response: %T", h.Config.RemoteListen[0], conn.RemoteAddr().String(), err)
 	}
-	if resp.StatusCode >= http.StatusBadRequest {
+	if h.netPort != 0 {
+		if err := h.checkNetResponse(resp, u.User.Username()); err != nil {
+			return nil, err
+		}
+	} else if resp.StatusCode >= http.StatusBadRequest {
 		return nil, fmt.Errorf("tunnel: failed to tunnel remote %s via %s: status %d", h.Config.RemoteListen[0], conn.RemoteAddr().String(), resp.StatusCode)
 	}
 
@@ -238,6 +277,7 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 		return nil, fmt.Errorf("tunnel: open mux server on remote %s: %w", h.Config.RemoteListen[0], err)
 	}
 
+	established = true
 	return &TunnelListener{
 		Listener: session,
 		closer:   conn,
