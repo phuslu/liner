@@ -13,9 +13,11 @@ import (
 func TestWindowsTunMeshBypass(t *testing.T) {
 	ip := netip.MustParseAddr("203.0.113.7")
 	gw := windowsIPv4Route{prefix: netip.MustParsePrefix("0.0.0.0/0"), next: netip.MustParseAddr("192.0.2.1"), name: "Ethernet", adapter: "A", index: 7, up: true, metric: 5, interfaceMetric: 10}
-	tun, capture, other := gw, gw, gw
+	tun, other := gw, gw
 	tun.name, tun.adapter, tun.index, tun.metric = "Tun0", "T", 8, 0
+	capture := tun
 	capture.prefix = netip.MustParsePrefix("128.0.0.0/1")
+	capture.next = netip.IPv4Unspecified()
 	other.index, other.adapter, other.metric, other.interfaceMetric = 9, "B", 1, 30
 
 	for _, tc := range []string{"remove", "gone", "adapter", "gateway", "metric", "retry", "race"} {
@@ -103,5 +105,60 @@ func TestWindowsTunMeshBypass(t *testing.T) {
 		if err == nil || cleanup != nil || calls != tc.wantCalls {
 			t.Fatalf("rows=%v calls=%d err=%v", tc.rows, calls, err)
 		}
+	}
+}
+
+func TestWindowsTunMeshBypassRoute(t *testing.T) {
+	ip := netip.MustParseAddr("203.0.113.7")
+	gw := windowsIPv4Route{prefix: netip.MustParsePrefix("0.0.0.0/0"), next: netip.MustParseAddr("192.0.2.1"), name: "Ethernet", adapter: "A", index: 7, up: true}
+	subnet := gw
+	subnet.prefix = netip.MustParsePrefix("203.0.113.0/24")
+	subnet.next, subnet.metric = netip.MustParseAddr("192.0.2.2"), 20
+	direct := subnet
+	direct.name, direct.adapter, direct.index = "Wi-Fi", "B", 9
+	direct.next, direct.metric, direct.interfaceMetric = netip.IPv4Unspecified(), 1, 30
+	down, unrelated := gw, gw
+	down.name, down.adapter, down.index = "Ethernet 2", "C", 10
+	down.prefix, down.up = netip.MustParsePrefix("203.0.113.0/28"), false
+	unrelated.prefix = netip.MustParsePrefix("203.0.113.16/28")
+	capture := windowsIPv4Route{prefix: down.prefix, next: netip.IPv4Unspecified(), name: "Tunnel", adapter: "TUN0", index: 8, up: true}
+	for _, tc := range []struct {
+		name string
+		rows []windowsIPv4Route
+		want windowsIPv4Route
+	}{
+		{"longest", []windowsIPv4Route{gw, subnet, down, unrelated, capture}, subnet},
+		{"metric", []windowsIPv4Route{direct, subnet, gw}, subnet},
+		{"on-link", []windowsIPv4Route{direct}, direct},
+		{"on-link over default", []windowsIPv4Route{gw, direct}, direct},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := tc.rows
+			routes := func() ([]windowsIPv4Route, error) { return rows, nil }
+			target := fmt.Sprintf(" route prefix=%s/32 interface=%d nexthop=%s store=active", ip, tc.want.index, tc.want.next)
+			run := func(args ...string) (string, error) {
+				cmd := strings.Join(args, " ")
+				if m, ok := strings.CutPrefix(cmd, "interface ipv4 add"+target+" metric="); ok {
+					r := tc.want
+					r.prefix = netip.PrefixFrom(ip, 32)
+					if _, err := fmt.Sscan(m, &r.metric); err != nil {
+						t.Fatal(err)
+					}
+					rows = append(rows, r)
+				} else if cmd == "interface ipv4 delete"+target {
+					rows = rows[:len(rows)-1]
+				} else {
+					t.Fatalf("unexpected command %q", cmd)
+				}
+				return "", nil
+			}
+			cleanup, err := windowsTunMeshBypass("tun0", ip, routes, run)
+			if err != nil || cleanup == nil || len(rows) != len(tc.rows)+1 {
+				t.Fatalf("install: rows=%v err=%v", rows, err)
+			}
+			if err := cleanup(); err != nil || len(rows) != len(tc.rows) {
+				t.Fatalf("cleanup: rows=%v err=%v", rows, err)
+			}
+		})
 	}
 }

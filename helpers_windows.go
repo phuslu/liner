@@ -379,18 +379,19 @@ func windowsTunMeshBypass(name string, ip netip.Addr, routes func() ([]windowsIP
 		if r.prefix == prefix {
 			return nil, fmt.Errorf("mesh bypass route %s already exists on interface %d", prefix, r.index)
 		}
-		if r.prefix.Bits() != 0 || !r.up || !r.next.Is4() || r.next.IsUnspecified() {
+		if !r.prefix.Contains(ip) || !r.up || r.index == 0 || !r.next.Is4() {
 			continue
 		}
 		if r.name == "" || r.adapter == "" || strings.EqualFold(r.name, name) || strings.EqualFold(r.adapter, name) {
 			continue
 		}
-		if m := uint64(r.metric) + uint64(r.interfaceMetric); m < bestMetric {
+		m := uint64(r.metric) + uint64(r.interfaceMetric)
+		if r.prefix.Bits() > best.prefix.Bits() || r.prefix.Bits() == best.prefix.Bits() && m < bestMetric {
 			best, bestMetric = r, m
 		}
 	}
 	if best.index == 0 {
-		return nil, fmt.Errorf("no physical IPv4 default gateway for mesh bypass %s", prefix)
+		return nil, fmt.Errorf("no physical IPv4 route for mesh bypass %s", prefix)
 	}
 
 	// A unique /32 wins by prefix length. Vary the metric to distinguish a
