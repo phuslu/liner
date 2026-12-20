@@ -15,7 +15,7 @@ import (
 
 func TestCtlRouteUsage(t *testing.T) {
 	for cmd, want := range map[string][]string{
-		"join":    {"--route", "--exit", "--exit-port", "3128"},
+		"join":    {"--route", "--exit[=false]", "--exit-port", "3128", "join --refresh https://net.example.com nas.yaml --port 22,8080"},
 		"approve": {"--route", "--exit[=false]"},
 		"set":     {"--route", "--exit-node=false", "--exit DEVICE|none"},
 		"list":    {"list routes"},
@@ -48,6 +48,7 @@ func TestCtlRouteUsage(t *testing.T) {
 	t.Setenv("LINER_TOKEN_FILE", admin)
 	for _, args := range [][]string{
 		{"join", srv.URL, path, "--role", "access", "--exit"},
+		{"join", srv.URL, path, "--role", "access", "--exit=false"},
 		{"join", srv.URL, path, "--role", "access", "--route=10.0.0.0/24"},
 		{"join", srv.URL, path, "--role", "service", "--port=22", "--exit-port=8080"},
 		{"join", srv.URL, path, "--role", "service", "--exit", "--port=3128"},
@@ -70,12 +71,8 @@ func TestCtlRouteUsage(t *testing.T) {
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) { runCtl(srv, 0, args...).check(t, 2) })
 	}
-	for _, opt := range []string{"--route=", "--exit", "--exit-port=3128"} {
-		o := runCtl(srv, 0, "join", "--refresh", srv.URL, path, opt)
-		o.check(t, 2)
-		if !strings.Contains(o.err, "吊销后重新加入") {
-			t.Error("missing rejoin hint", opt)
-		}
+	for _, opt := range []string{"--route=10.0.0.1/24", "--exit=true", "--exit=invalid", "--role="} {
+		runCtl(srv, 0, "join", "--refresh", srv.URL, path, opt).check(t, 2)
 	}
 }
 

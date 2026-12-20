@@ -457,15 +457,12 @@ func TestCtlJoin(t *testing.T) {
 			if read() != strings.ReplaceAll(narrowed, "http3", "https") {
 				t.Fatal("transport changed other fields")
 			}
-			for _, bad := range [][]string{append(refresh, "--port", "22"), {"join", "--refresh", "https://example.com", path}} {
+			for _, bad := range [][]string{append(refresh, "--name=nas"), append(refresh, "--address=240.1.0.10"), {"join", "--refresh", "https://example.com", path}} {
 				prior := read()
 				failed := runCtl(srv, 0, bad...)
 				failed.check(t, 2, token, pair)
 				if read() != prior {
 					t.Fatal("failed refresh changed original")
-				}
-				if len(bad) > 4 && !strings.Contains(failed.err, "扩大请管理员吊销后重新加入") {
-					t.Fatal("wrong refresh hint")
 				}
 			}
 			_, body, _ := strings.Cut(read(), "\n")

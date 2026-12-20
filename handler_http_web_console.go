@@ -46,7 +46,7 @@ type consoleJoinRequest struct {
 	Routes        []string `json:"routes,omitempty"`
 	ExitNode      bool     `json:"exit_node,omitempty"`
 	ExitPort      uint16   `json:"exit_port,omitempty"`
-	TokenSHA256   string   `json:"token_sha256"`
+	TokenSHA256   string   `json:"token_sha256,omitempty"`
 	PairingSHA256 string   `json:"pairing_sha256"`
 }
 
@@ -185,18 +185,20 @@ type consoleRoute struct {
 }
 
 type consolePending struct {
-	ID        string     `json:"id"`
-	Code      string     `json:"code"`
-	Host      string     `json:"host"`
-	Name      string     `json:"name"`
-	Address   string     `json:"address"`
-	Roles     []string   `json:"roles"`
-	Ports     []uint16   `json:"ports"`
-	Routes    []string   `json:"routes"`
-	ExitNode  bool       `json:"exit_node"`
-	ExitPort  uint16     `json:"exit_port"`
-	RemoteIP  netip.Addr `json:"remote_ip"`
-	Submitted time.Time  `json:"submitted"`
+	Type      string        `json:"type"`
+	Current   *ConsoleGrant `json:"current,omitempty"`
+	ID        string        `json:"id"`
+	Code      string        `json:"code"`
+	Host      string        `json:"host"`
+	Name      string        `json:"name"`
+	Address   string        `json:"address"`
+	Roles     []string      `json:"roles"`
+	Ports     []uint16      `json:"ports"`
+	Routes    []string      `json:"routes"`
+	ExitNode  bool          `json:"exit_node"`
+	ExitPort  uint16        `json:"exit_port"`
+	RemoteIP  netip.Addr    `json:"remote_ip"`
+	Submitted time.Time     `json:"submitted"`
 }
 
 type consoleGroup struct {
@@ -210,6 +212,7 @@ type consoleGroup struct {
 
 type consoleJoin struct {
 	consolePending
+	generation           uint64
 	routes               []netip.Prefix
 	token, pairing       [sha256.Size]byte
 	submission           [sha256.Size]byte
@@ -580,6 +583,20 @@ func (h *HTTPWebConsoleHandler) anonymous(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
+	var device *netDevice
+	if auth := req.Header.Values("Authorization"); id == "" && auth != nil {
+		if len(auth) != 1 || req.Header.Values("X-Liner-Join-Key") != nil {
+			consoleError(w, 400, 0)
+			return
+		}
+		ri := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo)
+		device = h.State.snapshot.Load().authenticate(&ri.AuthUserInfo, ip)
+		if device == nil {
+			consoleError(w, 401, 0)
+			return
+		}
+	}
+
 	rc := http.NewResponseController(w)
 	if rc.SetReadDeadline(time.Now().Add(10*time.Second)) == nil {
 		defer rc.SetReadDeadline(time.Time{})
@@ -603,6 +620,28 @@ func (h *HTTPWebConsoleHandler) anonymous(w http.ResponseWriter, req *http.Reque
 		if status == 404 {
 			h.invalidPoll()
 		}
+	} else if device != nil {
+		// Identity fields must be absent, including explicit nulls.
+		var in struct {
+			consoleJoinRequest
+			Name        json.RawMessage `json:"name"`
+			Group       json.RawMessage `json:"group"`
+			Address     json.RawMessage `json:"address"`
+			TokenSHA256 json.RawMessage `json:"token_sha256"`
+			ExitPort    json.RawMessage `json:"exit_port"`
+		}
+		if decodeConsole(bytes.NewReader(data), &in) != nil || in.Name != nil || in.Group != nil ||
+			in.Address != nil || in.TokenSHA256 != nil || in.Host != "" && in.Host != device.name {
+			consoleError(w, 400, 0)
+			return
+		}
+		if in.ExitPort != nil {
+			if json.Unmarshal(in.ExitPort, &in.consoleJoinRequest.ExitPort) != nil || in.consoleJoinRequest.ExitPort == 0 {
+				consoleError(w, 400, 0)
+				return
+			}
+		}
+		result, status = h.change(ip, device, in.consoleJoinRequest)
 	} else {
 		// Ordinary joins must omit group, even an explicit null or empty string.
 		var in struct {
@@ -612,7 +651,7 @@ func (h *HTTPWebConsoleHandler) anonymous(w http.ResponseWriter, req *http.Reque
 		var input any = &in
 		var secret string
 		if keys := req.Header.Values("X-Liner-Join-Key"); keys != nil {
-			if len(keys) != 1 || keys[0] == "" || req.Header.Values("Authorization") != nil {
+			if len(keys) != 1 || keys[0] == "" {
 				consoleError(w, 400, 0)
 				return
 			}
@@ -764,10 +803,6 @@ func (h *HTTPWebConsoleHandler) submit(ip netip.Addr, in consoleJoinRequest, sec
 	if !ok || in.Group != "" && !validNetLabel(in.Group) {
 		return result, 400
 	}
-	var b [21]byte
-	rand.Read(b[:])
-	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
-	result.ID = strings.ToLower(enc.EncodeToString(b[:16]))
 	if key != nil {
 		if in.Name != "" && in.Name != key.Name || in.Group != "" && in.Group != key.Group ||
 			key.Address != "" && in.Address != "" && in.Address != key.Address ||
@@ -803,6 +838,9 @@ func (h *HTTPWebConsoleHandler) submit(ip netip.Addr, in consoleJoinRequest, sec
 		if status := h.allocateNew(snap, d, cmp.Or(key.Address, in.Address), key); status != 0 {
 			return result, status
 		}
+		var b [16]byte
+		rand.Read(b[:])
+		result.ID = strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b[:]))
 		rows := maps.Clone(snap.byAddr)
 		rows[d.address] = d
 		if err := h.save(rows, os.Rename); err != nil {
@@ -813,13 +851,84 @@ func (h *HTTPWebConsoleHandler) submit(ip netip.Addr, in consoleJoinRequest, sec
 		delete(h.held, key.address)
 		result.Status = "approved"
 		h.joins[result.ID] = &consoleJoin{
-			consolePending: consolePending{ID: result.ID, Submitted: time.Now()},
+			consolePending: consolePending{Type: "join", ID: result.ID, Submitted: time.Now()},
 			token:          token, pairing: pairing, submission: submission,
 			status: result.Status, approvedName: d.name,
 		}
 		log.Info().Str("key_id", key.ID).Str("action", "join").Msg("net console")
 		return result, 0
 	}
+	in.ExitPort = exitPort
+	return h.queueJoin(ip, in, &consoleJoin{routes: routes, token: token, pairing: pairing}, now)
+}
+
+func (h *HTTPWebConsoleHandler) change(ip netip.Addr, device *netDevice, in consoleJoinRequest) (consoleJoinResult, int) {
+	var result consoleJoinResult
+	pairing, ok := parseNetPassword(in.PairingSHA256)
+	if !ok {
+		return result, 400
+	}
+	exit := in.ExitNode || len(in.Routes) != 0
+	if exit {
+		in.ExitPort = cmp.Or(in.ExitPort, device.exitPort, 3128)
+		if device.exitPort != 0 && in.ExitPort != device.exitPort || slices.Contains(device.ports, in.ExitPort) {
+			return result, 400
+		}
+	} else if in.ExitPort != 0 {
+		return result, 400
+	}
+	if slices.Contains(in.Ports, device.exitPort) {
+		return result, 400
+	}
+	var routes []netip.Prefix
+	if !exit && len(in.Ports) == 0 {
+		// A device may keep the service role after withdrawing its last publication.
+		ok = validConsoleRoles(in.Roles)
+	} else {
+		routes, ok = consoleCapabilities(in.Roles, in.Ports, in.Routes, in.ExitNode, in.ExitPort)
+	}
+	if !ok {
+		return result, 400
+	}
+
+	s := h.State
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	snap := s.snapshot.Load()
+	prev := snap.byAddr[snap.byName[device.name]]
+	if prev == nil || prev.generation != device.generation {
+		return result, 409
+	}
+	now := time.Now()
+	h.sweepJoins(now)
+	d := *prev
+	d.allowTunnel = slices.Contains(in.Roles, "service")
+	d.allowProxy = slices.Contains(in.Roles, "access")
+	d.ports, d.routes, d.exitNode = in.Ports, routes, in.ExitNode
+	_, subset := consolePorts(&in.Ports, prev.ports)
+	if d.allowTunnel && !prev.allowTunnel || d.allowProxy && !prev.allowProxy || d.exitNode && !prev.exitNode ||
+		!subset || !consoleRoutesSubset(routes, prev.routes) {
+		return h.queueJoin(ip, in, &consoleJoin{
+			consolePending: consolePending{Current: new(prev.grant())},
+			generation:     prev.generation, routes: routes, token: prev.password, pairing: pairing,
+		}, now)
+	}
+	if prev.allowProxy && !d.allowProxy {
+		d.allowNames, d.exit = nil, ""
+	}
+	rows := maps.Clone(snap.byAddr)
+	rows[d.address] = &d
+	if err := h.save(rows, os.Rename); err != nil {
+		log.Error().Err(err).Str("action", "change").Msg("cannot update net device table")
+		return result, 500
+	}
+	log.Info().Str("device", d.name).Str("action", "change").Msg("net console")
+	snap = s.snapshot.Load()
+	return h.approved(snap, snap.byAddr[d.address]), 0
+}
+
+// Called under writeMu for both new devices and changes that need approval.
+func (h *HTTPWebConsoleHandler) queueJoin(ip netip.Addr, in consoleJoinRequest, pending *consoleJoin, now time.Time) (consoleJoinResult, int) {
 	total, from := 0, 0
 	for _, j := range h.joins {
 		if j.status == "pending" && !j.expired(now) {
@@ -830,19 +939,27 @@ func (h *HTTPWebConsoleHandler) submit(ip netip.Addr, in consoleJoinRequest, sec
 		}
 	}
 	if total >= 64 || from >= 4 {
-		return result, 429
+		return consoleJoinResult{}, 429
 	}
 
-	result.Status, result.Code = "pending", enc.EncodeToString(b[16:])
-	h.joins[result.ID] = &consoleJoin{
-		consolePending: consolePending{
-			ID: result.ID, Code: result.Code, Host: in.Host, Name: in.Name, Address: in.Address,
-			Roles: in.Roles, Ports: append([]uint16{}, in.Ports...), RemoteIP: ip, Submitted: now,
-			Routes: consoleRouteStrings(routes), ExitNode: in.ExitNode, ExitPort: exitPort,
-		},
-		routes: routes, token: token, pairing: pairing, status: "pending",
+	var b [21]byte
+	rand.Read(b[:])
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
+	pending.ID, pending.Code = strings.ToLower(enc.EncodeToString(b[:16])), enc.EncodeToString(b[16:])
+	if current := pending.Current; current != nil {
+		pending.Type = "change"
+		pending.Host, pending.Name, pending.Address = current.Name, current.Name, current.Address
+	} else {
+		pending.Type = "join"
+		pending.Host, pending.Name, pending.Address = in.Host, in.Name, in.Address
 	}
-	return result, 0
+	pending.Roles, pending.Ports = in.Roles, append([]uint16{}, in.Ports...)
+	pending.Routes = consoleRouteStrings(pending.routes)
+	pending.ExitNode, pending.ExitPort = in.ExitNode, in.ExitPort
+	pending.RemoteIP, pending.Submitted = ip, now
+	pending.status = "pending"
+	h.joins[pending.ID] = pending
+	return consoleJoinResult{Status: pending.status, ID: pending.ID, Code: pending.Code}, 0
 }
 
 func (d *netDevice) grant() ConsoleGrant {
@@ -882,16 +999,28 @@ func (h *HTTPWebConsoleHandler) allocateNew(snap *netSnapshot, d *netDevice, req
 	if _, exists := snap.byName[d.name]; exists {
 		return 409
 	}
-	// Against sorted, disjoint routes, checking both neighbors suffices.
+	if consoleRouteConflict(snap, d) {
+		return 409
+	}
+	return h.allocate(snap, d, requested, key)
+}
+
+func consoleRouteConflict(snap *netSnapshot, d *netDevice) bool {
 	for _, p := range d.routes {
 		i, _ := slices.BinarySearchFunc(snap.routes, p.Addr(), func(r netRoute, addr netip.Addr) int {
 			return r.prefix.Addr().Compare(addr)
 		})
-		if i > 0 && snap.routes[i-1].prefix.Overlaps(p) || i < len(snap.routes) && snap.routes[i].prefix.Overlaps(p) {
-			return 409
+		if i > 0 && snap.routes[i-1].prefix.Overlaps(p) {
+			i--
+		}
+		// A wider prefix can cover both this device's old routes and another device's.
+		for ; i < len(snap.routes) && snap.routes[i].prefix.Overlaps(p); i++ {
+			if snap.routes[i].address != d.address {
+				return true
+			}
 		}
 	}
-	return h.allocate(snap, d, requested, key)
+	return false
 }
 
 // Called under writeMu. Only the consuming key can claim its held address.
@@ -1085,6 +1214,7 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 	}
 	snap := s.snapshot.Load()
 	var j *consoleJoin
+	var prev *netDevice
 	var d netDevice
 	var allow *string
 	var result any
@@ -1105,9 +1235,21 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 			log.Info().Str("console_user", user).Str("device", j.Name).Str("action", action).Msg("net console")
 			return consoleJoinResult{Status: j.status}, 0
 		}
+		if j.Type == "change" {
+			prev = snap.byAddr[snap.byName[j.Name]]
+			if prev == nil || prev.generation != j.generation {
+				return nil, 409
+			}
+			if approve.Group != "" && approve.Group != prev.group {
+				return nil, 400
+			}
+			d = *prev
+			d.ports, d.routes, d.exitNode = nil, nil, false
+		} else {
+			d.group = cmp.Or(approve.Group, "default")
+			d.password = j.token
+		}
 		d.name = approve.Name
-		d.group = cmp.Or(approve.Group, "default")
-		d.password = j.token
 		if !validNetDeviceName(d.name) || !validConsoleRoles(approve.Roles) ||
 			j.Name != "" && j.Name != d.name || j.Address != "" && approve.Address != "" && approve.Address != j.Address ||
 			approve.Address == "auto" {
@@ -1138,17 +1280,24 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 				d.exitPort = j.ExitPort
 			}
 		}
-		if status := h.allocateNew(snap, &d, cmp.Or(approve.Address, j.Address), nil); status != 0 {
-			return nil, status
+		if prev != nil {
+			if consoleRouteConflict(snap, &d) {
+				return nil, 409
+			}
+			allow = approve.Allow
+		} else {
+			if status := h.allocateNew(snap, &d, cmp.Or(approve.Address, j.Address), nil); status != 0 {
+				return nil, status
+			}
+			defaultAllow := "*"
+			allow = cmp.Or(approve.Allow, h.Config.DefaultAllow, &defaultAllow)
 		}
-		defaultAllow := "*"
-		allow = cmp.Or(approve.Allow, h.Config.DefaultAllow, &defaultAllow)
 	} else {
 		name := cmp.Or(set.Name, revoke.Name)
 		if !validNetDeviceName(name) {
 			return nil, 400
 		}
-		prev := snap.byAddr[snap.byName[name]]
+		prev = snap.byAddr[snap.byName[name]]
 		if prev == nil {
 			return nil, 404
 		}
@@ -1213,6 +1362,9 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 		if *allow != "" {
 			d.allowNames = strings.Split(*allow, "|")
 		}
+	}
+	if prev != nil && prev.allowProxy && !d.allowProxy {
+		d.allowNames, d.exit = nil, ""
 	}
 	rows := maps.Clone(snap.byAddr)
 	delete(rows, snap.byName[d.name])
@@ -1385,7 +1537,7 @@ func (h *HTTPWebConsoleHandler) view(action string) any {
 		h.sweepJoins(now)
 		h.sweepKeys(now)
 		for _, j := range h.joins {
-			if j.Address != "" && j.status == "pending" && !j.expired(now) {
+			if j.Type != "change" && j.Address != "" && j.status == "pending" && !j.expired(now) {
 				addr, _ := netip.ParseAddr(j.Address)
 				requests[addr] = append(requests[addr], j.Name)
 			}
