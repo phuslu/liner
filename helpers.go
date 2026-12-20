@@ -1217,15 +1217,64 @@ func (ci *ConnOps) GetQuicStats() (stats *quic.ConnectionStats, err error) {
 }
 
 var _ log.ObjectMarshaler = (HTTPHeaderMarshalLogObject)(nil)
+var _ slog.LogValuer = (HTTPHeaderMarshalLogObject)(nil)
 
 type HTTPHeaderMarshalLogObject http.Header
+
+func redactHeader(name, value string) string {
+	if value == "" {
+		return ""
+	}
+	switch http.CanonicalHeaderKey(name) {
+	case "Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie", "X-Liner-Join-Key":
+		return "[redacted]"
+	}
+	return value
+}
 
 func (o HTTPHeaderMarshalLogObject) MarshalObject(e *log.Entry) {
 	for key, values := range o {
 		for _, value := range values {
-			e.Str(key, value)
+			e.Str(key, redactHeader(key, value))
 		}
 	}
+}
+
+func (o HTTPHeaderMarshalLogObject) LogValue() slog.Value {
+	h := http.Header(o).Clone()
+	for key, values := range h {
+		for i, value := range values {
+			values[i] = redactHeader(key, value)
+		}
+	}
+	return slog.AnyValue(h)
+}
+
+func redactURL(s string) string {
+	u, err := url.Parse(s)
+	if err != nil {
+		return "[redacted]"
+	}
+	if _, ok := u.User.Password(); ok {
+		s = strings.Replace(u.String(), u.User.String()+"@", url.User(u.User.Username()).String()+":[redacted]@", 1)
+	}
+	if u.RawQuery == "" {
+		return s
+	}
+	// Keep the original order, repeated keys and escaping of unrelated values.
+	parts := strings.Split(u.RawQuery, "&")
+	for i, part := range parts {
+		key, _, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		name, _ := url.QueryUnescape(key)
+		switch strings.ToLower(name) {
+		case "psk", "password", "token", "key":
+			parts[i] = key + "=[redacted]"
+		}
+	}
+	return strings.Replace(s, "?"+u.RawQuery, "?"+strings.Join(parts, "&"), 1)
 }
 
 // IPRange represents a range of IP addresses
@@ -1931,6 +1980,15 @@ var bogusChinaIP = map[uint]bool{
 	((61<<8+54)<<8+28)<<8 + 6:      true,
 }
 
+type readFileStatusError struct {
+	code   int
+	status string
+}
+
+func (e readFileStatusError) Error() string {
+	return "unexpected http status: " + e.status
+}
+
 func ReadFile(s string) ([]byte, error) {
 	if s == "-" {
 		return io.ReadAll(os.Stdin)
@@ -1962,7 +2020,7 @@ func ReadFile(s string) ([]byte, error) {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusBadRequest {
-			return nil, fmt.Errorf("unexpected http status: %s", resp.Status)
+			return nil, readFileStatusError{resp.StatusCode, resp.Status}
 		}
 		return io.ReadAll(resp.Body)
 	}

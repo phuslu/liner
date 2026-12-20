@@ -27,10 +27,10 @@ func (h *TunnelHandler) h2tunnel(ctx context.Context, dialerName, dialerURL stri
 
 	u, err := url.Parse(dialerURL)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid dialer %s URL: %T", dialerName, err)
 	}
 	if u.User == nil {
-		return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, dialerURL)
+		return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, redactURL(dialerURL))
 	}
 
 	transport := &http2.Transport{
@@ -109,7 +109,7 @@ func (h *TunnelHandler) h2tunnel(ctx context.Context, dialerName, dialerURL stri
 		req.Header.Set("authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(u.User.Username()+":"+first(u.User.Password()))))
 	}
 	if header, _ := ctx.Value(DialerHTTPHeaderContextKey).(http.Header); header != nil {
-		log.Debug().Any("dialer_http_header", header).Msg("http2 dialer set extras headers")
+		log.Debug().Object("dialer_http_header", HTTPHeaderMarshalLogObject(header)).Msg("http2 dialer set extras headers")
 		for key, values := range header {
 			for _, value := range values {
 				req.Header.Add(key, value)
@@ -159,13 +159,13 @@ func (h *TunnelHandler) h2tunnel(ctx context.Context, dialerName, dialerURL stri
 		return nil, err
 	}
 
-	log.Debug().Int("resp_statuscode", resp.StatusCode).Any("resp_header", resp.Header).Msg("http2 dialer websocket response")
+	log.Debug().Int("resp_statuscode", resp.StatusCode).Object("resp_header", HTTPHeaderMarshalLogObject(resp.Header)).Msg("http2 dialer websocket response")
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusSwitchingProtocols {
-		data, _ := io.ReadAll(resp.Body)
+		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 		streamCancel()
-		err := errors.New("proxy: read from " + u.Host + " error: " + resp.Status + ": " + string(data))
+		err := fmt.Errorf("proxy: read from %s error: status %d", u.Host, resp.StatusCode)
 		_ = pw.CloseWithError(err)
 		_ = closeTransport()
 		return nil, err

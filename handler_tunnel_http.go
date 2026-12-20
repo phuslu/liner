@@ -28,10 +28,10 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 
 	u, err := url.Parse(dialerURL)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid dialer %s URL: %T", dialerName, err)
 	}
 	if u.User == nil {
-		return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, dialerURL)
+		return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, redactURL(dialerURL))
 	}
 
 	host, port, ech := u.Hostname(), u.Port(), []byte{}
@@ -42,7 +42,7 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 			err = fmt.Errorf("lookup https %v error: emtpy record", host)
 		}
 		if err != nil {
-			log.Error().Err(err).Str("tunnel_host", host).Str("tunnel_url", u.String()).Msg("lookup https error")
+			log.Error().Err(err).Str("tunnel_host", host).Str("tunnel_url", redactURL(dialerURL)).Msg("lookup https error")
 			return nil, err
 		}
 		if len(https[0].ECH) > 0 {
@@ -136,7 +136,11 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 	buf := AppendableBytes(make([]byte, 0, 2048))
 	buf = buf.Str("GET ").Str(HTTPWellknownBase64PathPrefix).Base64(s2b(HTTPTunnelReverseTCPPathPrefix + targetHost + "/" + targetPort + "/")).Str(" HTTP/1.1\r\n")
 	buf = buf.Str("host: ").Str(u.Hostname()).Str("\r\n")
-	buf = buf.Str("authorization: Basic ").Base64(AppendableBytes(make([]byte, 0, 128)).Str(u.User.Username()).Byte(':').Str(first(u.User.Password()))).Str("\r\n")
+	buf = buf.Str("authorization: ")
+	authStart := len(buf)
+	buf = buf.Str("Basic ").Base64(AppendableBytes(make([]byte, 0, 128)).Str(u.User.Username()).Byte(':').Str(first(u.User.Password())))
+	authEnd := len(buf)
+	buf = buf.Str("\r\n")
 	buf = buf.Str("user-agent: ").Str(TunnelUserAgent).Str("\r\n")
 	switch u.Scheme {
 	case "ws", "wss":
@@ -150,7 +154,13 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 	}
 	buf = buf.Str("\r\n")
 
-	log.Info().NetAddr("tunnel_conn_addr", conn.RemoteAddr()).Bytes("request_body", buf).Msg("send tunnel request")
+	if e := log.Info(); e.Enabled() {
+		request := make([]byte, 0, len(buf)+len("[redacted]"))
+		request = append(request, buf[:authStart]...)
+		request = append(request, "[redacted]"...)
+		request = append(request, buf[authEnd:]...)
+		e.NetAddr("tunnel_conn_addr", conn.RemoteAddr()).Bytes("request_body", request).Msg("send tunnel request")
+	}
 
 	conn.SetDeadline(time.Now().Add(time.Duration(cmp.Or(h.Config.DialTimeout, 10)) * time.Second))
 	defer conn.SetDeadline(time.Time{})
@@ -191,10 +201,10 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 	b = bytes.TrimRight(b, "\x00")
 	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(b)), nil)
 	if err != nil {
-		return nil, fmt.Errorf("tunnel: failed to read remote %s via %s response: %w", h.Config.RemoteListen[0], conn.RemoteAddr().String(), err)
+		return nil, fmt.Errorf("tunnel: failed to read remote %s via %s response: %T", h.Config.RemoteListen[0], conn.RemoteAddr().String(), err)
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
-		return nil, fmt.Errorf("tunnel: failed to tunnel remote %s via %s: %s", h.Config.RemoteListen[0], conn.RemoteAddr().String(), b)
+		return nil, fmt.Errorf("tunnel: failed to tunnel remote %s via %s: status %d", h.Config.RemoteListen[0], conn.RemoteAddr().String(), resp.StatusCode)
 	}
 
 	if !h.Config.DisableKeepalive {

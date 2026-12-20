@@ -147,7 +147,7 @@ func (d *HTTPDialer) DialContext(ctx context.Context, network, addr string) (net
 
 	if d.PSK != "" {
 		if d.Websocket {
-			return nil, fmt.Errorf("invalid psk option in websocket http diailer: %+v", d)
+			return nil, fmt.Errorf("httpdialer: invalid psk option in websocket for %s", net.JoinHostPort(d.Host, d.Port))
 		}
 		sha1sum := sha1.Sum(s2b(d.PSK))
 		nonce := binary.LittleEndian.Uint64(sha1sum[:8])
@@ -230,7 +230,7 @@ func (d *HTTPDialer) DialContext(ctx context.Context, network, addr string) (net
 	status := 0
 	_, after, ok := bytes.Cut(b, []byte{' '})
 	if !ok {
-		return nil, fmt.Errorf("httpdialer: failed to connect %s via %s: %s", addr, d.Host, bytes.TrimRight(b, "\x00"))
+		return nil, fmt.Errorf("httpdialer: failed to connect %s via %s: invalid response", addr, d.Host)
 	}
 	for i, c := range after {
 		if i == 3 || c < '0' || c > '9' {
@@ -239,7 +239,7 @@ func (d *HTTPDialer) DialContext(ctx context.Context, network, addr string) (net
 		status = status*10 + int(c-'0')
 	}
 	if status != http.StatusOK && status != http.StatusSwitchingProtocols {
-		return nil, fmt.Errorf("httpdialer: failed to connect %s via %s: %s", addr, d.Host, bytes.TrimRight(b, "\x00"))
+		return nil, fmt.Errorf("httpdialer: failed to connect %s via %s: status %d", addr, d.Host, status)
 	}
 
 	closeConn = nil
