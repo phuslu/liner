@@ -72,6 +72,13 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   Follow the neighbor. Request paths must not re-parse stable config.
 - Runtime wiring belongs in `main.go` unless a more local construction point
   already exists.
+- Give the mesh its own `https` block with `web[].console.enabled`. Wire
+  `NetForwardHandler`, `NetTunnelHandler`, and `HTTPWebConsoleHandler` in
+  `main.go` for that block alone. Other blocks keep their handlers.
+- Keep shared mesh state in `handler_http_net.go`. The device table is the
+  only persistent mesh state written at runtime, and only the management API
+  writes it.
+- Keep all of `liner ctl` in `ctl.go` with a single dispatch line in `main.go`.
 - Defaults live at the point of use, never in a defaults table: zero means
   default, written as `cmp.Or(query, config, literal)`. Durations are integer
   seconds; a negative value usually disables the feature.
@@ -170,8 +177,19 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   clients.
 - HTTPS handlers intentionally reject `psk`; PSK wrapping belongs to plain HTTP
   listeners and compatible dialers.
-- HTTP/3 reverse tunnel auth and `allow_listens` checks stay in
-  `HTTPTunnelHandler`, sharing the trust boundary with HTTP/1.1 and HTTP/2.
+- Outside the mesh, HTTP/3 reverse tunnel auth and `allow_listens` checks stay
+  in `HTTPTunnelHandler`, sharing the trust boundary with HTTP/1.1 and HTTP/2.
+- Authenticate mesh devices against the device snapshot, never through
+  `auth_user.go`, comparing SHA-256 digests in constant time. Devices send
+  `Authorization` for registration and `/console/api/self`, and
+  `Proxy-Authorization` for access.
+- Mesh handlers take the peer IP from `ri.RemoteAddr.Addr()`, never `RealIP`.
+- Return 425 for mesh registration, forwarding, and console writes before the
+  TLS handshake completes. Require same-origin checks for writes carrying
+  `Cookie`, `Origin`, or `Sec-Fetch-Site`.
+- Device tokens, pairing keys, and admin tokens are secrets too
+  (`redactHeader` also reserves `X-Liner-Join-Key`). Use `createPrivateFile`
+  for all credential files, including temporary tables and generated configs.
 - SSH client environment is allow-listed; other variables must never reach the
   session.
 
@@ -183,11 +201,22 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
 - Look up process info at most once per connection (`sync.Once`) and return
   nil when it is unavailable. Do not retry or sleep in the handler; that
   approach was tried and reverted.
+- Keep reads of the mesh service table and device snapshot lock-free. Stop
+  revoked registrations from opening streams before publishing a new snapshot.
+- Management writers take `writeMu` before the registration lock `mu`. Change
+  drain and forced-close counters only under `mu`. Never nest the console
+  rate limiter's `limitMu` with either lock.
 
 ## Protocol Invariants Easy to Break
 
 - HTTP/1.1 and HTTP/2 reverse tunnels use yamux; HTTP/3 uses raw QUIC streams.
   Do not merge those paths.
+- Start the mesh entry process with `GODEBUG=http2xconnect=1` for HTTP/2
+  extended CONNECT registration. Go reads it at init, so setting it in
+  `main` is too late.
+- On nodes, a `remote_listen` host ending in `.liner` selects mesh mode for
+  HTTP-family tunnels. Require verified TLS, validate `X-Tunnel-Listen` and
+  `X-Tunnel-Name`, and use mesh retries. Leave other tunnels unchanged.
 - HTTP/3 `CONNECT-UDP` relies on datagrams; keep client and server
   `EnableDatagrams` in sync.
 - SNI routing must not terminate TLS; keep `ErrTLSServerNameHijacked` intact.
@@ -257,6 +286,11 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
 
 Config key: field in `config.go` -> overlay merge in `NewConfig` -> decide
 `@file` -> wire in `main.go` or `Load` -> update examples.
+
+Mesh device column: update `netDeviceHeader` -> keep existing columns required
+and parse the new column as optional with a default in `parseNetDevices` ->
+compare the field in `netState.publish` -> write it in
+`HTTPWebConsoleHandler.save` and verify the round trip.
 
 Dialer: follow the closest dialer -> options via `url.Query()` -> memory dialer
 check, lazy init, cancellation, resolver, TLS cache, IPv6 flags, underlay, keep
