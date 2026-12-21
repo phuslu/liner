@@ -29,9 +29,16 @@ type ctlOutput struct {
 }
 
 func runCtl(server *httptest.Server, timeout time.Duration, args ...string) ctlOutput {
+	return runCtlWithSubnets(server, timeout, emptyCtlSubnets, args...)
+}
+
+func emptyCtlSubnets() ([]tunMeshSubnet, error) { return nil, nil }
+
+func runCtlWithSubnets(server *httptest.Server, timeout time.Duration, snapshot func() ([]tunMeshSubnet, error), args ...string) ctlOutput {
 	var stdout, stderr bytes.Buffer
 	c := ctlRun{
-		stdout: &stdout, stderr: &stderr, joinTimeout: timeout,
+		localSubnets: snapshot,
+		stdout:       &stdout, stderr: &stderr, joinTimeout: timeout,
 		pollInterval: 10 * time.Millisecond, progressInterval: time.Millisecond,
 	}
 	if server != nil {
@@ -539,7 +546,7 @@ func TestCtlTemplates(t *testing.T) {
 	} {
 		d := ctlDeclaration{roles: []string{tc.role}, ports: tc.ports, transport: "http3"}
 		j := consoleJoinResult{Status: "approved", Groups: groups, ConsoleGrant: &ConsoleGrant{Name: tc.name, Address: "240.1.0.10", Group: "home", Roles: d.roles, Ports: d.ports}}
-		got, e := d.config("net.example.com:443", "<令牌>", j)
+		got, e := d.config("net.example.com:443", "<令牌>", j, emptyCtlSubnets)
 		if e != nil || got != tc.want {
 			t.Fatalf("%s template differs from section 4.2:\n%s", tc.role, got)
 		}

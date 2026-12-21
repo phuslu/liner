@@ -455,6 +455,62 @@ func linuxTunNextHop(name string, ip netip.Addr, run func(...string) (string, er
 	return "", "", fmt.Errorf("ip -4 route show default: no physical default route: %s", msg)
 }
 
+func tunMeshLocalRoutes(ifis []net.Interface) ([]tunMeshSubnet, error) {
+	return linuxTunMeshLocalRoutes(linuxRunIP)
+}
+
+func linuxTunMeshLocalRoutes(run func(...string) (string, error)) ([]tunMeshSubnet, error) {
+	msg, err := run("-4", "route", "show", "table", "all")
+	if err != nil {
+		return nil, fmt.Errorf("ip -4 route show table all: %w", err)
+	}
+	var routes []tunMeshSubnet
+	var p netip.Prefix
+	for line := range strings.Lines(msg) {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if f[0] != "nexthop" {
+			switch f[0] {
+			case "unicast", "local", "broadcast", "anycast", "multicast", "blackhole", "unreachable", "prohibit", "throw", "nat", "xresolve":
+				f = f[1:]
+			}
+			p = netip.Prefix{}
+			if len(f) == 0 || f[0] == "default" {
+				continue
+			}
+			if addr, err := netip.ParseAddr(f[0]); err == nil {
+				p = netip.PrefixFrom(addr, 32)
+			} else {
+				p, _ = netip.ParsePrefix(f[0])
+			}
+			if !p.Addr().Is4() || p.Bits() <= 0 {
+				p = netip.Prefix{}
+				continue
+			}
+			p = p.Masked()
+			routes = append(routes, tunMeshSubnet{prefix: p})
+		}
+		if !p.IsValid() {
+			continue
+		}
+		// ECMP nexthops can follow on separate lines. Keep device-less routes too.
+		for i := 0; i+1 < len(f); i++ {
+			if f[i] != "dev" {
+				continue
+			}
+			if last := &routes[len(routes)-1]; last.name == "" {
+				last.name = f[i+1]
+			} else {
+				routes = append(routes, tunMeshSubnet{prefix: p, name: f[i+1]})
+			}
+			i++
+		}
+	}
+	return routes, nil
+}
+
 func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
 	return linuxTunMeshBypass(name, ip, linuxRunIP)
 }

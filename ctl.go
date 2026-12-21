@@ -62,6 +62,7 @@ var ctlCommands = []ctlCommand{
 }
 
 type ctlRun struct {
+	localSubnets     func() ([]tunMeshSubnet, error)
 	stdin            io.Reader
 	stdout, stderr   io.Writer
 	roots            *x509.CertPool
@@ -129,7 +130,7 @@ func (c *ctlRun) help(topic string) {
 		"group":     "network group name",
 		"address":   "device IPv4 address (or auto with set)",
 		"transport": "http3 (default) or https for the local dialer",
-		"tun":       "add a disabled TUN preview alongside the proxy. New joins infer access, or service,access with --port, --route or --exit. Explicit roles must include access. Refresh preserves the preview request. Use --refresh --tun=false to remove it without changing grants",
+		"tun":       "add a disabled TUN preview alongside the proxy. Check captured subnets against local IPv4 interfaces and routes. New joins infer access, or service,access with --port, --route or --exit. Explicit roles must include access. Refresh preserves the preview request. Use --refresh --tun=false to remove it without changing grants",
 		"refresh":   "read current grants and rewrite the main file. Capability flags submit changes and expansions require approval",
 		"allow":     "separate names or @groups with '|' or ','. Use '*' for all, '' for none",
 		"yes":       "required for deny, revoke, key revoke and set with --port, --route, --exit-node=false or --allow '*'",
@@ -1181,14 +1182,14 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 			decl.exitPort = 0
 		}
 	}
-	data, e := decl.config(endpoint, token, result)
+	data, e := decl.config(endpoint, token, result, c.localSubnets)
 	var conflict *ctlError
-	if !refresh && e != nil && e.Code == "tun_conflict" {
+	if !refresh && e != nil && (e.Code == "tun_conflict" || e.Code == "tun_snapshot") {
 		// Enrollment already consumed the join key. Keep the only copy of
 		// the device token and the declaration so --refresh can recover.
 		conflict = e
 		result.TunRoutes = nil
-		data, e = decl.config(endpoint, token, result)
+		data, e = decl.config(endpoint, token, result, c.localSubnets)
 	}
 	if e != nil {
 		return e
@@ -1455,7 +1456,7 @@ func ctlGrantCapabilities(g *ConsoleGrant) ([]netip.Prefix, bool) {
 	return consoleRoutes(g.Routes)
 }
 
-func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult) (string, *ctlError) {
+func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult, snapshot func() ([]tunMeshSubnet, error)) (string, *ctlError) {
 	routes, ok := ctlGrantCapabilities(j.ConsoleGrant)
 	if j.Status != "approved" || !ok {
 		return "", ctlBadResponse()
@@ -1563,6 +1564,22 @@ func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult) (str
 				return "", &ctlError{2, "tun_conflict",
 					fmt.Sprintf("mesh route %s overlaps TUN subnet %s", p, address.Masked()),
 					"ask the administrator to use a non-overlapping exit alias (real via alias) or change the group LAN"}
+			}
+		}
+		if len(tunRoutes) > 0 {
+			if snapshot == nil {
+				snapshot = tunMeshLocalSubnets
+			}
+			local, err := snapshot()
+			if err != nil {
+				return "", &ctlError{1, "tun_snapshot", "cannot read local IPv4 interfaces or routes", "check access to the local routing table and network interfaces"}
+			}
+			for _, p := range tunRoutes {
+				for _, subnet := range local {
+					if subnet.prefix.Bits() > 0 && p.Overlaps(subnet.prefix) {
+						return "", &ctlError{2, "tun_conflict", fmt.Sprintf("mesh route %s overlaps local subnet %s on %q", p, subnet.prefix, cmp.Or(subnet.name, "unknown interface")), "ask the administrator to use a non-overlapping exit alias (real via alias) or change the group LAN"}
+					}
+				}
 			}
 		}
 		if selected {

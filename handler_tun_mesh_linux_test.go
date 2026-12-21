@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -197,5 +198,38 @@ func TestLinuxTunMeshBypassReject(t *testing.T) {
 		if err == nil || cleanup != nil || calls != tc.calls {
 			t.Fatalf("%+v: cleanup=%v err=%v calls=%d", tc, cleanup != nil, err, calls)
 		}
+	}
+}
+
+func TestLinuxTunMeshLocalRoutes(t *testing.T) {
+	got, err := linuxTunMeshLocalRoutes(func(args ...string) (string, error) {
+		if strings.Join(args, " ") != "-4 route show table all" {
+			t.Fatalf("unexpected ip %v", args)
+		}
+		return `default via 192.0.2.1 dev eth0
+192.0.2.9 dev tun0 table 123
+local 192.0.2.2 dev eth0 table local proto kernel scope host
+blackhole 10.2.0.0/16 table 201
+10.3.0.0/16 table 202 proto static metric 50
+ nexthop via 192.0.2.1 dev eth0 weight 1
+ nexthop via 192.0.2.3 dev eth1 weight 1
+0.0.0.0/0 table 203
+ nexthop via 192.0.2.4 dev eth2 weight 1
+2001:db8::/32 dev eth3`, nil
+	})
+	want := []tunMeshSubnet{
+		{prefix: netip.MustParsePrefix("192.0.2.9/32"), name: "tun0"},
+		{prefix: netip.MustParsePrefix("192.0.2.2/32"), name: "eth0"},
+		{prefix: netip.MustParsePrefix("10.2.0.0/16")},
+		{prefix: netip.MustParsePrefix("10.3.0.0/16"), name: "eth0"},
+		{prefix: netip.MustParsePrefix("10.3.0.0/16"), name: "eth1"},
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("routes = %v, %v, want %v", got, err, want)
+	}
+	failed := errors.New("exit status 1")
+	_, err = linuxTunMeshLocalRoutes(func(...string) (string, error) { return "private output", failed })
+	if !errors.Is(err, failed) || strings.Contains(err.Error(), "private output") {
+		t.Fatalf("route error = %v", err)
 	}
 }

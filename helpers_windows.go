@@ -360,6 +360,28 @@ func windowsNetsh(args ...string) (string, error) {
 	return strings.TrimSpace(string(data)), err
 }
 
+func tunMeshLocalRoutes(ifis []net.Interface) ([]tunMeshSubnet, error) {
+	rows, err := windowsIPv4Routes()
+	if err != nil {
+		return nil, fmt.Errorf("read tun mesh routes: %w", err)
+	}
+	return windowsTunMeshLocalRoutes(ifis, rows), nil
+}
+
+func windowsTunMeshLocalRoutes(ifis []net.Interface, rows []windowsIPv4Route) []tunMeshSubnet {
+	names := make(map[uint32]string, len(ifis))
+	for _, ifi := range ifis {
+		names[uint32(ifi.Index)] = ifi.Name
+	}
+	var routes []tunMeshSubnet
+	for _, r := range rows {
+		if r.prefix.Addr().Is4() && r.prefix.Bits() > 0 {
+			routes = append(routes, tunMeshSubnet{prefix: r.prefix, name: cmp.Or(r.name, names[r.index])})
+		}
+	}
+	return routes
+}
+
 func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
 	return windowsTunMeshBypass(name, ip, windowsIPv4Routes, windowsNetsh)
 }

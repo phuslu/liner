@@ -81,6 +81,10 @@ func (ci *ConnOps) setTcpMaxPacingRate(rate int) error {
 	return errors.ErrUnsupported
 }
 
+func tunMeshLocalRoutes(ifis []net.Interface) ([]tunMeshSubnet, error) {
+	return nil, errors.ErrUnsupported
+}
+
 func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
 	return nil, errors.ErrUnsupported
 }

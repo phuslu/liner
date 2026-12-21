@@ -349,3 +349,31 @@ func TestTunDarwinMeshCapture(t *testing.T) {
 		}
 	}
 }
+
+func TestDarwinTunMeshLocalRoutes(t *testing.T) {
+	ifis := []net.Interface{{Index: 5, Name: "utun53"}, {Index: 3, Name: "en0"}}
+	entry := func(index, flags int, dst, mask string) *route.RouteMessage {
+		return &route.RouteMessage{Index: index, Flags: flags | unix.RTF_UP, Addrs: []route.Addr{
+			unix.RTAX_DST:     &route.Inet4Addr{IP: netip.MustParseAddr(dst).As4()},
+			unix.RTAX_NETMASK: &route.Inet4Addr{IP: netip.MustParseAddr(mask).As4()},
+		}}
+	}
+	const zero = "0.0.0.0"
+	got := darwinTunMeshLocalRoutes(ifis, []route.Message{
+		entry(3, 0, zero, zero),
+		entry(3, unix.RTF_IFSCOPE, zero, zero),
+		entry(5, unix.RTF_IFSCOPE, zero, "128.0.0.0"),
+		entry(3, unix.RTF_HOST|unix.RTF_WASCLONED, "192.0.2.1", zero),
+		entry(3, unix.RTF_HOST|unix.RTF_STATIC, "192.0.2.2", zero),
+		entry(7, 0, "10.1.0.0", "255.255.0.0"),
+		&route.RouteMessage{Addrs: []route.Addr{&route.Inet6Addr{}}},
+	})
+	want := []tunMeshSubnet{
+		{prefix: netip.MustParsePrefix("0.0.0.0/1"), name: "utun53"},
+		{prefix: netip.MustParsePrefix("192.0.2.2/32"), name: "en0"},
+		{prefix: netip.MustParsePrefix("10.1.0.0/16")},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("routes = %v, want %v", got, want)
+	}
+}
