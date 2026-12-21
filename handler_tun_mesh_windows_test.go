@@ -5,7 +5,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -160,5 +162,24 @@ func TestWindowsTunMeshBypassRoute(t *testing.T) {
 				t.Fatalf("cleanup: rows=%v err=%v", rows, err)
 			}
 		})
+	}
+}
+
+func TestWindowsTunMeshLocalRoutes(t *testing.T) {
+	ifis := []net.Interface{{Index: 7, Name: "Ethernet"}}
+	got := windowsTunMeshLocalRoutes(ifis, []windowsIPv4Route{
+		{prefix: netip.MustParsePrefix("0.0.0.0/0"), index: 7},
+		{prefix: netip.MustParsePrefix("10.2.0.0/16"), index: 8, name: "Tun0"},
+		{prefix: netip.MustParsePrefix("192.0.2.2/32"), index: 7},
+		{prefix: netip.MustParsePrefix("10.3.0.0/16"), index: 9},
+		{prefix: netip.MustParsePrefix("2001:db8::/32"), index: 7},
+	})
+	want := []tunMeshSubnet{
+		{prefix: netip.MustParsePrefix("10.2.0.0/16"), name: "Tun0"},
+		{prefix: netip.MustParsePrefix("192.0.2.2/32"), name: "Ethernet"},
+		{prefix: netip.MustParsePrefix("10.3.0.0/16")},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("routes = %v, want %v", got, want)
 	}
 }

@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -190,7 +192,7 @@ func TestCtlTunBadResponse(t *testing.T) {
 	} {
 		j := ctlRouteResult(ConsoleGrant{Roles: d.roles}, a, b)
 		j.Groups[0].LAN, j.TunRoutes = tc.lan, tc.routes
-		if data, e := d.config("net.example.com:443", "test", j); e == nil || data != "" {
+		if data, e := d.config("net.example.com:443", "test", j, emptyCtlSubnets); e == nil || data != "" {
 			t.Errorf("accepted LAN %q and routes %v", tc.lan, tc.routes)
 		}
 	}
@@ -246,7 +248,7 @@ func TestCtlTunConflictScope(t *testing.T) {
 	for _, route := range []string{"198.18.0.0/15", "198.18.0.1/32", "198.16.0.0/14"} {
 		j := ctlRouteResult(ConsoleGrant{Roles: d.roles}, route)
 		j.TunRoutes = []string{route}
-		if data, e := d.config("entry.example:443", "test", j); data != "" || e == nil || e.Code != "tun_conflict" {
+		if data, e := d.config("entry.example:443", "test", j, emptyCtlSubnets); data != "" || e == nil || e.Code != "tun_conflict" {
 			t.Fatal("missed conflict", route)
 		}
 		j.TunRoutes = []string{}
@@ -254,6 +256,72 @@ func TestCtlTunConflictScope(t *testing.T) {
 		cfg, _ := ctlRouteConfig(t, d, j)
 		if len(cfg.Tun) != 1 || !slices.Equal(cfg.Tun[0].Routes, []string{"0.0.0.0/0"}) {
 			t.Fatal("excluded or default route caused conflict")
+		}
+	}
+}
+
+func TestCtlTunLocalConflict(t *testing.T) {
+	const lan = "10.201.0.0/16"
+	const alias = "10.202.1.0/24"
+	const own = "10.203.1.0/24"
+	result := ctlRouteResult(ConsoleGrant{Roles: []string{"access"}}, alias, own)
+	result.Groups[0].LAN = lan
+	result.TunRoutes = []string{alias}
+	var requests atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply := result
+		if requests.Add(1) == 1 {
+			reply = consoleJoinResult{Status: "pending", ID: "abcdefghijklmnopqrstuvwxyz", Code: "ABCDEFGH"}
+		}
+		json.NewEncoder(w).Encode(consoleResult[consoleJoinResult]{reply})
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "mesh.yaml")
+	var calls int
+	var local string
+	snapshot := func() ([]tunMeshSubnet, error) {
+		calls++
+		if local == "" {
+			return nil, errors.New("private snapshot detail")
+		}
+		return []tunMeshSubnet{{netip.MustParsePrefix("0.0.0.0/0"), "default"}, {netip.MustParsePrefix(local), "test0"}}, nil
+	}
+	join := func(flag string) ctlOutput {
+		return runCtlWithSubnets(srv, time.Second, snapshot, "join", srv.URL, path, flag)
+	}
+	join("--tun").check(t, 1, "private snapshot detail")
+	proxy := checkCtlTun(t, path, true)
+	local = own
+	join("--refresh").check(t, 0)
+	refreshed := checkCtlTun(t, path, true, lan, alias)
+	if proxy.Dialer["net"] != refreshed.Dialer["net"] {
+		t.Fatal("changed credentials after snapshot failure")
+	}
+	before := must(os.ReadFile(path))
+	for _, tc := range []struct{ mesh, subnet string }{{lan, "10.201.2.0/24"}, {alias, "10.202.0.0/16"}, {alias, "10.202.1.3/32"}, {alias, alias}} {
+		local = tc.subnet
+		out := join("--refresh")
+		out.check(t, 2)
+		for _, want := range []string{tc.mesh, local, "test0", "via"} {
+			if !strings.Contains(out.err, want) {
+				t.Errorf("missing conflict detail %s", want)
+			}
+		}
+	}
+	local = ""
+	join("--refresh").check(t, 1, "private snapshot detail")
+	if calls != 7 || string(before) != string(must(os.ReadFile(path))) {
+		t.Fatal("expected one snapshot per preview and unchanged configuration")
+	}
+}
+
+func TestCtlTunSkipSnapshot(t *testing.T) {
+	d := ctlDeclaration{roles: []string{"access"}, transport: "https", tun: true}
+	j := ctlRouteResult(ConsoleGrant{Roles: d.roles, Exit: "gateway"}, "10.201.0.0/16")
+	for _, routes := range [][]string{nil, {}} {
+		j.TunRoutes = routes
+		if _, e := d.config("entry.example:443", "test", j, func() ([]tunMeshSubnet, error) { t.Fatal("snapshot without explicit mesh routes"); return nil, nil }); e != nil {
+			t.Fatal(e.Code)
 		}
 	}
 }

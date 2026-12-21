@@ -166,6 +166,51 @@ func (tc *TunConfig) addressPrefix() (netip.Prefix, error) {
 	return netip.ParsePrefix(cmp.Or(strings.TrimSpace(tc.Address), "198.18.0.1/15"))
 }
 
+type tunMeshSubnet struct {
+	prefix netip.Prefix
+	name   string
+}
+
+func tunMeshLocalSubnets() ([]tunMeshSubnet, error) {
+	ifis, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	subnets, err := tunMeshInterfaceSubnets(ifis, (*net.Interface).Addrs)
+	if err != nil {
+		return nil, err
+	}
+	routes, err := tunMeshLocalRoutes(ifis)
+	if err != nil {
+		return nil, err
+	}
+	return append(subnets, routes...), nil
+}
+
+func tunMeshInterfaceSubnets(ifis []net.Interface, addresses func(*net.Interface) ([]net.Addr, error)) ([]tunMeshSubnet, error) {
+	var subnets []tunMeshSubnet
+	for _, ifi := range ifis {
+		addrs, err := addresses(&ifi)
+		if err != nil {
+			return nil, err
+		}
+		for _, addr := range addrs {
+			n, ok := addr.(*net.IPNet)
+			if !ok || n.IP.To4() == nil {
+				continue
+			}
+			p, err := netip.ParsePrefix(n.String())
+			if err != nil {
+				return nil, err
+			}
+			if p.Bits() > 0 {
+				subnets = append(subnets, tunMeshSubnet{p.Masked(), ifi.Name})
+			}
+		}
+	}
+	return subnets, nil
+}
+
 func (h *TunHandler) loadMeshRoutes() error {
 	if strings.TrimSpace(h.Config.Forward.Dialer) != "net" || h.Dialers["net"] == nil {
 		return errors.New("tun mesh requires static forward.dialer net")

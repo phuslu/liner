@@ -335,18 +335,80 @@ func darwinTunRun(command string, args ...string) (string, error) {
 	return msg, err
 }
 
+func darwinIPv4Routes() ([]route.Message, error) {
+	b, err := route.FetchRIB(unix.AF_INET, unix.NET_RT_DUMP, 0)
+	if err != nil {
+		return nil, err
+	}
+	return route.ParseRIB(unix.NET_RT_DUMP, b)
+}
+
+func darwinTunMeshPrefix(m *route.RouteMessage) netip.Prefix {
+	// Ignore ephemeral host clones of a covering route.
+	if len(m.Addrs) == 0 || (m.Flags&unix.RTF_WASCLONED != 0 && m.Flags&unix.RTF_STATIC == 0) {
+		return netip.Prefix{}
+	}
+	dst, ok := m.Addrs[unix.RTAX_DST].(*route.Inet4Addr)
+	if !ok {
+		return netip.Prefix{}
+	}
+	addr := netip.AddrFrom4(dst.IP)
+	if m.Flags&unix.RTF_HOST != 0 {
+		return netip.PrefixFrom(addr, 32)
+	}
+	if len(m.Addrs) <= unix.RTAX_NETMASK {
+		return netip.Prefix{}
+	}
+	if addr.IsUnspecified() && darwinDefaultRoute(m) {
+		return netip.PrefixFrom(addr, 0)
+	}
+	mask, ok := m.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr)
+	if !ok {
+		return netip.Prefix{}
+	}
+	ones, bits := net.IPMask(mask.IP[:]).Size()
+	if bits != 32 {
+		return netip.Prefix{}
+	}
+	p := netip.PrefixFrom(addr, ones)
+	if p != p.Masked() {
+		return netip.Prefix{}
+	}
+	return p
+}
+
+func tunMeshLocalRoutes(ifis []net.Interface) ([]tunMeshSubnet, error) {
+	msgs, err := darwinIPv4Routes()
+	if err != nil {
+		return nil, fmt.Errorf("read tun mesh routes: %w", err)
+	}
+	return darwinTunMeshLocalRoutes(ifis, msgs), nil
+}
+
+func darwinTunMeshLocalRoutes(ifis []net.Interface, msgs []route.Message) []tunMeshSubnet {
+	names := make(map[int]string, len(ifis))
+	for _, ifi := range ifis {
+		names[ifi.Index] = ifi.Name
+	}
+	var routes []tunMeshSubnet
+	for _, msg := range msgs {
+		m, ok := msg.(*route.RouteMessage)
+		if !ok {
+			continue
+		}
+		if p := darwinTunMeshPrefix(m); p.Bits() > 0 {
+			routes = append(routes, tunMeshSubnet{prefix: p, name: names[m.Index]})
+		}
+	}
+	return routes
+}
+
 func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
 	ifis, err := net.Interfaces()
 	if err != nil {
 		return nil, fmt.Errorf("list tun mesh bypass interfaces: %w", err)
 	}
-	return darwinTunMeshBypass(name, ip, ifis, func() ([]route.Message, error) {
-		b, err := route.FetchRIB(unix.AF_INET, unix.NET_RT_DUMP, 0)
-		if err != nil {
-			return nil, err
-		}
-		return route.ParseRIB(unix.NET_RT_DUMP, b)
-	}, darwinTunRun)
+	return darwinTunMeshBypass(name, ip, ifis, darwinIPv4Routes, darwinTunRun)
 }
 
 func darwinTunMeshBypass(name string, ip netip.Addr, ifis []net.Interface, table func() ([]route.Message, error), run func(string, ...string) (string, error)) (func() error, error) {
@@ -355,39 +417,6 @@ func darwinTunMeshBypass(name string, ip netip.Addr, ifis []net.Interface, table
 	}
 	// A destination lookup can hit the tun or an old scoped exit. Select the
 	// longest physical prefix and check conflicts in the same IPv4 snapshot.
-	prefix := func(m *route.RouteMessage) netip.Prefix {
-		// Ignore ephemeral host clones of a covering route.
-		if len(m.Addrs) == 0 || (m.Flags&unix.RTF_WASCLONED != 0 && m.Flags&unix.RTF_STATIC == 0) {
-			return netip.Prefix{}
-		}
-		dst, ok := m.Addrs[unix.RTAX_DST].(*route.Inet4Addr)
-		if !ok {
-			return netip.Prefix{}
-		}
-		addr := netip.AddrFrom4(dst.IP)
-		if m.Flags&unix.RTF_HOST != 0 {
-			return netip.PrefixFrom(addr, 32)
-		}
-		if len(m.Addrs) <= unix.RTAX_NETMASK {
-			return netip.Prefix{}
-		}
-		if addr.IsUnspecified() && darwinDefaultRoute(m) {
-			return netip.PrefixFrom(addr, 0)
-		}
-		mask, ok := m.Addrs[unix.RTAX_NETMASK].(*route.Inet4Addr)
-		if !ok {
-			return netip.Prefix{}
-		}
-		ones, bits := net.IPMask(mask.IP[:]).Size()
-		if bits != 32 {
-			return netip.Prefix{}
-		}
-		p := netip.PrefixFrom(addr, ones)
-		if p != p.Masked() {
-			return netip.Prefix{}
-		}
-		return p
-	}
 	msgs, err := table()
 	if err != nil {
 		return nil, fmt.Errorf("read tun mesh bypass routes: %w", err)
@@ -402,7 +431,7 @@ func darwinTunMeshBypass(name string, ip netip.Addr, ifis []net.Interface, table
 		if !ok {
 			continue
 		}
-		p := prefix(m)
+		p := darwinTunMeshPrefix(m)
 		if p == host {
 			if m.Flags&unix.RTF_IFSCOPE != 0 {
 				scopedHosts = append(scopedHosts, m.Index)
@@ -469,7 +498,7 @@ func darwinTunMeshBypass(name string, ip netip.Addr, ifis []net.Interface, table
 		}
 		for _, msg := range msgs {
 			m, ok := msg.(*route.RouteMessage)
-			if !ok || m.Flags&(unix.RTF_IFSCOPE|unix.RTF_WASCLONED|unix.RTF_REJECT|unix.RTF_BLACKHOLE) != 0 || prefix(m) != host {
+			if !ok || m.Flags&(unix.RTF_IFSCOPE|unix.RTF_WASCLONED|unix.RTF_REJECT|unix.RTF_BLACKHOLE) != 0 || darwinTunMeshPrefix(m) != host {
 				continue
 			}
 			const own = unix.RTF_HOST | unix.RTF_STATIC | unix.RTF_PROTO1 | unix.RTF_PROTO2

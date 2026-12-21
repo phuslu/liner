@@ -51,7 +51,7 @@ func ctlRouteResult(g ConsoleGrant, available ...string) consoleJoinResult {
 
 func ctlRouteConfig(t *testing.T, d ctlDeclaration, j consoleJoinResult) (Config, string) {
 	t.Helper()
-	data, e := d.config("net.example.com:443", "test", j)
+	data, e := d.config("net.example.com:443", "test", j, emptyCtlSubnets)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -237,7 +237,7 @@ func TestCtlRouteConfigLimits(t *testing.T) {
 			case "exit":
 				j.Exit = bad
 			}
-			if data, e := decl.config("net.example.com:443", "test", j); e == nil || data != "" {
+			if data, e := decl.config("net.example.com:443", "test", j, emptyCtlSubnets); e == nil || data != "" {
 				t.Errorf("accepted malformed %s", field)
 			}
 		}

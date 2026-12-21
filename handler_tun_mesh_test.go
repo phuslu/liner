@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/tls"
 	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -172,5 +173,25 @@ func TestTunMeshPrepareDial(t *testing.T) {
 	}
 	if _, _, name, ok := h.prepareDial(&req); !ok || name != "domain" || req.dialHost != "example.org" {
 		t.Errorf("default route bypassed domain rule: dialer=%q host=%q", name, req.dialHost)
+	}
+}
+
+func TestTunMeshInterfaceSubnets(t *testing.T) {
+	ifis := []net.Interface{{Name: "eth0"}, {Name: "vpn0"}}
+	got, err := tunMeshInterfaceSubnets(ifis, func(ifi *net.Interface) ([]net.Addr, error) {
+		if ifi.Name == "vpn0" {
+			return []net.Addr{&net.IPNet{IP: net.ParseIP("10.0.0.9"), Mask: net.CIDRMask(32, 32)}}, nil
+		}
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("192.168.12.5"), Mask: net.CIDRMask(24, 32)},
+			&net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)},
+		}, nil
+	})
+	want := []tunMeshSubnet{{netip.MustParsePrefix("192.168.12.0/24"), "eth0"}, {netip.MustParsePrefix("10.0.0.9/32"), "vpn0"}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatal(got, err)
+	}
+	if _, err := tunMeshInterfaceSubnets(ifis, func(*net.Interface) ([]net.Addr, error) { return nil, os.ErrPermission }); !errors.Is(err, os.ErrPermission) {
+		t.Fatal(err)
 	}
 }
