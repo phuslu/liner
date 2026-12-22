@@ -10,11 +10,11 @@ require (
 	github.com/libp2p/go-yamux/v5 v5.1.0
 	github.com/mileusna/useragent v1.3.5
 	github.com/oschwald/maxminddb-golang/v2 v2.10.0
-	github.com/phuslu/chrometls v0.0.0-20261219153716-d71d8846b367
+	github.com/phuslu/chrometls v0.0.0-20261222144756-8687f452298f
 	github.com/phuslu/fastdns v0.18.0
 	github.com/phuslu/geosite v1.0.20250901
 	github.com/phuslu/gosh v0.0.0-20261201154257-c6cf2b49ae33
-	github.com/phuslu/log v1.0.140
+	github.com/phuslu/log v1.0.140-0.20261214141750-55bfef51f68b
 	github.com/phuslu/lru v1.0.26
 	github.com/phuslu/pamtester v0.0.0-20261111084113-667a9a515123
 	github.com/phuslu/pty v0.0.0-20260904123709-7bfbeb22b99f
