@@ -288,7 +288,8 @@ tproxy:
 #   liner ctl join --refresh https://net.example.org laptop.yaml --tun=false
 # The first command keeps the local proxy and stages a disabled mesh TUN
 # when routes are available. The second removes the preview on refresh.
-# Keep mesh TUN disabled until entry bypass and split DNS are supported.
+# Mesh TUN starts on Linux only, as root with systemd-resolved. Set
+# enabled: true in the generated file to start it. Refresh keeps the setting.
 tun:
   - enabled: true # omitted also enables TUN; false skips device and route setup
     name: utun53

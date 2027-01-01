@@ -472,7 +472,7 @@ func NewConfig(filename string) (*Config, error) {
 	}
 	for i := range config.Tun {
 		// Startup can install the killswitch before TunHandler.Load.
-		if tc := &config.Tun[i]; tc.Mesh && (tc.Enabled == nil || *tc.Enabled) {
+		if tc := &config.Tun[i]; runtime.GOOS != "linux" && tc.Mesh && (tc.Enabled == nil || *tc.Enabled) {
 			return nil, errTunMeshUnsupported
 		}
 		config.Tun[i].Forward.Dialer = read(config.Tun[i].Forward.Dialer)

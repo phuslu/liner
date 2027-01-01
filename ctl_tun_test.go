@@ -174,6 +174,61 @@ func TestCtlTunRefresh(t *testing.T) {
 	}
 }
 
+func TestCtlTunKeepEnabled(t *testing.T) {
+	const lan = "10.201.0.0/16"
+	result := ctlRouteResult(ConsoleGrant{Roles: []string{"access"}})
+	result.Groups[0].LAN = lan
+	result.TunRoutes = []string{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply := result
+		if r.Method == "POST" {
+			reply = consoleJoinResult{Status: "pending", ID: "abcdefghijklmnopqrstuvwxyz", Code: "ABCDEFGH"}
+		}
+		json.NewEncoder(w).Encode(consoleResult[consoleJoinResult]{reply})
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "laptop.yaml")
+	runCtl(srv, 5*time.Second, "join", srv.URL, path, "--tun").check(t, 0)
+	staged := string(must(os.ReadFile(path)))
+	checkCtlTun(t, path, true, lan)
+	for _, line := range []string{"  - enabled: true\n    mesh: true\n", "  - mesh: true\n"} {
+		edited := strings.Replace(staged, "  - enabled: false\n    mesh: true\n", line, 1)
+		if edited == staged {
+			t.Fatal("generated TUN block changed")
+		}
+		writeNetFile(t, path, edited)
+		runCtl(srv, 5*time.Second, "join", "--refresh", srv.URL, path).check(t, 0)
+		if got := string(must(os.ReadFile(path))); got != strings.Replace(staged, "enabled: false", "enabled: true", 1) {
+			t.Fatal("refresh turned off an enabled TUN")
+		}
+	}
+	// Losing the routes drops the block, so say that it must be enabled again.
+	result.Groups[0].LAN = ""
+	out := runCtl(srv, 5*time.Second, "join", "--refresh", srv.URL, path)
+	out.check(t, 0)
+	checkCtlTun(t, path, true)
+	if !strings.Contains(out.err, "enabled TUN was removed") {
+		t.Fatal("missing warning about the removed TUN")
+	}
+	result.Groups[0].LAN = lan
+	runCtl(srv, 5*time.Second, "join", "--refresh", srv.URL, path).check(t, 0)
+	if string(must(os.ReadFile(path))) != staged {
+		t.Fatal("restored TUN is not disabled")
+	}
+	// An enabled block that the declaration does not own is not adopted.
+	writeNetFile(t, path, strings.Replace(strings.Replace(staged, "enabled: false", "enabled: true", 1), " tun=true", "", 1))
+	runCtl(srv, 5*time.Second, "join", "--refresh", srv.URL, path, "--tun").check(t, 0)
+	if string(must(os.ReadFile(path))) != staged {
+		t.Fatal("adopted an undeclared enabled TUN")
+	}
+	// Removing the preview forgets the setting.
+	runCtl(srv, 5*time.Second, "join", "--refresh", srv.URL, path, "--tun=false").check(t, 0)
+	runCtl(srv, 5*time.Second, "join", "--refresh", srv.URL, path, "--tun").check(t, 0)
+	if string(must(os.ReadFile(path))) != staged {
+		t.Fatal("restored preview is not disabled")
+	}
+}
+
 func TestCtlTunBadResponse(t *testing.T) {
 	d := ctlDeclaration{roles: []string{"access"}, transport: "https", tun: true}
 	const a, b = "10.1.0.0/16", "10.2.0.0/16"

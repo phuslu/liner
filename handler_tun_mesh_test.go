@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -27,7 +28,7 @@ func TestTunMeshPreview(t *testing.T) {
 	// A second preflight error keeps this test away from device setup even
 	// if the mesh guard is removed.
 	h.Config.CaptivePortalProbeURL = "invalid"
-	if err := h.Load(t.Context()); !errors.Is(err, errors.ErrUnsupported) {
+	if err := h.Load(t.Context()); err == nil || errors.Is(err, errors.ErrUnsupported) != (runtime.GOOS != "linux") {
 		t.Fatal("expected mesh rejection before normal TUN setup", err)
 	}
 	// A second block from an overlay must fail before startup can install a fence.
@@ -37,8 +38,8 @@ func TestTunMeshPreview(t *testing.T) {
 	}
 	for _, enabled := range []string{"", "    enabled: true\n"} {
 		writeNetFile(t, filepath.Join(overlay, "active.yaml"), "tun:\n  - mesh: true\n"+enabled+"    killswitch: true\n    routes: ['0.0.0.0/0']\n")
-		if _, err := NewConfig(path); !errors.Is(err, errors.ErrUnsupported) {
-			t.Fatal("expected active mesh rejection during config loading", err)
+		if _, err := NewConfig(path); runtime.GOOS == "linux" && err != nil || runtime.GOOS != "linux" && !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatal("unexpected platform check during config loading", err)
 		}
 	}
 }

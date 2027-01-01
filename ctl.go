@@ -130,7 +130,7 @@ func (c *ctlRun) help(topic string) {
 		"group":     "network group name",
 		"address":   "device IPv4 address (or auto with set)",
 		"transport": "http3 (default) or https for the local dialer",
-		"tun":       "add a disabled TUN preview alongside the proxy. Check captured subnets against local IPv4 interfaces and routes. New joins infer access, or service,access with --port, --route or --exit. Explicit roles must include access. Refresh preserves the preview request. Use --refresh --tun=false to remove it without changing grants",
+		"tun":       "add a disabled TUN preview alongside the proxy. Check captured subnets against local IPv4 interfaces and routes. New joins infer access, or service,access with --port, --route or --exit. Explicit roles must include access. Refresh preserves the preview request and its enabled setting. Mesh TUN starts on Linux only. Use --refresh --tun=false to remove it without changing grants",
 		"refresh":   "read current grants and rewrite the main file. Capability flags submit changes and expansions require approval",
 		"allow":     "separate names or @groups with '|' or ','. Use '*' for all, '' for none",
 		"yes":       "required for deny, revoke, key revoke and set with --port, --route, --exit-node=false or --allow '*'",
@@ -949,6 +949,7 @@ type ctlDeclaration struct {
 	exitPort  uint16
 	transport string
 	tun       bool
+	tunOn     bool // the operator enabled the generated mesh TUN
 }
 
 func (c *ctlRun) readJoinKey(path string) (string, *ctlError) {
@@ -1003,6 +1004,7 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 		}
 		var cfg struct {
 			Dialer map[string]string `yaml:"dialer"`
+			Tun    []TunConfig       `yaml:"tun"`
 		}
 		if yaml.Unmarshal(data, &cfg) != nil {
 			return c.usage("invalid main YAML file")
@@ -1043,6 +1045,8 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 			f["tun"] = cmp.Or(f["tun"], v)
 		}
 		decl = ctlDeclaration{transport: cmp.Or(f["transport"], values["transport"], u.Scheme), tun: f["tun"] == "true"}
+		// A rewrite must not silently turn off a TUN the operator enabled.
+		decl.tunOn = values["tun"] == "true" && slices.ContainsFunc(cfg.Tun, func(tc TunConfig) bool { return tc.Mesh && (tc.Enabled == nil || *tc.Enabled) })
 		_, role := f["role"]
 		if decl.tun && role && !slices.Contains(roles, "access") {
 			return c.usage("--tun requires access in --role. Use --tun=false to remove the preview")
@@ -1218,8 +1222,15 @@ func (c *ctlRun) join(endpoint string, roles []string, ports []uint16, routes []
 		case len(result.TunRoutes) == 0 && (result.Exit == "" || result.Exit == "none") &&
 			!slices.ContainsFunc(result.Groups, func(g consoleSubnet) bool { return g.LAN != "" }):
 			fmt.Fprintln(c.stderr, "warning: no routes available for the TUN preview. Retry with --refresh after routes become available")
+		case runtime.GOOS != "linux":
+			fmt.Fprintln(c.stderr, "Mesh TUN starts on Linux only. Keep enabled: false on this system. No system routes or DNS settings were changed")
+		case decl.tunOn:
+			fmt.Fprintln(c.stderr, "TUN stays enabled (enabled: true). No system routes or DNS settings were changed")
 		default:
-			fmt.Fprintln(c.stderr, "TUN preview is disabled (enabled: false). Mesh TUN startup is unsupported. No system routes or DNS settings were changed")
+			fmt.Fprintf(c.stderr, "TUN is staged but disabled (enabled: false). To start it, set enabled: true in %s and run Liner as root on a host with systemd-resolved. No system routes or DNS settings were changed\n", path)
+		}
+		if decl.tunOn && !strings.Contains(data, "\ntun:\n") {
+			fmt.Fprintln(c.stderr, "warning: the enabled TUN was removed. Set enabled: true again once --refresh restores it")
 		}
 	}
 	if refresh {
@@ -1721,13 +1732,13 @@ func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult, snap
 		b.WriteString("            }\n")
 	}
 	if len(tunRoutes) > 0 {
-		b.WriteString(`tun:
-  - enabled: false
+		fmt.Fprintf(&b, `tun:
+  - enabled: %t
     mesh: true
     forward:
       dialer: net
     routes:
-`)
+`, d.tunOn)
 		for _, p := range tunRoutes {
 			fmt.Fprintf(&b, "      - %s\n", p)
 		}

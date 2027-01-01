@@ -862,10 +862,16 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		return err
 	}
 	if h.Config.Mesh {
-		if err := h.loadMeshRoutes(); err != nil {
-			return fmt.Errorf("%w: %w", errTunMeshUnsupported, err)
+		// Routing and split DNS are verified on Linux only.
+		if runtime.GOOS != "linux" {
+			return errTunMeshUnsupported
 		}
-		return errTunMeshUnsupported
+		if err := h.loadMeshRoutes(); err != nil {
+			return err
+		}
+		if h.meshPin == nil {
+			return errors.New("tun mesh requires an entry")
+		}
 	}
 
 	if h.meshPin != nil {

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -67,7 +68,7 @@ func TestTunMeshLoadProtectionAndSnapshot(t *testing.T) {
 		called = true
 		return nil, errors.New("snapshot called")
 	}}
-	if err := h.Load(t.Context()); !errors.Is(err, errors.ErrUnsupported) || called {
+	if err := h.Load(t.Context()); err == nil || errors.Is(err, errors.ErrUnsupported) != (runtime.GOOS != "linux") || called {
 		t.Fatalf("mesh protection err=%v snapshot=%v", err, called)
 	}
 
