@@ -105,6 +105,7 @@ type consoleSetRequest struct {
 	Routes   *[]string `json:"routes,omitempty"`
 	ExitNode *bool     `json:"exit_node,omitempty"`
 	Exit     *string   `json:"exit,omitempty"`
+	Relay    *string   `json:"relay,omitempty"`
 	Allow    *string   `json:"allow,omitempty"`
 }
 
@@ -182,10 +183,12 @@ func (g netGroup) consoleSubnet(name string) consoleSubnet {
 
 type consoleDevice struct {
 	ConsoleGrant
-	Online   bool   `json:"online"`
-	LastAuth string `json:"last_auth,omitempty"`
-	RemoteIP string `json:"remote_ip,omitempty"`
-	Forcing  int    `json:"forcing"`
+	Relay     string `json:"relay"`
+	RelayPort uint16 `json:"relay_port"`
+	Online    bool   `json:"online"`
+	LastAuth  string `json:"last_auth,omitempty"`
+	RemoteIP  string `json:"remote_ip,omitempty"`
+	Forcing   int    `json:"forcing"`
 }
 
 type consoleService struct {
@@ -947,7 +950,8 @@ func (h *HTTPWebConsoleHandler) change(ip netip.Addr, device *netDevice, in cons
 	exit := in.ExitNode || len(in.Routes) != 0
 	if exit {
 		in.ExitPort = cmp.Or(in.ExitPort, device.exitPort, 3128)
-		if device.exitPort != 0 && in.ExitPort != device.exitPort || slices.Contains(device.ports, in.ExitPort) {
+		if device.exitPort != 0 && in.ExitPort != device.exitPort || slices.Contains(device.ports, in.ExitPort) ||
+			in.ExitPort == device.relayPort {
 			return result, 400
 		}
 	} else if in.ExitPort != 0 {
@@ -981,6 +985,9 @@ func (h *HTTPWebConsoleHandler) change(ip netip.Addr, device *netDevice, in cons
 	d.allowTunnel = slices.Contains(in.Roles, "service")
 	d.allowProxy = slices.Contains(in.Roles, "access")
 	d.ports, d.routes, d.exitNode = in.Ports, routes, in.ExitNode
+	if !d.validRelay() {
+		return result, 400
+	}
 	d.aliases, ok = consoleInheritAliases(routes, prev.aliases)
 	_, subset := consolePorts(&in.Ports, prev.ports)
 	if d.allowTunnel && !prev.allowTunnel || d.allowProxy && !prev.allowProxy || d.exitNode && !prev.exitNode ||
@@ -1428,7 +1435,7 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 		d = *prev
 		if action == "set" {
 			if set.Group == nil && set.Address == nil && set.Ports == nil && set.Allow == nil &&
-				set.Routes == nil && set.ExitNode == nil && set.Exit == nil {
+				set.Routes == nil && set.ExitNode == nil && set.Exit == nil && set.Relay == nil {
 				return nil, 400
 			}
 			if set.Group != nil {
@@ -1480,8 +1487,21 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 					}
 				}
 			}
+			if set.Relay != nil {
+				if !validNetRelay(*set.Relay) {
+					return nil, 400
+				}
+				d.relay = nil
+				if *set.Relay != "" {
+					d.relay = strings.Split(*set.Relay, "|")
+					d.relayPort = cmp.Or(d.relayPort, 3129)
+				}
+			}
 			allow = set.Allow
 		}
+	}
+	if !d.validRelay() {
+		return nil, 400
 	}
 	if allow != nil {
 		if !validNetAllow(*allow) {
@@ -1501,6 +1521,9 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 		rows[d.address] = &d
 	}
 	if err := h.save(rows, os.Rename); err != nil {
+		if errors.Is(err, errNetRelayConflict) {
+			return nil, 409
+		}
 		log.Error().Err(err).Str("action", action).Msg("cannot update net device table")
 		return nil, 500
 	}
@@ -1560,8 +1583,13 @@ func (h *HTTPWebConsoleHandler) save(rows map[netip.Addr]*netDevice, rename func
 		if d.exitNode {
 			delete(removed, d.name)
 		}
-		if old := prev.byAddr[prev.byName[d.name]]; old != nil && old.exitPort != 0 && old.exitPort != d.exitPort {
-			return errors.New("cannot change exit_port")
+		if old := prev.byAddr[prev.byName[d.name]]; old != nil {
+			if old.exitPort != 0 && old.exitPort != d.exitPort {
+				return errors.New("cannot change exit_port")
+			}
+			if old.relayPort != 0 && old.relayPort != d.relayPort {
+				return errors.New("cannot change relay_port")
+			}
 		}
 	}
 	var buf bytes.Buffer
@@ -1584,14 +1612,17 @@ func (h *HTTPWebConsoleHandler) save(rows map[netip.Addr]*netDevice, rename func
 		if removed[exit] {
 			exit = ""
 		}
-		var exitPort string
+		var exitPort, relayPort string
 		if d.exitPort != 0 {
 			exitPort = strconv.Itoa(int(d.exitPort))
+		}
+		if d.relayPort != 0 {
+			relayPort = strconv.Itoa(int(d.relayPort))
 		}
 		w.Write([]string{
 			d.name, fmt.Sprintf("0x%x", d.password), d.group, addr.String(),
 			flag(d.allowTunnel), flag(d.allowProxy), strings.Join(ports, "|"), strings.Join(d.allowNames, "|"),
-			strings.Join(routes, "|"), flag(d.exitNode), exit, exitPort,
+			strings.Join(routes, "|"), flag(d.exitNode), exit, exitPort, strings.Join(d.relay, "|"), relayPort,
 		})
 	}
 	w.Flush()
@@ -1736,7 +1767,7 @@ func (h *HTTPWebConsoleHandler) view(action string) any {
 		snap := s.snapshot.Load()
 		for _, a := range s.accounts {
 			for _, r := range a.online {
-				if r.exit {
+				if r.exit || r.relay {
 					continue
 				}
 				out.Items = append(out.Items, consoleService{
@@ -1762,6 +1793,7 @@ func (h *HTTPWebConsoleHandler) view(action string) any {
 			item := accounts[name]
 			d := snap.byAddr[snap.byName[name]]
 			item.ConsoleGrant = d.grant(d.aliases)
+			item.Relay, item.RelayPort = strings.Join(d.relay, "|"), d.relayPort
 			if last := d.recent.Load(); last != nil {
 				item.LastAuth = last.at.UTC().Format(time.RFC3339)
 				item.RemoteIP = last.ip.String()

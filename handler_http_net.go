@@ -133,6 +133,8 @@ type netDevice struct {
 	exitNode    bool
 	exit        string
 	exitPort    uint16
+	relay       []string
+	relayPort   uint16
 	generation  uint64
 	recent      *atomic.Pointer[netAuth]
 }
@@ -155,6 +157,13 @@ func (src *netDevice) allows(dst *netDevice) bool {
 
 func (d *netDevice) hasExit() bool {
 	return d.exitNode || len(d.routes) != 0
+}
+
+func (d *netDevice) validRelay() bool {
+	if d.relayPort != 0 && (d.relayPort == d.exitPort || slices.Contains(d.ports, d.relayPort)) {
+		return false
+	}
+	return len(d.relay) == 0 || d.allowTunnel && len(d.ports) < 32 && (!d.hasExit() || len(d.ports) < 31)
 }
 
 type netAdmin struct {
@@ -446,6 +455,10 @@ func validNetAllow(s string) bool {
 	return true
 }
 
+func validNetRelay(s string) bool {
+	return !strings.Contains(s, "@") && validNetAllow(s)
+}
+
 func normalizeNetName(s string) (string, bool) {
 	raw, port, err := net.SplitHostPort(s)
 	// Reject Unicode before case folding (e.g. Kelvin sign to ASCII k).
@@ -517,7 +530,7 @@ func openNetTable(path string) (*os.File, os.FileInfo, error) {
 
 const (
 	netDeviceRequired = "username,password,group,address,allow_tunnel,allow_proxy,ports,allow_names"
-	netDeviceHeader   = netDeviceRequired + ",routes,exit_node,exit,exit_port"
+	netDeviceHeader   = netDeviceRequired + ",routes,exit_node,exit,exit_port,relay,relay_port"
 	netAdminHeader    = "username,password,allow_console"
 )
 
@@ -641,6 +654,8 @@ func parseNetRouteList(s string, allowAliases bool) ([]netip.Prefix, map[netip.P
 	return routes, aliases, nil
 }
 
+var errNetRelayConflict = errors.New("overlapping relay grants")
+
 func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, error) {
 	reader := csv.NewReader(r)
 	header, err := reader.Read()
@@ -664,6 +679,7 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 		}
 	}
 
+	relayOwners := make(map[string]string)
 	snapshot := &netSnapshot{
 		byName: make(map[string]netip.Addr),
 		byAddr: make(map[netip.Addr]*netDevice),
@@ -790,6 +806,30 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 		if slices.Contains(d.ports, d.exitPort) {
 			return nil, fmt.Errorf("line %d: exit_port conflicts with ports", line)
 		}
+		if i, ok := columns["relay_port"]; ok && row[i] != "" {
+			port, err := strconv.ParseUint(row[i], 10, 16)
+			if err != nil || row[i][0] == '0' {
+				return nil, fmt.Errorf("line %d: invalid relay_port", line)
+			}
+			d.relayPort = uint16(port)
+		}
+		if i, ok := columns["relay"]; ok && row[i] != "" {
+			if !validNetRelay(row[i]) {
+				return nil, fmt.Errorf("line %d: invalid relay", line)
+			}
+			d.relay = strings.Split(row[i], "|")
+			d.relayPort = cmp.Or(d.relayPort, 3129)
+			// The wildcard is itself a unique grant, not a claim on explicit names.
+			for _, item := range d.relay {
+				if owner := relayOwners[item]; owner != "" && owner != name {
+					return nil, fmt.Errorf("line %d: %w", line, errNetRelayConflict)
+				}
+				relayOwners[item] = name
+			}
+		}
+		if !d.validRelay() {
+			return nil, fmt.Errorf("line %d: relay requires a distinct port and an available service slot", line)
+		}
 		snapshot.byName[name] = addr
 		snapshot.byAddr[addr] = d
 	}
@@ -886,6 +926,7 @@ type netState struct {
 	generation            atomic.Uint64
 	services              *xsync.Map[string, *netRegistration]
 	exits                 *xsync.Map[string, *netRegistration]
+	relays                *xsync.Map[string, *netRegistration]
 
 	writeMu    sync.Mutex               // Management writers take this before mu.
 	reuseAfter map[netip.Addr]time.Time // LAN addresses, protected by writeMu
@@ -969,6 +1010,7 @@ func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, err
 		adminFile: ai,
 		services:  xsync.NewMap[string, *netRegistration](),
 		exits:     xsync.NewMap[string, *netRegistration](),
+		relays:    xsync.NewMap[string, *netRegistration](),
 		accounts:  make(map[string]*netAccount),
 		pending:   make(map[string]*netRegistration),
 		quic:      make(map[*quic.Conn]*netRegistration),
@@ -1089,7 +1131,8 @@ func (s *netState) publish(next *netSnapshot, info os.FileInfo) {
 				prev.allowTunnel == d.allowTunnel && prev.allowProxy == d.allowProxy &&
 				slices.Equal(prev.ports, d.ports) && slices.Equal(prev.allowNames, d.allowNames) &&
 				slices.Equal(prev.routes, d.routes) && maps.Equal(prev.aliases, d.aliases) && prev.exitNode == d.exitNode &&
-				prev.exit == d.exit && prev.exitPort == d.exitPort {
+				prev.exit == d.exit && prev.exitPort == d.exitPort &&
+				slices.Equal(prev.relay, d.relay) && prev.relayPort == d.relayPort {
 				next.byAddr[addr] = prev
 				continue
 			}
@@ -1136,14 +1179,16 @@ func (s *netState) publish(next *netSnapshot, info os.FileInfo) {
 }
 
 type netRegistration struct {
-	exit       bool
-	md         *MemoryDialer
-	name       string
-	listen     netip.AddrPort
-	remoteIP   netip.Addr
-	generation atomic.Uint64
-	qconn      *quic.Conn
-	replacing  bool
+	exit         bool
+	relay        bool
+	relaySession string
+	md           *MemoryDialer
+	name         string
+	listen       netip.AddrPort
+	remoteIP     netip.Addr
+	generation   atomic.Uint64
+	qconn        *quic.Conn
+	replacing    bool
 
 	open          func(context.Context) (net.Conn, error)
 	close         func() error
@@ -1165,6 +1210,9 @@ func (r *netRegistration) authorized(d *netDevice) bool {
 	if r.exit {
 		return d.hasExit() && d.exitPort == r.listen.Port()
 	}
+	if r.relay {
+		return len(d.relay) != 0 && d.relayPort == r.listen.Port()
+	}
 	return slices.Contains(d.ports, r.listen.Port())
 }
 
@@ -1177,10 +1225,12 @@ func (s *netState) reserve(d *netDevice, port uint16, ip netip.Addr, qconn *quic
 	if cur == nil || cur.generation != d.generation {
 		return nil, http.StatusUnauthorized
 	}
-	// netTunnelPort checked the wire name. The exit port is reserved for
-	// the lifetime of the device, even after all routes are withdrawn.
+	// netTunnelPort checked the wire name. Both special ports stay reserved
+	// for the lifetime of the device, even after withdrawal.
 	exit := port != 0 && port == cur.exitPort
-	if !cur.allowTunnel || exit && !cur.hasExit() || !exit && !slices.Contains(cur.ports, port) {
+	relay := port != 0 && port == cur.relayPort
+	if !cur.allowTunnel || exit && !cur.hasExit() || relay && len(cur.relay) == 0 ||
+		!exit && !relay && !slices.Contains(cur.ports, port) {
 		return nil, http.StatusForbidden
 	}
 	a := s.accounts[d.name]
@@ -1208,6 +1258,7 @@ func (s *netState) reserve(d *netDevice, port uint16, ip netip.Addr, qconn *quic
 	}
 	r := &netRegistration{
 		exit:      exit,
+		relay:     relay,
 		name:      d.name,
 		listen:    listen,
 		remoteIP:  ip,
@@ -1268,6 +1319,8 @@ func (s *netState) finishHandshake(r *netRegistration, ok bool) bool {
 	a.online[key] = r
 	if r.exit {
 		s.exits.Store(r.name, r)
+	} else if r.relay {
+		s.relays.Store(r.name, r)
 	} else {
 		s.services.Store(key, r)
 	}
@@ -1496,6 +1549,8 @@ func (s *netState) detachLocked(r *netRegistration, drain bool) {
 	delete(a.online, key)
 	if r.exit {
 		s.exits.Delete(r.name)
+	} else if r.relay {
+		s.relays.Delete(r.name)
 	} else {
 		s.services.Delete(key)
 	}
@@ -1643,6 +1698,10 @@ func netTunnelPort(path string, d *netDevice) (uint16, int) {
 		if uint16(n) != d.exitPort || !d.hasExit() {
 			return 0, http.StatusForbidden
 		}
+	} else if host == "relay.liner" {
+		if uint16(n) != d.relayPort || len(d.relay) == 0 {
+			return 0, http.StatusForbidden
+		}
 	} else if host != ".liner" && host != d.name+".liner" || !slices.Contains(d.ports, uint16(n)) {
 		return 0, http.StatusForbidden
 	}
@@ -1670,6 +1729,15 @@ func (h *NetTunnelHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) 
 		rw.WriteHeader(status)
 		return
 	}
+	var relaySession string
+	if port == d.relayPort {
+		values := req.Header.Values("X-Liner-Relay-Session")
+		if len(values) != 1 || len(values[0]) != 32 || strings.Trim(values[0], "0123456789abcdef") != "" {
+			rw.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		relaySession = values[0]
+	}
 	var qconn *quic.Conn
 	if req.ProtoMajor == 3 {
 		if ri.ConnOps == nil || ri.ConnOps.QuicConn == nil {
@@ -1690,6 +1758,9 @@ func (h *NetTunnelHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) 
 	name := d.name + ".liner:" + strconv.Itoa(int(port))
 	if r.exit {
 		name = "exit.liner:" + strconv.Itoa(int(port))
+	} else if r.relay {
+		name = "relay.liner:" + strconv.Itoa(int(port))
+		r.relaySession = relaySession
 	}
 	peerDone, err := h.handshake(rw, req, ri, r, name)
 	if !h.State.finishHandshake(r, err == nil) {
@@ -1710,6 +1781,9 @@ func (h *NetTunnelHandler) handshake(rw http.ResponseWriter, req *http.Request, 
 		raw := req.ProtoMajor == 3 && strings.Contains(req.UserAgent(), " quic-go/v")
 		rw.Header().Set("x-tunnel-listen", r.md.Address)
 		rw.Header().Set("x-tunnel-name", name)
+		if r.relay {
+			rw.Header().Set("X-Liner-Relay-Session", r.relaySession)
+		}
 		if raw && h.Config.Tunnel.IdleTimeout > 0 {
 			rw.Header().Set("x-tunnel-idletimeout", strconv.FormatInt(h.Config.Tunnel.IdleTimeout, 10))
 		}
@@ -1753,6 +1827,9 @@ func (h *NetTunnelHandler) handshake(rw http.ResponseWriter, req *http.Request, 
 			}
 		default:
 			b = b.Str("HTTP/1.1 200 Connection Established\r\n")
+		}
+		if r.relay {
+			b = b.Str("x-liner-relay-session: ").Str(r.relaySession).Str("\r\n")
 		}
 		b = b.Str("x-tunnel-listen: ").Str(r.md.Address).Str("\r\nx-tunnel-name: ").Str(name).Str("\r\n\r\n")
 		if _, err = conn.Write(b); err != nil {

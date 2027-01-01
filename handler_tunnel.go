@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -31,10 +33,11 @@ type TunnelHandler struct {
 	LocalDialer     Dialer
 	Dialers         map[string]string
 
-	tlsDialer chrometls.Dialer
-	netPort   uint16 // zero for legacy tunnels
-	meshPin   *tunMeshPin
-	waitRetry func(context.Context, time.Duration)
+	tlsDialer    chrometls.Dialer
+	netPort      uint16 // zero for legacy tunnels
+	meshPin      *tunMeshPin
+	relaySession string
+	waitRetry    func(context.Context, time.Duration)
 }
 
 func (h *TunnelHandler) Load() error {
@@ -43,6 +46,7 @@ func (h *TunnelHandler) Load() error {
 	}
 
 	h.netPort = 0
+	h.relaySession = ""
 	dialerURL := h.Dialers[h.Config.Dialer]
 	scheme, _, _ := strings.Cut(dialerURL, "://")
 	switch scheme {
@@ -61,7 +65,7 @@ func (h *TunnelHandler) Load() error {
 		return nil
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
-	if err != nil || n == 0 || port[0] == '0' || addr[0] == '[' || name != "" && name != "exit" && !validNetDeviceName(name) {
+	if err != nil || n == 0 || port[0] == '0' || addr[0] == '[' || name != "" && name != "exit" && name != "relay" && !validNetDeviceName(name) {
 		return fmt.Errorf("invalid remote_listen addr: %s", addr)
 	}
 	u, err := url.Parse(dialerURL)
@@ -131,7 +135,13 @@ func (h *TunnelHandler) checkNetResponse(resp *http.Response, username string) e
 	device, ok := strings.CutSuffix(username, ".liner")
 	remote := h.Config.RemoteListen[0]
 	want := device + ".liner:" + strconv.Itoa(int(h.netPort))
-	if strings.HasPrefix(remote, "exit.liner:") {
+	if strings.HasPrefix(remote, "relay.liner:") {
+		if h.relaySession == "" || len(resp.Header.Values("X-Liner-Relay-Session")) != 1 ||
+			resp.Header.Get("X-Liner-Relay-Session") != h.relaySession {
+			return &tunnelStatusError{status: http.StatusBadRequest}
+		}
+		want = remote
+	} else if strings.HasPrefix(remote, "exit.liner:") {
 		want = remote
 	}
 	if !ok || !validNetDeviceName(device) || name != want ||
@@ -164,6 +174,20 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 	loop := func(ctx context.Context) error {
 		dialerURL := h.Dialers[h.Config.Dialer]
 		dialerScheme, _, _ := strings.Cut(dialerURL, "://")
+
+		relay := h.netPort != 0 && strings.HasPrefix(h.Config.RemoteListen[0], "relay.liner:")
+		if relay {
+			var id [16]byte
+			rand.Read(id[:])
+			h.relaySession = hex.EncodeToString(id[:])
+			header, _ := ctx.Value(DialerHTTPHeaderContextKey).(http.Header)
+			header = header.Clone()
+			if header == nil {
+				header = make(http.Header)
+			}
+			header.Set("X-Liner-Relay-Session", h.relaySession)
+			ctx = context.WithValue(ctx, DialerHTTPHeaderContextKey, header)
+		}
 
 		var ln net.Listener
 		var err error
@@ -205,6 +229,11 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 					time.Sleep(10 * time.Millisecond)
 					ln.Close()
 					return
+				}
+				if relay {
+					// A relay must never reach proxy_pass or the shared memory listeners.
+					rconn.Close()
+					continue
 				}
 				go h.handle(ctx, rconn, h.Config.ProxyPass)
 			}

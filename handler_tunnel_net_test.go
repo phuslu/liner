@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -48,7 +49,9 @@ func TestTunnelNetLoad(t *testing.T) {
 		{"http3", "foo.bar.liner:22", "", 0, true},
 		{"https", "Nas.liner:22", "", 0, true},
 		{"https", "-nas.liner:22", "", 0, true},
-		{"https", "relay.liner:22", "", 0, true},
+		{"https", "relay.liner:22", "", 22, false},
+		{"https", "relay.liner:3129", "?insecure=true", 0, true},
+		{"http", "relay.liner:3129", "", 0, true},
 		{"http3", "exit.liner:3128", "", 3128, false},
 		{"https", "exit.liner:3128", "?insecure=true", 0, true},
 		{"https", "[nas.liner]:22", "", 0, true},
@@ -237,6 +240,73 @@ func testTunnelNetH1Headers(t *testing.T) {
 	}
 }
 
+func testTunnelNetH1RequestBytes(t *testing.T, config *tls.Config) {
+	// Read below net/http so ordering, case and whitespace are part of the assertion.
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	dialer := "https://nas.liner:" + netTestToken + "@net.example.com:" + port + "?resolve=127.0.0.1"
+	for _, remote := range []string{"127.0.0.1:3129", ".liner:3129", "nas.liner:3129", "exit.liner:3129", "relay.liner:3129"} {
+		h := TunnelHandler{
+			Config:      TunnelConfig{RemoteListen: []string{remote}, Dialer: "edge"},
+			Dialers:     map[string]string{"edge": dialer},
+			LocalDialer: &net.Dialer{},
+		}
+		if err := h.Load(); err != nil {
+			t.Fatal(err)
+		}
+		// Even a supplied session must not affect non-relay registrations.
+		h.relaySession = testRelaySession
+		ctx := context.WithValue(t.Context(), DialerHTTPHeaderContextKey, http.Header{"X-Liner-Relay-Session": {testRelaySession}})
+		request := make(chan string, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			reader := bufio.NewReader(conn)
+			var raw strings.Builder
+			for {
+				line, err := reader.ReadString('\n')
+				if err != nil {
+					return
+				}
+				raw.WriteString(line)
+				if line == "\r\n" {
+					break
+				}
+			}
+			request <- raw.String()
+			io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+		}()
+		if listener, err := h.h1tunnel(ctx, "edge", dialer); err == nil {
+			listener.Close()
+			t.Fatal("accepted rejected registration")
+		}
+		path := "/.well-known/reverse/tcp/" + strings.Replace(remote, ":", "/", 1) + "/"
+		want := "GET /.well-known/base64/" + base64.StdEncoding.EncodeToString([]byte(path)) + " HTTP/1.1\r\n" +
+			"host: net.example.com\r\n" +
+			"authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("nas.liner:"+netTestToken)) + "\r\n" +
+			"user-agent: " + TunnelUserAgent + "\r\nconnection: Upgrade\r\nupgrade: reverse\r\n"
+		if remote == "relay.liner:3129" {
+			want += "x-liner-relay-session: " + testRelaySession + "\r\n"
+		}
+		select {
+		case got := <-request:
+			if got != want+"\r\n" {
+				t.Errorf("%s: unexpected H1 request bytes", remote)
+			}
+		default:
+			t.Fatalf("%s: no H1 request received", remote)
+		}
+	}
+}
+
 func TestTunnelNetEndToEnd(t *testing.T) {
 	// net/http reads http2xconnect at init. Isolate the test root pool as well.
 	if os.Getenv("LINER_TEST_NET_NODE") != "1" {
@@ -300,6 +370,7 @@ func TestTunnelNetEndToEnd(t *testing.T) {
 	roots.AddCert(cert.Certificate())
 	x509.SetFallbackRoots(roots)
 	t.Run("H1Headers", testTunnelNetH1Headers)
+	t.Run("H1RequestBytes", func(t *testing.T) { testTunnelNetH1RequestBytes(t, cert.TLS) })
 	for _, scheme := range []string{"https", "http2", "http3"} {
 		t.Run(scheme, func(t *testing.T) {
 			s := netTestState(t)
@@ -416,6 +487,86 @@ func TestTunnelNetEndToEnd(t *testing.T) {
 			conn.Close()
 			netTestPublish(t, s, denied)
 			checkWait(time.Second)
+			t.Run("Relay", func(t *testing.T) {
+				testTunnelNetRelay(t, s, scheme, h.Dialers[scheme])
+			})
 		})
+	}
+}
+
+func testTunnelNetRelay(t *testing.T, s *netState, scheme, dialer string) {
+	h := TunnelHandler{
+		Config:      TunnelConfig{RemoteListen: []string{"relay.liner:3129"}, Dialer: scheme},
+		Dialers:     map[string]string{scheme: dialer},
+		LocalDialer: &net.Dialer{},
+	}
+	if err := h.Load(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	wait := make(chan time.Duration)
+	resume := make(chan struct{})
+	h.waitRetry = func(ctx context.Context, d time.Duration) {
+		select {
+		case wait <- d:
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-resume:
+		case <-ctx.Done():
+		}
+	}
+	netTestPublish(t, s, netRelayRows())
+	done := make(chan struct{})
+	go func() { defer close(done); h.Serve(ctx) }()
+	defer func() { cancel(); <-done }()
+	first := netTestWaitRelay(t, s, nil)
+	if len(first.relaySession) != 32 || (first.qconn != nil) != (scheme == "http3") {
+		t.Fatal("wrong relay transport or session")
+	}
+	netTestPublish(t, s, netTestRows())
+	select {
+	case delay := <-wait:
+		if delay != time.Second {
+			t.Fatalf("unexpected retry delay %v", delay)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	netTestPublish(t, s, netRelayRows())
+	close(resume)
+	second := netTestWaitRelay(t, s, first)
+	if second.relaySession == first.relaySession || len(second.relaySession) != 32 {
+		t.Fatal("session id reused")
+	}
+}
+
+func TestTunnelNetRelayResponse(t *testing.T) {
+	const remote = "relay.liner:3129"
+	h := TunnelHandler{Config: TunnelConfig{RemoteListen: []string{remote}}, netPort: 3129, relaySession: testRelaySession}
+	for _, tc := range []struct {
+		name    string
+		session []string
+		valid   bool
+	}{
+		{remote, []string{testRelaySession}, true},
+		{remote, nil, false},
+		{remote, []string{testRelaySession, testRelaySession}, false},
+		{remote, []string{strings.Repeat("a", 32)}, false},
+		{"nas.liner:3129", []string{testRelaySession}, false},
+		{"exit.liner:3129", []string{testRelaySession}, false},
+	} {
+		resp := &http.Response{StatusCode: 200, Header: http.Header{"X-Tunnel-Listen": {"240.1.0.10:3129"}, "X-Tunnel-Name": {tc.name}, "X-Liner-Relay-Session": tc.session}}
+		err := h.checkNetResponse(resp, "nas.liner")
+		if tc.valid {
+			if err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if e, ok := errors.AsType[*tunnelStatusError](err); !ok || e.status != 400 || tunnelRetryDelay(1, e.status, e.retryAfter) != time.Minute {
+			t.Errorf("unexpected response for %+v: %v", tc, err)
+		}
 	}
 }

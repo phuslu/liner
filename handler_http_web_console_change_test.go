@@ -22,7 +22,7 @@ func testChangeConsole(t *testing.T) *HTTPWebConsoleHandler {
 	c.DefaultAllow = new("@own")
 	// Both addresses are occupied. A change must update the existing row.
 	c.Groups["home"] = HTTPConsoleGroup{Subnet: "240.1.0.0/30"}
-	writeNetFile(t, c.DeviceTable, netDeviceHeader+"\n"+
+	writeNetFile(t, c.DeviceTable, testExitHeader+"\n"+
 		"gw,"+consoleDigest(changeGatewayToken)+",home,240.1.0.1,1,0,443,,10.2.0.0/24,1,,8123\n"+
 		"pc,"+consoleDigest(netTestToken)+",home,240.1.0.2,1,1,22|80,gw,10.1.0.0/24,1,gw,8888\n")
 	return testConsole(t, cfg)

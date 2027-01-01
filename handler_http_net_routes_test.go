@@ -10,7 +10,9 @@ import (
 	"testing"
 )
 
-const netRouteRows = netDeviceHeader + "\n" +
+const testExitHeader = netDeviceRequired + ",routes,exit_node,exit,exit_port"
+
+const netRouteRows = testExitHeader + "\n" +
 	"desk," + testNetDigest + ",default,240.128.0.10,0,1,,*,,0,gw,\n" +
 	"gw," + testNetDigest + ",home,240.1.0.11,1,0,22,,192.168.1.0/24|10.0.0.0/25,1,,8123\n" +
 	"other," + testNetDigest + ",home,240.1.0.12,1,1,,*,::ffff:10.0.0.128/121,1,gw,\n" +
@@ -51,7 +53,7 @@ func TestNetRouteValidation(t *testing.T) {
 	s := netTestState(t)
 	check := func(fields string, valid bool) {
 		t.Helper()
-		data := netDeviceHeader + "\ngw," + testNetDigest + ",home,240.1.0.11," + fields + "\n"
+		data := testExitHeader + "\ngw," + testNetDigest + ",home,240.1.0.11," + fields + "\n"
 		_, err := parseNetDevices(strings.NewReader(data), s.groups)
 		if (err == nil) != valid {
 			t.Errorf("fields %q: want valid=%v, got %v", fields, valid, err)

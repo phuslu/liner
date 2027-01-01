@@ -171,6 +171,9 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 		buf = buf.Str("connection: Upgrade\r\n")
 		buf = buf.Str("upgrade: reverse\r\n")
 	}
+	if h.netPort != 0 && targetHost == "relay.liner" {
+		buf = buf.Str("x-liner-relay-session: ").Str(h.relaySession).Str("\r\n")
+	}
 	buf = buf.Str("\r\n")
 
 	if h.netPort != 0 {

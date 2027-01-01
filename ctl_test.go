@@ -105,7 +105,7 @@ func TestCtlHelpAndUsage(t *testing.T) {
 		runCtl(nil, 0, "join", server, filepath.Join(t.TempDir(), "a.yaml"), "--role", "access").check(t, 2)
 		runCtl(nil, 0, "list", "devices", "--server", server).check(t, 2)
 	}
-	for _, args := range [][]string{{"deny", "id"}, {"revoke", "nas"}, {"set", "nas", "--port", ""}, {"set", "nas", "--port=22"}, {"set", "nas", "--allow", "*"}} {
+	for _, args := range [][]string{{"deny", "id"}, {"revoke", "nas"}, {"set", "nas", "--port", ""}, {"set", "nas", "--port=22"}, {"set", "nas", "--allow", "*"}, {"set", "nas", "--relay", "*"}} {
 		o := runCtl(nil, 0, args...)
 		o.check(t, 2)
 		if !strings.Contains(o.err, "liner ctl "+args[0]) || !strings.Contains(o.err, " --yes\n") {
@@ -223,7 +223,7 @@ func TestCtlTableAndTokenFile(t *testing.T) {
 		if consoleBearer(r) != consoleAdminToken || r.URL.Path != "/console/api/devices" {
 			t.Error("unexpected request")
 		}
-		io.WriteString(w, `{"items":[{"name":"nas","group":"home","address":"240.1.0.10","roles":["service","access"],"ports":[22,80],"allow":"@home|@work","online":true,"last_auth":"2026-01-01T00:00:00Z","remote_ip":"192.0.2.1","forcing":1}]}`)
+		io.WriteString(w, `{"items":[{"name":"nas","group":"home","address":"240.1.0.10","roles":["service","access"],"ports":[22,80],"allow":"@home|@work","online":true,"last_auth":"2026-01-01T00:00:00Z","remote_ip":"192.0.2.1","forcing":1,"relay":"db|cache","relay_port":3129}]}`)
 	}))
 	defer srv.Close()
 	path := filepath.Join(t.TempDir(), "admin")
@@ -236,8 +236,8 @@ func TestCtlTableAndTokenFile(t *testing.T) {
 	o.check(t, 0)
 	lines := strings.Split(strings.TrimSuffix(o.out, "\n"), "\n")
 	if o.err != "" || len(lines) != 2 ||
-		strings.Join(strings.Fields(lines[0]), " ") != "NAME GROUP ADDRESS ROLES PORTS ALLOW ONLINE LAST_AUTH REMOTE_IP FORCING ROUTES EXIT_NODE EXIT_PORT EXIT" ||
-		strings.Join(strings.Fields(lines[1]), " ") != "nas home 240.1.0.10 service,access 22,80 @home|@work true 2026-01-01T00:00:00Z 192.0.2.1 1 false 0" {
+		strings.Join(strings.Fields(lines[0]), " ") != "NAME GROUP ADDRESS ROLES PORTS ALLOW ONLINE LAST_AUTH REMOTE_IP FORCING ROUTES EXIT_NODE EXIT_PORT EXIT RELAY RELAY_PORT" ||
+		strings.Join(strings.Fields(lines[1]), " ") != "nas home 240.1.0.10 service,access 22,80 @home|@work true 2026-01-01T00:00:00Z 192.0.2.1 1 false 0 db|cache 3129" {
 		t.Fatal("unexpected device table")
 	}
 }
@@ -257,6 +257,9 @@ func TestCtlPatch(t *testing.T) {
 		args []string
 		want string
 	}{
+		{[]string{"--relay", ""}, `{"name":"nas","relay":""}`},
+		{[]string{"--relay", "db|cache"}, `{"name":"nas","relay":"db|cache"}`},
+		{[]string{"--relay", "*", "--yes"}, `{"name":"nas","relay":"*"}`},
 		{[]string{"--allow", ""}, `{"name":"nas","allow":""}`},
 		{[]string{"--allow", "@home,@work"}, `{"name":"nas","allow":"@home|@work"}`},
 		{[]string{"--allow", "nas|@work"}, `{"name":"nas","allow":"nas|@work"}`},
@@ -276,6 +279,9 @@ func TestCtlPatch(t *testing.T) {
 		t.Errorf("approve = %s", got)
 	}
 	runCtl(srv, 0, "set", "nas", "--allow", "@home,,@work").check(t, 2)
+	for _, v := range []string{"@home", "db,pc", "db||pc", "*|pc", "relay"} {
+		runCtl(srv, 0, "set", "nas", "--relay", v).check(t, 2)
+	}
 	runCtl(nil, 0, "list", "devices").check(t, 1)
 }
 

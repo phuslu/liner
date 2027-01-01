@@ -18,7 +18,7 @@ import (
 )
 
 func netGatewayRows() string {
-	return netDeviceHeader + "\n" +
+	return testExitHeader + "\n" +
 		"nas," + consoleDigest(netTestToken) + ",home,240.1.0.10,1,0,22,,10.0.0.0/24,0,,3128\n" +
 		"box," + consoleDigest(netTestToken) + ",home,240.1.0.11,1,0,80,,,1,,8080\n" +
 		"desk," + consoleDigest(netTestToken) + ",default,240.128.0.10,0,1,,*,,0,box,\n"

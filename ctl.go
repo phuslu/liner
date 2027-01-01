@@ -54,7 +54,7 @@ var ctlCommands = []ctlCommand{
 		"name role group address port route exit exit-port allow ttl out", "key create --name nas --group home --role service --port 22 --ttl 1h --out nas.key", 0},
 	{"key revoke", "Revoke a join key by its public ID.", "<key-id> --yes", "yes", "key revoke k_7m2qx4tb --yes", 1},
 	{"approve", "Approve a pending request after checking its confirmation code.", "<join-id> --name NAME --role ROLE [--group GROUP] [--address IP] [--port P[,P]|''] [--route CIDR[,...]|''] [--exit[=false]] [--allow ITEMS|'*'|'']", "name role group address port route exit allow", "approve jz4kq7mxa2tq3n6vw5c7hb4ye7 --name laptop --role access --allow '@home,@work'\n  liner ctl approve jz4kq7mxa2tq3n6vw5c7hb4ye7 --name gw --role service --route 192.168.1.0/25 --exit=false", 1},
-	{"set", "Update only the supplied device fields.", "<name> [--address IP|auto] [--group GROUP] [--allow ITEMS|'*'|''] [--port P[,P]|''] [--route CIDR[,...]|''] [--exit-node=false] [--exit DEVICE|none] [--yes]", "address group allow port route exit-node exit yes", "set nas --allow '@home,@work'\n  liner ctl set nas --allow '*' --yes\n  liner ctl set gw --route '' --exit-node=false --yes\n  liner ctl set laptop --exit gw", 1},
+	{"set", "Update only the supplied device fields.", "<name> [--address IP|auto] [--group GROUP] [--allow ITEMS|'*'|''] [--port P[,P]|''] [--route CIDR[,...]|''] [--exit-node=false] [--exit DEVICE|none] [--relay NAMES|'*'|''] [--yes]", "address group allow port route exit-node exit relay yes", "set nas --allow '@home,@work'\n  liner ctl set nas --allow '*' --yes\n  liner ctl set gw --route '' --exit-node=false --yes\n  liner ctl set laptop --exit gw", 1},
 	{"deny", "Deny a pending request.", "<join-id> --yes", "yes", "deny jz4kq7mxa2tq3n6vw5c7hb4ye7 --yes", 1},
 	{"revoke", "Revoke a device and its credentials.", "<name> --yes", "yes", "revoke nas --yes", 1},
 	{"admin-token", "Create a private administrator token file and print the admins.csv row.", "<username> --out PATH", "out", "admin-token alice --out ~/.liner-admin-token", 1},
@@ -133,7 +133,8 @@ func (c *ctlRun) help(topic string) {
 		"tun":       "add a disabled TUN preview alongside the proxy. Check captured subnets against local IPv4 interfaces and routes. New joins infer access, or service,access with --port, --route or --exit. Explicit roles must include access. Refresh preserves the preview request and its enabled setting. Mesh TUN starts on Linux only. Use --refresh --tun=false to remove it without changing grants",
 		"refresh":   "read current grants and rewrite the main file. Capability flags submit changes and expansions require approval",
 		"allow":     "separate names or @groups with '|' or ','. Use '*' for all, '' for none",
-		"yes":       "required for deny, revoke, key revoke and set with --port, --route, --exit-node=false or --allow '*'",
+		"relay":     "separate device names with '|'. Use '*' for all unclaimed names, '' to revoke",
+		"yes":       "required for deny, revoke, key revoke and set with --port, --route, --exit-node=false, --allow '*' or --relay '*'",
 		"out":       "new private credential file",
 		"key-file":  "read a single-use join key from PATH or - for standard input. An omitted exit port uses the key binding",
 		"ttl":       "positive Go duration before the join key expires (default 1h)",
@@ -324,7 +325,7 @@ func (c *ctlRun) execute(argv []string) *ctlError {
 	if c.cmd == "key revoke" && !ctlKeyID(c.args[0]) {
 		return c.usage("expected a public join key ID")
 	}
-	needYes := c.cmd == "deny" || c.cmd == "revoke" || c.cmd == "key revoke" || c.cmd == "set" && (port || route || f["exit-node"] != "" || f["allow"] == "*")
+	needYes := c.cmd == "deny" || c.cmd == "revoke" || c.cmd == "key revoke" || c.cmd == "set" && (port || route || f["exit-node"] != "" || f["allow"] == "*" || f["relay"] == "*")
 	if needYes && f["yes"] == "" {
 		var cmd strings.Builder
 		cmd.WriteString("run liner ctl")
@@ -744,6 +745,12 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 		if f["exit-node"] == "false" {
 			patch.ExitNode = new(false)
 		}
+		if v, ok := f["relay"]; ok {
+			if !validNetRelay(v) {
+				return c.usage("expected --relay with device names separated by '|', '*' or ''")
+			}
+			patch.Relay = &v
+		}
 		if patch == (consoleSetRequest{}) {
 			return c.usage("set requires at least one change")
 		}
@@ -827,9 +834,9 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 		c.print(map[string]string{"status": "revoked"}, "revoked\n")
 	case "devices":
 		devices.Items = slices.DeleteFunc(devices.Items, func(d consoleDevice) bool { return group != "" && group != d.Group })
-		table.WriteString("NAME\tGROUP\tADDRESS\tROLES\tPORTS\tALLOW\tONLINE\tLAST_AUTH\tREMOTE_IP\tFORCING\tROUTES\tEXIT_NODE\tEXIT_PORT\tEXIT\n")
+		table.WriteString("NAME\tGROUP\tADDRESS\tROLES\tPORTS\tALLOW\tONLINE\tLAST_AUTH\tREMOTE_IP\tFORCING\tROUTES\tEXIT_NODE\tEXIT_PORT\tEXIT\tRELAY\tRELAY_PORT\n")
 		for _, d := range devices.Items {
-			fmt.Fprintf(&table, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\t%d\t%s\t%t\t%d\t%s\n", d.Name, d.Group, d.Address, strings.Join(d.Roles, ","), ctlPortString(d.Ports), d.Allow, d.Online, d.LastAuth, d.RemoteIP, d.Forcing, strings.Join(d.Routes, ","), d.ExitNode, d.ExitPort, d.Exit)
+			fmt.Fprintf(&table, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\t%d\t%s\t%t\t%d\t%s\t%s\t%d\n", d.Name, d.Group, d.Address, strings.Join(d.Roles, ","), ctlPortString(d.Ports), d.Allow, d.Online, d.LastAuth, d.RemoteIP, d.Forcing, strings.Join(d.Routes, ","), d.ExitNode, d.ExitPort, d.Exit, d.Relay, d.RelayPort)
 		}
 		c.print(devices.Items, table.String())
 	case "services":
