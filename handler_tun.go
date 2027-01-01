@@ -109,6 +109,10 @@ type TunHandler struct {
 	meshSnapshot   func() ([]tunMeshSubnet, error)
 	meshRetryAfter time.Time
 	meshRetryPin   *netip.Addr
+	meshNames      atomic.Pointer[tunMeshNames]
+	meshNamesMu    sync.Mutex
+	namesRetryAt   time.Time
+	namesRetryPin  *netip.Addr
 	bypass         []netip.Prefix
 	egressAddr     netip.Addr
 	egressIP       netip.Addr
@@ -403,6 +407,7 @@ func (h *TunHandler) configureRoutes(address netip.Prefix, routes, bypass []neti
 // its cleanup on failure so the next attempt cannot accumulate host routes.
 func (h *TunHandler) unpinMeshEntry() error {
 	if h.meshPin.ip.Swap(nil) != nil {
+		h.meshNames.Store(nil)
 		h.closeIdleConnections()
 	}
 	if h.meshCleanup != nil {
@@ -647,6 +652,102 @@ func (h *TunHandler) currentMeshSelf(ctx context.Context) (self *tunMeshSelf) {
 	}
 	h.meshSelf.Store(self)
 	return self
+}
+
+type tunMeshNames struct {
+	pin     *netip.Addr
+	expires time.Time
+	items   map[string]netip.Addr
+}
+
+func (h *TunHandler) currentMeshNames(ctx context.Context) (names *tunMeshNames) {
+	var pin *netip.Addr
+	if h.meshPin != nil {
+		pin = h.meshPin.ip.Load()
+	}
+	names = h.meshNames.Load()
+	if names != nil && names.pin == pin && time.Until(names.expires) >= time.Second {
+		return names
+	}
+	h.meshNamesMu.Lock()
+	defer h.meshNamesMu.Unlock()
+	if h.meshPin != nil {
+		pin = h.meshPin.ip.Load()
+	}
+	if names = h.meshNames.Load(); names != nil && names.pin == pin && time.Until(names.expires) >= time.Second {
+		return names
+	}
+	start := time.Now()
+	if ctx.Err() != nil || h.namesRetryPin == pin && start.Before(h.namesRetryAt) {
+		return nil
+	}
+	defer func() {
+		if names == nil && ctx.Err() == nil && (h.meshPin == nil || h.meshPin.ip.Load() == pin) {
+			h.namesRetryPin = pin
+			h.namesRetryAt = time.Now().Add(time.Second)
+			log.Warn().Str("tun_name", h.name).Msg("tun mesh names refresh failed")
+		}
+	}()
+	h.meshNames.Store(nil)
+	if h.meshPin != nil && pin == nil || h.meshClient == nil || h.meshEntry.User == nil {
+		return nil
+	}
+	u := *h.meshEntry
+	user := u.User
+	u.User, u.Path, u.RawQuery, u.ForceQuery = nil, "/console/api/names", "", false
+	// A request left over from the previous network holds the mutex, so keep
+	// it within the usual stub resolver timeout.
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil
+	}
+	token, _ := user.Password()
+	req.SetBasicAuth(user.Username(), token)
+	res, err := h.meshClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil
+	}
+	const limit = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	var reply consoleNames
+	if err != nil || len(body) > limit || json.Unmarshal(body, &reply) != nil || reply.TTL <= 0 || reply.Items == nil {
+		return nil
+	}
+	expires := start.Add(time.Duration(min(reply.TTL, netNameTTL)) * time.Second)
+	items := make(map[string]netip.Addr, len(reply.Items))
+	for _, item := range reply.Items {
+		name, ok := strings.CutSuffix(item.Name, ".liner")
+		if !ok || !validNetDeviceName(name) || !item.Address.Is4() || items[name].IsValid() {
+			return nil
+		}
+		items[name] = item.Address
+	}
+	// Check duplicates even for addresses we cannot safely advertise.
+	for name, addr := range items {
+		if !h.meshTarget(addr) {
+			delete(items, name)
+		}
+	}
+	if skipped := len(reply.Items) - len(items); skipped > 0 {
+		log.Warn().Str("tun_name", h.name).Int("skipped", skipped).Msg("tun mesh names outside routes, refresh configuration")
+	}
+	if ctx.Err() != nil || !time.Now().Before(expires) || h.meshPin != nil && h.meshPin.ip.Load() != pin {
+		return nil
+	}
+	names = &tunMeshNames{pin: pin, expires: expires, items: items}
+	h.meshNames.Store(names)
+	// Unpin does not wait for a refresh. Don't republish a retired generation.
+	if h.meshPin != nil && h.meshPin.ip.Load() != pin {
+		h.meshNames.CompareAndSwap(names, nil)
+		return nil
+	}
+	return names
 }
 
 func (h *TunHandler) meshTarget(addr netip.Addr) bool {
@@ -2015,7 +2116,7 @@ func (h *TunHandler) forwardTCP(r *tcp.ForwarderRequest) {
 		r.Complete(true)
 		return
 	}
-	if req.Port == 53 && h.DnsResolver != nil && h.DnsResolver.Client != nil && !h.meshTarget(addr) {
+	if h.interceptTunDNS(req.Port, addr) {
 		if _, err := ensureLocalConn(); err != nil {
 			return
 		}
@@ -2189,7 +2290,7 @@ func (h *TunHandler) forwardUDP(r *udp.ForwarderRequest) bool {
 		}
 		return false
 	}
-	if req.Port == 53 && h.DnsResolver != nil && h.DnsResolver.Client != nil {
+	if h.interceptTunDNS(req.Port, addr) {
 		var wq waiter.Queue
 		ep, tcpipErr := r.CreateEndpoint(&wq)
 		if tcpipErr != nil {
@@ -2258,10 +2359,10 @@ func (h *TunHandler) serveUDP(req TunRequest, lconn net.Conn) {
 		return processInfo, nil
 	}
 
-	if req.Port == 53 && h.DnsResolver != nil && h.DnsResolver.Client != nil {
-		client := h.DnsResolver.Client
-		h.logForward(req, client.Addr)
-		defer h.logData(context.Background(), req, client.Addr)
+	if h.interceptTunDNS(req.Port, req.ServerAddr.Addr()) {
+		server := h.tunDNSServer()
+		h.logForward(req, server)
+		defer h.logData(context.Background(), req, server)
 
 		buf := tunGetCopyBuffer(tunCopyBufferSize)
 		defer tunPutCopyBuffer(buf)
@@ -2364,10 +2465,21 @@ func (h *TunHandler) serveUDP(req TunRequest, lconn net.Conn) {
 	h.logData(context.Background(), req, dialerName)
 }
 
+func (h *TunHandler) interceptTunDNS(port uint16, addr netip.Addr) bool {
+	return port == 53 && (h.meshEntry != nil || h.DnsResolver != nil && h.DnsResolver.Client != nil) && !h.meshTarget(addr)
+}
+
+func (h *TunHandler) tunDNSServer() string {
+	if h.DnsResolver != nil && h.DnsResolver.Client != nil {
+		return h.DnsResolver.Client.Addr
+	}
+	return "mesh"
+}
+
 func (h *TunHandler) serveTCPDNS(req TunRequest, lconn net.Conn) {
-	client := h.DnsResolver.Client
-	h.logForward(req, client.Addr)
-	defer h.logData(context.Background(), req, client.Addr)
+	server := h.tunDNSServer()
+	h.logForward(req, server)
+	defer h.logData(context.Background(), req, server)
 
 	buf := tunGetCopyBuffer(tunCopyBufferSize)
 	defer tunPutCopyBuffer(buf)
@@ -2407,8 +2519,77 @@ func (h *TunHandler) serveTCPDNS(req TunRequest, lconn net.Conn) {
 	}
 }
 
+// fastdns flattens labels into Domain without checking their boundaries. Match
+// the final wire label, not a dot inside another label, before forwarding.
+func (h *TunHandler) answerMeshDNS(msg *fastdns.Message) (bool, error) {
+	if msg.Header.Flags.QR() != 0 || msg.Header.Flags.Opcode() != fastdns.OpcodeQuery {
+		return false, fastdns.ErrInvalidHeader
+	}
+	name := msg.Question.Name
+	if len(name) > 255 {
+		return false, fastdns.ErrInvalidName
+	}
+	var last []byte
+	labels := 0
+	for len(name) > 1 {
+		n := int(name[0])
+		if n > 63 || n+1 >= len(name) {
+			return false, fastdns.ErrInvalidName
+		}
+		last, name = name[1:n+1], name[n+1:]
+		labels++
+	}
+	if !bytes.EqualFold(last, []byte("liner")) {
+		if h.DnsResolver == nil || h.DnsResolver.Client == nil {
+			tunMeshDNSHeader(msg, fastdns.RcodeRefused, 0)
+			return true, nil
+		}
+		if h.Config.DisableIpv6 && msg.Question.Type == fastdns.TypeAAAA {
+			msg.SetResponseHeader(fastdns.RcodeNoError, 0)
+			return true, nil
+		}
+		return false, nil
+	}
+	if msg.Question.Class != fastdns.ClassINET {
+		tunMeshDNSHeader(msg, fastdns.RcodeRefused, 0)
+		return true, nil
+	}
+	names := h.currentMeshNames(cmp.Or(h.ctx, context.Background()))
+	if names == nil || h.meshPin != nil && names.pin != h.meshPin.ip.Load() {
+		tunMeshDNSHeader(msg, fastdns.RcodeServFail, 0)
+		return true, nil
+	}
+	var addr netip.Addr
+	if labels == 2 {
+		label := msg.Question.Name[1 : 1+msg.Question.Name[0]]
+		key := AppendToLower(msg.Domain[:0], b2s(label))
+		addr = names.items[b2s(key)]
+	}
+	remaining := time.Until(names.expires)
+	switch {
+	case remaining <= 0:
+		tunMeshDNSHeader(msg, fastdns.RcodeServFail, 0)
+	case labels != 1 && !addr.IsValid():
+		tunMeshDNSHeader(msg, fastdns.RcodeNXDomain, 0)
+	case labels == 1 || msg.Question.Type != fastdns.TypeA:
+		// NXDOMAIN for the parent would deny every name below it (RFC 8020).
+		tunMeshDNSHeader(msg, fastdns.RcodeNoError, 0)
+	default:
+		tunMeshDNSHeader(msg, fastdns.RcodeNoError, 1)
+		msg.AppendHOST1(uint32(remaining/time.Second), addr)
+	}
+	return true, nil
+}
+
+func tunMeshDNSHeader(msg *fastdns.Message, code fastdns.Rcode, answers uint16) {
+	// fastdns drops the question for error codes. Keep it for stub resolvers.
+	msg.Header.Flags = msg.Header.Flags&0x0100 | 0x0080 // RD, RA
+	msg.SetResponseHeader(fastdns.RcodeNoError, answers)
+	msg.Raw[3] |= byte(code)
+}
+
 func (h *TunHandler) exchangeTunDNS(req TunRequest, query, response []byte) (int, error) {
-	if h.Config.DisableIpv6 {
+	if h.meshEntry == nil && h.Config.DisableIpv6 {
 		var msg fastdns.Message
 		msg.Raw = query
 		if err := fastdns.ParseMessage(&msg, query, false); err == nil && msg.Question.Type == fastdns.TypeAAAA {
@@ -2417,21 +2598,29 @@ func (h *TunHandler) exchangeTunDNS(req TunRequest, query, response []byte) (int
 		}
 	}
 
-	client := h.DnsResolver.Client
-	ctx := context.Background()
-	cancel := func() {}
-	if h.Config.Forward.DialTimeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(h.Config.Forward.DialTimeout)*time.Second)
-	}
-	defer cancel()
-
 	// query and response may share one buffer, so the query is copied out.
 	msg := fastdns.AcquireMessage()
 	defer fastdns.ReleaseMessage(msg)
 	if err := fastdns.ParseMessage(msg, query, true); err != nil {
-		log.Error().Err(err).Xid("trace_id", req.TraceID).Str("tun_name", h.name).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).NetIPAddrPort("req_hostport", req.ServerAddr).Str("dns_server", client.Addr).Msg("tun dns parse error")
+		log.Error().Err(err).Xid("trace_id", req.TraceID).Str("tun_name", h.name).NetIPAddr("remote_ip", req.RemoteAddr.Addr()).NetIPAddrPort("req_hostport", req.ServerAddr).Str("dns_server", h.tunDNSServer()).Msg("tun dns parse error")
 		return 0, err
 	}
+	if h.meshEntry != nil {
+		answered, err := h.answerMeshDNS(msg)
+		if err != nil {
+			return 0, err
+		}
+		if answered {
+			if len(response) < len(msg.Raw) {
+				return 0, io.ErrShortBuffer
+			}
+			return copy(response, msg.Raw), nil
+		}
+	}
+	client := h.DnsResolver.Client
+	ctx, cancel := h.forwardDialContext(context.Background())
+	defer cancel()
+
 	// The answer is read straight into response, which is larger than the
 	// pooled message buffer; the pooled buffer goes back with the message.
 	resp := fastdns.AcquireMessage()
