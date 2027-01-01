@@ -1316,7 +1316,11 @@ func main() {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	// tunnel handler
+	var tunnelDone []<-chan struct{}
 	for _, tunnel := range config.Tunnel {
 		h := &TunnelHandler{
 			Config:          tunnel,
@@ -1335,11 +1339,26 @@ func main() {
 		if err = h.Load(); err != nil {
 			log.Fatal().Err(err).Msg("tunnel handler load error")
 		}
-		if h.netPort != 0 && strings.HasPrefix(tunnel.RemoteListen[0], "relay.liner:") {
+		if h.netPort == 0 {
+			go h.Serve(context.Background())
+			continue
+		}
+		if strings.HasPrefix(tunnel.RemoteListen[0], "relay.liner:") {
 			h.RelayHandler = &NetRelayHandler{State: network}
 		}
 
-		go h.Serve(context.Background())
+		done := make(chan struct{})
+		tunnelDone = append(tunnelDone, done)
+		go func() {
+			defer close(done)
+			h.Serve(ctx)
+		}()
+	}
+	if len(tunnelDone) != 0 {
+		// Let QUIC write CONNECTION_CLOSE before unloading the TUN routes.
+		atexit["91-wait-net-tunnels"] = func() error {
+			return waitNetTunnels(ctx, tunnelDone)
+		}
 	}
 
 	// dns handler
@@ -1412,8 +1431,6 @@ func main() {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	shutdown := make(chan os.Signal, 1)
 	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(shutdown)
@@ -1570,4 +1587,19 @@ func main() {
 
 	<-ctx.Done()
 	stop()
+}
+
+func waitNetTunnels(ctx context.Context, done []<-chan struct{}) error {
+	if ctx.Err() == nil { // TUN startup errors call exit without canceling.
+		return nil
+	}
+	timeout := time.After(time.Second)
+	for _, ch := range done {
+		select {
+		case <-ch:
+		case <-timeout:
+			return context.DeadlineExceeded
+		}
+	}
+	return nil
 }
