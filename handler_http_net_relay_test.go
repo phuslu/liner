@@ -46,7 +46,9 @@ func TestConsoleRelaySave(t *testing.T) {
 		t.Fatal("conflict changed disk")
 	}
 	consoleAPI(t, h, "set", `{"name":"box","relay":"*"}`, 200)
+	h.State.writeMu.Lock()
 	info := h.State.deviceFile
+	h.State.writeMu.Unlock()
 	consoleAPI(t, h, "set", `{"name":"nas","relay":"*"}`, 409)
 	if !sameConsoleTable(c.DeviceTable, info) {
 		t.Fatal("duplicate wildcard replaced the device table")
@@ -301,7 +303,12 @@ func TestNetRelayLifecycle(t *testing.T) {
 	if s.finishHandshake(pending, true) {
 		t.Fatal("stale handshake published")
 	}
-	if _, ok := s.relays.Load("nas"); ok || next.element == nil {
+	draining := func(r *netRegistration) bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return r.element != nil
+	}
+	if _, ok := s.relays.Load("nas"); ok || !draining(next) {
 		t.Fatal("withdrawn relay not draining")
 	}
 	if _, err := next.Open(t.Context()); !errors.Is(err, net.ErrClosed) {
@@ -334,7 +341,7 @@ func TestNetRelayLifecycle(t *testing.T) {
 		t.Fatal("withdrawal affected service")
 	}
 	consoleAPI(t, h, "set", `{"name":"box","relay":""}`, 200)
-	if s.relays.Size() != 0 || other.element == nil {
+	if s.relays.Size() != 0 || !draining(other) {
 		t.Fatal("custom relay port not detached")
 	}
 	s.wait(other, nil, nil, time.Minute)
@@ -345,10 +352,12 @@ func TestNetRelayLifecycle(t *testing.T) {
 	}
 	other = netTestOnline(t, s, box, 8123)
 	consoleAPI(t, h, "revoke", `{"name":"box"}`, 200)
-	if s.relays.Size() != 0 || other.element == nil {
+	if s.relays.Size() != 0 || !draining(other) {
 		t.Fatal("revocation left relay online")
 	}
 	s.wait(other, nil, nil, time.Minute)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.draining.Len() != 0 || len(s.occupied) != 0 {
 		t.Fatal("leaked drain state")
 	}

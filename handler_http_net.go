@@ -141,15 +141,19 @@ type netDevice struct {
 }
 
 func (src *netDevice) allows(dst *netDevice) bool {
+	return src.allowsName(dst.name, dst.group)
+}
+
+func (src *netDevice) allowsName(name, localGroup string) bool {
 	for _, allow := range src.allowNames {
 		if group, ok := strings.CutPrefix(allow, "@"); ok {
 			if group == "own" {
 				group = src.group
 			}
-			if group == dst.group {
+			if localGroup != "" && group == localGroup {
 				return true
 			}
-		} else if allow == "*" || allow == dst.name {
+		} else if allow == "*" || allow == name {
 			return true
 		}
 	}
@@ -1248,8 +1252,9 @@ type netAdvertisedRoute struct {
 }
 
 type netLearnedRoute struct {
-	nextHop string
-	path    []string // Immutable, one node per hop.
+	nextHop      string
+	path         []string         // Immutable, one node per hop.
+	registration *netRegistration // A replacement can have the same name and generation.
 }
 
 type netRelayConflict struct {
@@ -1263,13 +1268,13 @@ func validNetRelaySession(session string) bool {
 }
 
 type netRelayLimit struct {
-	attempt, conflictWarn time.Time
-	rate, size, routes    int
+	attempt, conflictWarn        time.Time
+	rate, size, routes, conflict int
 }
 
 // Like invalidPoll, emit one count for the whole minute, even if the burst stops.
 func (s *netState) warnRelayLocked(name string, l *netRelayLimit) {
-	if l.rate+l.size+l.routes != 1 {
+	if l.rate+l.size+l.routes+l.conflict != 1 {
 		return
 	}
 	time.AfterFunc(time.Minute, func() {
@@ -1278,10 +1283,10 @@ func (s *netState) warnRelayLocked(name string, l *netRelayLimit) {
 		if s.relayLimits[name] != l {
 			return
 		}
-		log.Warn().Str("next_hop", name).Int("count", l.rate+l.size+l.routes).
-			Int("rate_limited", l.rate).Int("too_large", l.size).Int("too_many_routes", l.routes).
+		log.Warn().Str("next_hop", name).Int("count", l.rate+l.size+l.routes+l.conflict).
+			Int("rate_limited", l.rate).Int("too_large", l.size).Int("too_many_routes", l.routes).Int("conflict", l.conflict).
 			Msg("net advertisement limits in last minute")
-		l.rate, l.size, l.routes = 0, 0, 0
+		l.rate, l.size, l.routes, l.conflict = 0, 0, 0, 0
 	})
 }
 
@@ -1332,17 +1337,19 @@ func (s *netState) advertise(d *netDevice, session string, seq int64, routes []n
 	if status != 0 {
 		return status
 	}
-	limited := now.Sub(l.attempt) < time.Second
-	l.attempt = now
 	r, ok := s.relays.Load(d.name)
 	if !ok || session != r.relaySession || seq <= r.relaySeq {
+		l.conflict++
+		s.warnRelayLocked(d.name, l)
 		return http.StatusConflict
 	}
-	if limited {
+	if now.Sub(l.attempt) < time.Second {
 		l.rate++
 		s.warnRelayLocked(d.name, l)
 		return http.StatusTooManyRequests
 	}
+	// Charge a rebuild attempt, not retries rejected before it.
+	l.attempt = now
 	old := r.relayRoutes
 	r.relayRoutes = routes
 	if !s.rebuildLearnedLocked("advertise") {
@@ -1387,7 +1394,7 @@ func (s *netState) rebuildLearnedLocked(reason string) bool {
 			} else if owner != "" && owner != via {
 				conflicts[netRelayConflict{name, via}] = owner
 			} else {
-				learned[name] = netLearnedRoute{via, route.Path}
+				learned[name] = netLearnedRoute{nextHop: via, path: route.Path, registration: r}
 			}
 		}
 	}
@@ -1423,7 +1430,12 @@ func (s *netState) logRelayConflictsLocked(conflicts map[netRelayConflict]string
 	var pending []netRelayConflict
 	count := 0
 	for key, owner := range conflicts {
-		if s.conflicts[key] == owner || now.Sub(s.relayLimits[key.nextHop].conflictWarn) < time.Minute {
+		if s.conflicts[key] == owner {
+			continue
+		}
+		if now.Sub(s.relayLimits[key.nextHop].conflictWarn) < time.Minute {
+			// Only reported conflicts carry over to the next rebuild.
+			delete(conflicts, key)
 			continue
 		}
 		count++
@@ -1620,7 +1632,9 @@ func (r *netRegistration) Open(ctx context.Context) (net.Conn, error) {
 	}
 	var conn net.Conn
 	var err error
-	if r.exit {
+	_, connect := ctx.(netExitContext)
+	setup := r.exit || r.relay && connect
+	if setup {
 		// yamux observes ctx on the SYN queues, but not while taking
 		// streamLock. A late result still belongs to the opener.
 		type result struct {
@@ -1651,8 +1665,8 @@ func (r *netRegistration) Open(ctx context.Context) (net.Conn, error) {
 		r.release()
 		return nil, err
 	}
-	c := &netHalfStream{netStream{Conn: conn, r: r, handedOff: !r.exit}}
-	if _, raw := conn.(*netQuicStreamConn); r.exit && !raw {
+	c := &netHalfStream{netStream{Conn: conn, r: r, handedOff: !setup}}
+	if _, raw := conn.(*netQuicStreamConn); setup && !raw {
 		if deadline, ok := ctx.Deadline(); ok {
 			if err := conn.SetWriteDeadline(deadline); err != nil {
 				c.abort()
@@ -1674,9 +1688,10 @@ func (r *netRegistration) release() {
 
 type netStream struct {
 	net.Conn
-	r         *netRegistration
-	state     atomic.Uint32
-	handedOff bool
+	r             *netRegistration
+	state         atomic.Uint32
+	handedOff     bool
+	checkedStatus bool
 }
 
 const (
@@ -1692,6 +1707,21 @@ func (c *netStream) Read(b []byte) (int, error) {
 	// HTTPDialer has exhausted its response buffer without a header terminator.
 	if len(b) == 0 {
 		return 0, io.ErrShortBuffer
+	}
+	// HTTPDialer also accepts 101 for upgrades. A relay requires a 200,
+	// even if the status line arrives split across reads.
+	if c.r.relay && !c.checkedStatus {
+		const prefix = "HTTP/1.1 200"
+		n, err := io.ReadAtLeast(c.Conn, b, len(prefix)+1)
+		if err != nil {
+			return 0, err
+		}
+		status, sep := string(b[:len(prefix)]), b[len(prefix)]
+		if (status != prefix && status != "HTTP/1.0 200") || (sep != ' ' && sep != '\r') {
+			return 0, errors.New("net relay CONNECT failed")
+		}
+		c.checkedStatus = true
+		return n, nil
 	}
 	n, err := c.Conn.Read(b)
 	// QUIC can deliver FIN with the CONNECT response. HTTPDialer checks
@@ -1745,19 +1775,28 @@ func (f netExitDialer) DialContext(ctx context.Context, network, address string)
 	return f(ctx, network, address)
 }
 
-type netExitContext struct{ context.Context }
+type netExitContext struct {
+	context.Context
+	relay bool
+}
 
 func (ctx netExitContext) Value(key any) any {
 	// Only the authorized registration may carry this CONNECT.
 	switch key {
-	case DialerMemoryDialersContextKey, DialerHTTPHeaderContextKey:
+	case DialerMemoryDialersContextKey:
+		return nil
+	case DialerHTTPHeaderContextKey:
+		if ctx.relay {
+			return http.Header{"x-liner-hops": {"8"}}
+		}
 		return nil
 	}
 	return ctx.Context.Value(key)
 }
 
+// Exits and relays share the same CONNECT setup budget and stream handoff.
 func (r *netRegistration) dialExit(ctx context.Context, target string) (net.Conn, error) {
-	if !r.exit {
+	if !r.exit && !r.relay {
 		return nil, net.ErrClosed
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1789,7 +1828,7 @@ func (r *netRegistration) dialExit(ctx context.Context, target string) (net.Conn
 		})
 		return conn, nil
 	})
-	conn, err := d.DialContext(netExitContext{ctx}, "tcp", target)
+	conn, err := d.DialContext(netExitContext{ctx, r.relay}, "tcp", target)
 	if stop == nil {
 		return nil, err
 	}
@@ -2167,7 +2206,7 @@ func (s netQuicMemorySession) Open(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 	c := &netQuicStreamConn{stream: stream, conn: s.conn, idle: s.idle}
-	if _, exit := ctx.(netExitContext); exit {
+	if _, setup := ctx.(netExitContext); setup {
 		c.setup = true
 		if err := s.writeOpenFrame(ctx, c); err != nil {
 			abortNetConn(c)
@@ -2274,6 +2313,8 @@ func (h *NetForwardHandler) Load(context.Context) error { return nil }
 
 type netExitTarget struct {
 	device string
+	relay  string
+	hops   int
 	target string
 	route  netip.Prefix
 }
@@ -2288,7 +2329,26 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 		name, port, _ := strings.Cut(normalized, ".liner:")
 		dst = snap.byAddr[snap.byName[name]]
 		if dst == nil {
-			return nil, exit, "unknown name"
+			learned := s.learned.Load()
+			route, ok := (*learned)[name]
+			if !ok {
+				return nil, exit, "unknown name"
+			}
+			if !src.allowsName(name, "") {
+				return nil, exit, "outside allow_names"
+			}
+			exit.relay, exit.hops, exit.target = route.nextHop, len(route.path), normalized
+			// Device grants are published before the learned table is rebuilt.
+			// Never bind a previous owner's route under the new grant.
+			via := snap.byAddr[snap.byName[route.nextHop]]
+			if via == nil || cmp.Or(snap.relayOwners[name], snap.relayOwners["*"]) != route.nextHop {
+				return nil, exit, "offline"
+			}
+			r, _ := s.relays.Load(route.nextHop)
+			if r == nil || r != route.registration || r.generation.Load() != via.generation || s.learned.Load() != learned {
+				return nil, exit, "offline"
+			}
+			return r, exit, ""
 		}
 		b := dst.address.AppendTo(buf[:0])
 		key = string(append(append(b, ':'), port...))
@@ -2391,7 +2451,9 @@ func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 			event := log.Warn().Xid("trace_id", ri.TraceID).NetIPAddrPort("server_addr", ri.ServerAddr).
 				NetIPAddr("remote_ip", ip).Str("username", username).Str("http_host", req.Host).
 				Str("reason", reason)
-			if exit.device != "" && exit.target != req.Host {
+			if exit.relay != "" {
+				event.Str("relay_device", exit.relay).Int("hops", exit.hops).Str("target", exit.target)
+			} else if exit.device != "" && exit.target != req.Host {
 				event.Str("exit_device", exit.device).Str("target", exit.target)
 			}
 			event.Msg("net forward failed")
@@ -2402,7 +2464,9 @@ func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 				NetIPAddr("remote_ip", ip).Str("username", username).
 				Str("http_proto", req.Proto).Str("http_method", req.Method).Str("http_host", req.Host).
 				Int64("receive_bytes", receive).Int64("transmit_bytes", transmit).Str("reason", reason)
-			if exit.device != "" {
+			if exit.relay != "" {
+				event.Str("relay_device", exit.relay).Int("hops", exit.hops).Str("target", exit.target)
+			} else if exit.device != "" {
 				event.Str("exit_device", exit.device).Str("target", exit.target)
 				if exit.route.IsValid() {
 					event.Str("route", exit.route.String())
@@ -2440,12 +2504,16 @@ func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 	}
 	r, exit, reason := h.State.target(snap, src, req.Host)
 	if r == nil {
+		if exit.relay != "" {
+			rw.WriteHeader(http.StatusBadGateway)
+			return
+		}
 		rw.WriteHeader(http.StatusNotFound)
 		return
 	}
 	var conn net.Conn
 	var err error
-	if r.exit {
+	if r.exit || r.relay {
 		conn, err = r.dialExit(req.Context(), exit.target)
 	} else {
 		conn, err = r.md.DialContext(req.Context(), "tcp", r.md.Address)

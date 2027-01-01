@@ -27,7 +27,9 @@ func testOnlineRelay(t *testing.T, s *netState, name, session string) *netRegist
 	snap := s.snapshot.Load()
 	d := snap.byAddr[snap.byName[name]]
 	r := netTestOnline(t, s, d, d.relayPort)
+	s.mu.Lock()
 	r.relaySession = session
+	s.mu.Unlock()
 	return r
 }
 
@@ -244,6 +246,8 @@ func TestNetAdvertiseLifetime(t *testing.T) {
 		s.wait(next, done, nil, time.Minute)
 		check("")
 		send(2, session, 409)
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		if r.relayTimer != nil || next.relayTimer != nil || next.relayRoutes != nil {
 			t.Fatal("detached registration retained advertisement")
 		}
@@ -293,7 +297,10 @@ func TestNetAdvertiseLimit(t *testing.T) {
 		time.Sleep(time.Second)
 		body := advertiseBody(2, strings.Replace(testDBRoute, "db", "extra", 1))
 		consoleCheck(t, h, advertiseRequest("box", body), 429)
-		if s.learned.Load() != before || r.relaySeq != 1 || len(r.relayRoutes) != 1 || r.relayRoutes[0].Name != "db" || !strings.Contains(logs.String(), "net learned name limit exceeded") {
+		s.mu.Lock()
+		unchanged := r.relaySeq == 1 && len(r.relayRoutes) == 1 && r.relayRoutes[0].Name == "db"
+		s.mu.Unlock()
+		if s.learned.Load() != before || !unchanged || !strings.Contains(logs.String(), "net learned name limit exceeded") {
 			t.Fatal("global limit changed state or missed warning")
 		}
 		consoleCheck(t, h, advertiseRequest("gate0", advertiseBody(2)), 204)
@@ -431,13 +438,18 @@ func TestNetAdvertiseOverflowRefresh(t *testing.T) {
 		}
 		time.Sleep(time.Second)
 		send(4, 204, a, z)
-		if r.relaySeq != 4 || len(r.relayRoutes) != 2 {
+		stillAtFour := func() bool {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return r.relaySeq == 4 && len(r.relayRoutes) == 2
+		}
+		if !stillAtFour() {
 			t.Fatal("partial withdrawal not accepted")
 		}
 		time.Sleep(70 * time.Second)
 		before := s.learned.Load()
 		send(5, 429, a, z, zz)
-		if before != s.learned.Load() || r.relaySeq != 4 || len(r.relayRoutes) != 2 {
+		if before != s.learned.Load() || !stillAtFour() {
 			t.Fatal("rejected growth changed snapshot")
 		}
 		time.Sleep(19 * time.Second)
@@ -465,17 +477,27 @@ func TestNetAdvertiseAttemptWindow(t *testing.T) {
 		send(1, 429)
 		time.Sleep(time.Second)
 		send(1, 204)
-		time.Sleep(750 * time.Millisecond)
-		send(2, 429)
-		time.Sleep(750 * time.Millisecond)
-		send(2, 429)
-		time.Sleep(time.Second)
+		before := h.State.learned.Load()
+		for range 3 {
+			time.Sleep(250 * time.Millisecond)
+			send(2, 429)
+		}
+		if h.State.learned.Load() != before {
+			t.Fatal("limited retries rebuilt the table")
+		}
+		time.Sleep(250 * time.Millisecond)
 		send(2, 204)
-		time.Sleep(89 * time.Second)
+		before = h.State.learned.Load()
+		time.Sleep(time.Second)
 		send(2, 409)
-		time.Sleep(500 * time.Millisecond)
-		send(3, 429)
-		time.Sleep(500 * time.Millisecond)
+		consoleCheck(t, h, advertiseRequest("nas", strings.Replace(advertiseBody(3), testRelaySession, strings.Repeat("c", 32), 1)), 409)
+		if h.State.learned.Load() != before {
+			t.Fatal("stale retries rebuilt the table")
+		}
+		send(3, 204)
+		time.Sleep(89 * time.Second)
+		send(3, 409)
+		time.Sleep(time.Second)
 		synctest.Wait()
 		if len(*h.State.learned.Load()) != 0 {
 			t.Fatal("attempt changed expiry")
@@ -537,6 +559,7 @@ func TestNetAdvertiseWarningWindow(t *testing.T) {
 		defer func() { log.DefaultLogger = prev }()
 		consoleCheck(t, h, advertiseRequest("nas", advertiseBody(1)), 204)
 		for range 3 {
+			consoleCheck(t, h, advertiseRequest("nas", advertiseBody(1)), 409)
 			consoleCheck(t, h, advertiseRequest("nas", advertiseBody(2)), 429)
 			consoleCheck(t, h, advertiseRequest("nas", strings.Repeat(" ", 65537)), 413)
 			consoleCheck(t, h, advertiseRequest("nas", advertiseBody(2, strings.Repeat("{},", 1024)+"{}")), 413)
@@ -545,7 +568,7 @@ func TestNetAdvertiseWarningWindow(t *testing.T) {
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		text := logs.String()
-		if strings.Count(text, `"level":"warn"`) != 2 || !strings.Contains(text, `"count":9`) || !strings.Contains(text, `"count":1`) ||
+		if strings.Count(text, `"level":"warn"`) != 2 || !strings.Contains(text, `"count":12`) || !strings.Contains(text, `"count":1,`) || !strings.Contains(text, `"conflict":3`) ||
 			!strings.Contains(text, `"rate_limited":3`) || !strings.Contains(text, `"too_large":3`) || !strings.Contains(text, `"too_many_routes":3`) {
 			t.Fatalf("expected one warning per device with counts, got %d", strings.Count(text, `"level":"warn"`))
 		}
@@ -594,6 +617,84 @@ func TestNetAdvertiseLogThreshold(t *testing.T) {
 		send(8, routes)
 		if strings.Contains(logs.String(), `"level":"warn"`) {
 			t.Error("alternating conflict spam")
+		}
+	})
+}
+
+func TestNetAdvertiseDeferredConflict(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := testAdvertiseConsole(t)
+		testOnlineRelay(t, h.State, "box", testRelaySession)
+		var logs bytes.Buffer
+		prev := log.DefaultLogger
+		log.DefaultLogger = log.Logger{Level: log.WarnLevel, Writer: log.IOWriter{Writer: &logs}}
+		defer func() { log.DefaultLogger = prev }()
+		cache := strings.Replace(testDBRoute, "db", "cache", 1)
+		send := func(seq int, routes ...string) {
+			t.Helper()
+			logs.Reset()
+			consoleCheck(t, h, advertiseRequest("box", advertiseBody(seq, routes...)), 204)
+		}
+		send(1, testDBRoute)
+		if !strings.Contains(logs.String(), `"name":"db"`) {
+			t.Fatal("missing initial conflict")
+		}
+		time.Sleep(time.Second)
+		send(2, testDBRoute, cache)
+		if logs.Len() != 0 {
+			t.Fatal("reported a new conflict during cooldown")
+		}
+		time.Sleep(59 * time.Second)
+		send(3, testDBRoute, cache)
+		if strings.Count(logs.String(), "net relay name conflict") != 1 || !strings.Contains(logs.String(), `"name":"cache"`) {
+			t.Fatal("expected only the previously suppressed conflict")
+		}
+		time.Sleep(time.Minute)
+		send(4, testDBRoute, cache)
+		if logs.Len() != 0 {
+			t.Fatal("repeated a reported conflict")
+		}
+	})
+}
+
+func TestNetAdvertiseConflictSummaryCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := testAdvertiseConsole(t)
+		s := h.State
+		var rows strings.Builder
+		rows.WriteString(netRelayRows())
+		var routes []string
+		for i := range 33 {
+			name := fmt.Sprintf("pc%d", i)
+			fmt.Fprintf(&rows, "%s,%s,home,240.1.0.%d,0,1,,,,0,,,,\n", name, testNetDigest, 20+i)
+			routes = append(routes, strings.Replace(testDBRoute, "db", name, 1))
+		}
+		// The explicit relay gets two local conflicts. The wildcard relay
+		// independently crosses the summary threshold during its cooldown.
+		for i, name := range []string{"db", "cache"} {
+			fmt.Fprintf(&rows, "%s,%s,home,240.1.0.%d,0,1,,,,0,,,,\n", name, testNetDigest, 60+i)
+		}
+		netTestPublish(t, s, rows.String())
+		testOnlineRelay(t, s, "nas", testRelaySession)
+		testOnlineRelay(t, s, "box", testRelaySession)
+		var logs bytes.Buffer
+		prev := log.DefaultLogger
+		log.DefaultLogger = log.Logger{Level: log.WarnLevel, Writer: log.IOWriter{Writer: &logs}}
+		defer func() { log.DefaultLogger = prev }()
+		cache := strings.Replace(testDBRoute, "db", "cache", 1)
+		consoleCheck(t, h, advertiseRequest("nas", advertiseBody(1, testDBRoute)), 204)
+		time.Sleep(30 * time.Second)
+		logs.Reset()
+		consoleCheck(t, h, advertiseRequest("nas", advertiseBody(2, testDBRoute, cache)), 204)
+		consoleCheck(t, h, advertiseRequest("box", advertiseBody(1, routes...)), 204)
+		if strings.Count(logs.String(), `"level":"warn"`) != 1 || !strings.Contains(logs.String(), `"count":33`) {
+			t.Fatal("summary included muted conflicts")
+		}
+		time.Sleep(30 * time.Second)
+		logs.Reset()
+		consoleCheck(t, h, advertiseRequest("box", advertiseBody(2, routes...)), 204)
+		if strings.Count(logs.String(), `"level":"warn"`) != 1 || !strings.Contains(logs.String(), `"name":"cache"`) {
+			t.Fatal("summary delayed the other relay's warning")
 		}
 	})
 }
