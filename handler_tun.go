@@ -100,6 +100,7 @@ type TunHandler struct {
 	meshDefault    bool
 	meshPending    bool // base routes ready, entry still unavailable
 	meshCleanup    func() error
+	meshDNSCleanup func() error
 	meshHosts      map[netip.Addr]func() error
 	meshClient     *http.Client
 	meshEntry      *url.URL
@@ -280,6 +281,10 @@ func (h *TunHandler) loadMeshRoutes() error {
 	if err != nil || !address.Addr().Is4() {
 		return errors.New("tun mesh requires an IPv4 tun address")
 	}
+	// The last address is the subnet broadcast, not a usable DNS peer.
+	if dns := address.Addr().Next(); !address.Contains(dns) || !address.Contains(dns.Next()) {
+		return fmt.Errorf("tun mesh address %s has no following DNS host address", address)
+	}
 
 	// Read the original routes before default routes are split into /1s.
 	var routes []netip.Prefix
@@ -390,12 +395,21 @@ func (h *TunHandler) rollbackMeshHosts(keep map[netip.Addr]func() error) error {
 	return err
 }
 
+// The DNS peer needs capture without a scoped escape, but is not a mesh
+// destination: meshTarget would drop UDP before the DNS responder sees it.
+func (h *TunHandler) withMeshDNSRoute(routes []netip.Prefix) []netip.Prefix {
+	if h.meshPin == nil {
+		return routes
+	}
+	return append(slices.Clip(routes), netip.PrefixFrom(h.address.Addr().Next(), 32))
+}
+
 func (h *TunHandler) configureRoutes(address netip.Prefix, routes, bypass []netip.Prefix) (func(), error) {
 	before := maps.Clone(h.meshHosts)
 	rest, err := h.meshHostBypasses(bypass, tunMeshBypass)
 	if err == nil {
 		var cleanup func()
-		cleanup, err = ConfigureTunInterface(h.name, address, routes, cmp.Or(h.Config.RouteMetric, 32767), rest, h.meshRoutes...)
+		cleanup, err = ConfigureTunInterface(h.name, address, routes, cmp.Or(h.Config.RouteMetric, 32767), rest, h.withMeshDNSRoute(h.meshRoutes)...)
 		if err == nil {
 			return cleanup, nil
 		}
@@ -1053,6 +1067,7 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		}
 		addRoutePrefix(prefix)
 	}
+	routePrefixes = h.withMeshDNSRoute(routePrefixes)
 	if runtime.GOOS == "windows" && len(h.Config.Routes) == 0 {
 		// Windows still needs a destination route for sockets bound only to the
 		// TUN source address. Keep it as a high-metric /0 so normal routing wins.
@@ -1527,7 +1542,44 @@ func (h *TunHandler) Load(ctx context.Context) error {
 			log.Warn().Err(err).Str("tun_name", h.name).Msg("tun mesh entry unavailable, waiting for egress watch")
 		}
 	}
+	// From here Unload owns the device, stack, fence and routes, including
+	// rollback if publishing the system resolver fails.
 	loaded = true
+	if err := h.installMeshDNS(ctx, tunMeshDNS); err != nil {
+		s.Wait()
+		return err
+	}
+	return nil
+}
+
+func (h *TunHandler) installMeshDNS(ctx context.Context, install func(string, netip.Addr) (func() error, error)) error {
+	if h.meshPin == nil {
+		return nil
+	}
+	dns := h.address.Addr().Next()
+	err := ctx.Err()
+	if err == nil {
+		h.meshDNSCleanup, err = install(h.name, dns)
+		if err == nil {
+			err = ctx.Err()
+		}
+	}
+	if err != nil {
+		log.Error().Err(err).Str("tun_name", h.name).NetIPAddr("dns_server", dns).Msg("install tun mesh dns failed")
+		return errors.Join(fmt.Errorf("install tun mesh dns: %w", err), h.Unload())
+	}
+	log.Info().Str("tun_name", h.name).NetIPAddr("dns_server", dns).Msg("tun mesh dns installed")
+	return nil
+}
+
+func (h *TunHandler) clearMeshDNS() error {
+	if h.meshDNSCleanup != nil {
+		if err := h.meshDNSCleanup(); err != nil {
+			log.Warn().Err(err).Str("tun_name", h.name).NetIPAddr("dns_server", h.address.Addr().Next()).Msg("remove tun mesh dns failed")
+			return fmt.Errorf("remove tun mesh dns: %w", err)
+		}
+		h.meshDNSCleanup = nil
+	}
 	return nil
 }
 
@@ -1545,7 +1597,7 @@ func (h *TunHandler) Unload() error {
 			}
 		}
 		h.mu.Lock()
-		err = h.clearMeshBypasses()
+		err = errors.Join(h.clearMeshDNS(), h.clearMeshBypasses())
 		if h.cleanup != nil {
 			h.cleanup()
 		}
@@ -1562,7 +1614,7 @@ func (h *TunHandler) Unload() error {
 	})
 	if !first && h.meshPin != nil {
 		h.mu.Lock()
-		err = h.clearMeshBypasses()
+		err = errors.Join(h.clearMeshDNS(), h.clearMeshBypasses())
 		h.mu.Unlock()
 	}
 	return err

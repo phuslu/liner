@@ -403,6 +403,77 @@ func darwinTunMeshLocalRoutes(ifis []net.Interface, msgs []route.Message) []tunM
 	return routes
 }
 
+func tunMeshDNS(_ string, ip netip.Addr) (func() error, error) {
+	return darwinTunMeshDNS(ip, func(script string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "/usr/sbin/scutil")
+		cmd.Stdin = strings.NewReader(script)
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return strings.TrimSpace(string(out)), err
+	})
+}
+
+func darwinTunMeshDNS(ip netip.Addr, run func(string) (string, error)) (func() error, error) {
+	const key = "State:/Network/Service/LinerMesh/DNS"
+	const show = "show " + key + "\n"
+	// scutil can report an error with a zero exit status. Read the key in
+	// a separate invocation, including after removal of an already absent key.
+	cleanup := func() error {
+		if _, err := run("remove " + key + "\n"); err != nil {
+			return fmt.Errorf("scutil remove: %w", err)
+		}
+		out, err := run(show)
+		if err != nil {
+			return fmt.Errorf("scutil verify removal: %w", err)
+		}
+		if strings.TrimSpace(out) != "No such key" {
+			return errors.New("scutil did not confirm removal of " + key)
+		}
+		return nil
+	}
+	script := "d.init\nd.add ServerAddresses * " + ip.String() + "\n" +
+		"d.add SupplementalMatchDomains * liner\nd.add SearchDomains * liner\nset " + key + "\n"
+	out, err := run(script)
+	if err != nil {
+		err = fmt.Errorf("scutil set: %w", err)
+	} else if strings.TrimSpace(out) != "" {
+		err = fmt.Errorf("scutil set: %s", out)
+	} else if out, err = run(show); err != nil {
+		err = fmt.Errorf("scutil verify: %w", err)
+	} else if !darwinTunMeshDNSMatches(out, ip) {
+		err = errors.New("scutil returned unexpected DNS settings for " + key)
+	}
+	if err != nil {
+		if rollback := cleanup(); rollback != nil {
+			return cleanup, errors.Join(err, rollback)
+		}
+		return nil, err
+	}
+	return cleanup, nil
+}
+
+func darwinTunMeshDNSMatches(out string, ip netip.Addr) bool {
+	// Match the complete dictionary in any key order. Each array must have
+	// exactly one element, so a stale second resolver cannot go unnoticed.
+	fields := strings.Fields(out)
+	want := map[string]string{"ServerAddresses": ip.String(), "SupplementalMatchDomains": "liner", "SearchDomains": "liner"}
+	if len(fields) != 3+8*len(want) || fields[0] != "<dictionary>" || fields[1] != "{" || fields[len(fields)-1] != "}" {
+		return false
+	}
+	for i := 2; i < len(fields)-1; i += 8 {
+		key := fields[i]
+		if !slices.Equal(fields[i+1:i+8], []string{":", "<array>", "{", "0", ":", want[key], "}"}) {
+			return false
+		}
+		delete(want, key)
+	}
+	return len(want) == 0
+}
+
 func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
 	ifis, err := net.Interfaces()
 	if err != nil {

@@ -183,3 +183,96 @@ func TestWindowsTunMeshLocalRoutes(t *testing.T) {
 		t.Fatalf("routes = %v, want %v", got, want)
 	}
 }
+
+func TestWindowsTunMeshDNS(t *testing.T) {
+	ifi := net.Interface{Index: 12, Name: "tun'; throw 'oops"}
+	ip := netip.MustParseAddr("198.18.0.2")
+	const rules = "Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'LinerMeshDNS' }"
+	const remove = rules + " | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }; if (" + rules + ") { throw 'Liner NRPT rule still present' }"
+	const add = "Add-DnsClientNrptRule -Namespace '.liner' -NameServers '198.18.0.2' -Comment 'LinerMeshDNS'"
+	const set = "Set-DnsClient -InterfaceIndex 12 -ConnectionSpecificSuffix 'liner'"
+	const reset = "Set-DnsClient -InterfaceIndex 12 -ResetConnectionSpecificSuffix"
+	failure, busy := errors.New("powershell failed"), errors.New("cleanup failed")
+	for _, tc := range []struct {
+		name        string
+		fail, retry int
+		want        []string
+	}{
+		{"success", 0, 0, []string{remove, add, set, remove, reset}},
+		{"stale", 1, 0, []string{remove, remove}},
+		{"add", 2, 0, []string{remove, add, remove}},
+		{"suffix", 3, 0, []string{remove, add, set, remove, reset}},
+		{"rollback failure", 3, 4, []string{remove, add, set, remove, reset, remove}},
+		{"remove", 0, 4, []string{remove, add, set, remove, reset, remove}},
+		{"reset", 0, 5, []string{remove, add, set, remove, reset, reset}},
+		{"gone", 0, 0, []string{remove, add, set, remove}},
+		{"replaced", 0, 0, []string{remove, add, set, remove}},
+		{"list failed", 0, 0, []string{remove, add, set, remove, reset}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			listed := false
+			interfaces := func() ([]net.Interface, error) {
+				switch tc.name {
+				case "gone":
+					return nil, nil
+				case "replaced":
+					return []net.Interface{{Index: ifi.Index, Name: "Ethernet"}}, nil
+				case "list failed":
+					if !listed {
+						listed = true
+						return nil, busy
+					}
+				}
+				return []net.Interface{ifi}, nil
+			}
+			run := func(args ...string) error {
+				if len(args) != 4 || !slices.Equal(args[:3], []string{"-NoProfile", "-NonInteractive", "-Command"}) {
+					t.Fatal(args)
+				}
+				script, ok := strings.CutPrefix(args[3], "$ErrorActionPreference = 'Stop'; ")
+				if !ok || strings.Contains(script, ifi.Name) {
+					t.Fatal("unsafe script", script)
+				}
+				calls = append(calls, script)
+				switch len(calls) {
+				case tc.fail:
+					return failure
+				case tc.retry:
+					return busy
+				}
+				return nil
+			}
+			cleanup, err := windowsTunMeshDNS(ifi, ip, interfaces, run)
+			if tc.fail != 0 {
+				if !errors.Is(err, failure) || (cleanup != nil) != (tc.retry != 0) {
+					t.Fatal("rollback", err, calls)
+				}
+			} else {
+				if err != nil || cleanup == nil || !slices.Equal(calls, tc.want[:3]) {
+					t.Fatal("install", err, calls)
+				}
+				err = cleanup()
+				if tc.retry == 0 && tc.name != "list failed" && err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.retry != 0 || tc.name == "list failed" {
+				if !errors.Is(err, busy) {
+					t.Fatal("missing cleanup error", err)
+				}
+				if err := cleanup(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !slices.Equal(calls, tc.want) {
+				t.Fatalf("commands = %q, want %q", calls, tc.want)
+			}
+		})
+	}
+	for _, bad := range []netip.Addr{{}, netip.MustParseAddr("fe80::1%bad")} {
+		if _, err := windowsTunMeshDNS(ifi, bad, nil, nil); err == nil {
+			t.Fatalf("accepted %v", bad)
+		}
+	}
+}

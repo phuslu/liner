@@ -382,6 +382,83 @@ func windowsTunMeshLocalRoutes(ifis []net.Interface, rows []windowsIPv4Route) []
 	return routes
 }
 
+func tunMeshDNS(name string, ip netip.Addr) (func() error, error) {
+	ifi, err := net.InterfaceByName(name)
+	if err != nil {
+		return nil, fmt.Errorf("find tun DNS interface: %w", err)
+	}
+	return windowsTunMeshDNS(*ifi, ip, net.Interfaces, func(args ...string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "powershell", args...)
+		cmd.WaitDelay = time.Second
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	})
+}
+
+func windowsTunMeshDNS(ifi net.Interface, ip netip.Addr, interfaces func() ([]net.Interface, error), run func(...string) error) (func() error, error) {
+	if !ip.Is4() || ifi.Index <= 0 {
+		return nil, errors.New("invalid tun mesh DNS address or interface index")
+	}
+	ps := func(script string) error {
+		return run("-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference = 'Stop'; "+script)
+	}
+	const comment = "LinerMeshDNS"
+	const rules = "Get-DnsClientNrptRule | Where-Object { $_.Comment -eq '" + comment + "' }"
+	const remove = rules + " | ForEach-Object { Remove-DnsClientNrptRule -Name $_.Name -Force }; " +
+		"if (" + rules + ") { throw 'Liner NRPT rule still present' }"
+	set := fmt.Sprintf("Set-DnsClient -InterfaceIndex %d ", ifi.Index)
+	nrpt, suffix := true, false
+	cleanup := func() error {
+		var err error
+		if nrpt {
+			if e := ps(remove); e != nil {
+				err = fmt.Errorf("remove tun NRPT rules: %w", e)
+			} else {
+				nrpt = false
+			}
+		}
+		if suffix {
+			// Don't reset another adapter if the TUN disappeared before retry.
+			ifis, e := interfaces()
+			if e == nil && slices.ContainsFunc(ifis, func(i net.Interface) bool { return i.Index == ifi.Index && i.Name == ifi.Name }) {
+				e = ps(set + "-ResetConnectionSpecificSuffix")
+			}
+			if e != nil {
+				err = errors.Join(err, fmt.Errorf("reset tun DNS suffix: %w", e))
+			} else {
+				suffix = false
+			}
+		}
+		return err
+	}
+	err := ps(remove)
+	if err != nil {
+		err = fmt.Errorf("remove stale tun NRPT rules: %w", err)
+	} else if err = ps("Add-DnsClientNrptRule -Namespace '.liner' -NameServers '" + ip.String() + "' -Comment '" + comment + "'"); err != nil {
+		err = fmt.Errorf("add tun NRPT rule: %w", err)
+	} else {
+		suffix = true // even a timed-out Set-DnsClient may have taken effect
+		if err = ps(set + "-ConnectionSpecificSuffix 'liner'"); err != nil {
+			err = fmt.Errorf("set tun DNS suffix: %w", err)
+		}
+	}
+	if err != nil {
+		if rollback := cleanup(); rollback != nil {
+			return cleanup, errors.Join(err, rollback)
+		}
+		return nil, err
+	}
+	return cleanup, nil
+}
+
 func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
 	return windowsTunMeshBypass(name, ip, windowsIPv4Routes, windowsNetsh)
 }

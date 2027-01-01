@@ -298,7 +298,8 @@ func TestTunDarwinMeshCapture(t *testing.T) {
 	}
 	for _, repin := range []bool{false, true} {
 		for _, mixed := range []bool{false, true} {
-			routes := []netip.Prefix{mesh}
+			h := TunHandler{address: addr, meshPin: new(tunMeshPin), meshRoutes: []netip.Prefix{mesh}}
+			routes := h.withMeshDNSRoute([]netip.Prefix{mesh})
 			if mixed {
 				routes = append(routes, netip.MustParsePrefix("0.0.0.0/1"), netip.MustParsePrefix("128.0.0.0/1"))
 			}
@@ -309,13 +310,13 @@ func TestTunDarwinMeshCapture(t *testing.T) {
 				if cmd == "ifconfig" {
 					return "", nil
 				}
-				if !mixed || strings.Contains(line, "10.201.") {
+				if !mixed || strings.Contains(line, "10.201.") || strings.Contains(line, "198.18.0.2") {
 					switch line {
-					case "route -n add -net 10.201.0.0/16 -interface utun53":
+					case "route -n add -net 10.201.0.0/16 -interface utun53", "route -n add -net 198.18.0.2/32 -interface utun53":
 						if repin {
 							return "File exists", errors.New("exists")
 						}
-					case "route -n delete -net 10.201.0.0/16 -interface utun53":
+					case "route -n delete -net 10.201.0.0/16 -interface utun53", "route -n delete -net 198.18.0.2/32 -interface utun53":
 					default:
 						t.Fatalf("unexpected mesh probe or escape: %s", line)
 					}
@@ -328,7 +329,7 @@ func TestTunDarwinMeshCapture(t *testing.T) {
 				}
 				return "", nil
 			}
-			cleanup, err := darwinConfigureTunInterface("utun53", addr, routes, nil, repin, ifis, run, mesh)
+			cleanup, err := darwinConfigureTunInterface("utun53", addr, routes, nil, repin, ifis, run, h.withMeshDNSRoute(h.meshRoutes)...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -343,7 +344,7 @@ func TestTunDarwinMeshCapture(t *testing.T) {
 			}
 			commands = nil
 			cleanup()
-			if !slices.Contains(commands, "route -n delete -net 10.201.0.0/16 -interface utun53") {
+			if !slices.Contains(commands, "route -n delete -net 10.201.0.0/16 -interface utun53") || !slices.Contains(commands, "route -n delete -net 198.18.0.2/32 -interface utun53") {
 				t.Fatalf("missing mesh cleanup: %v", commands)
 			}
 		}
@@ -375,5 +376,109 @@ func TestDarwinTunMeshLocalRoutes(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("routes = %v, want %v", got, want)
+	}
+}
+
+func TestTunDarwinMeshDNS(t *testing.T) {
+	ip := netip.MustParseAddr("198.18.0.2")
+	const key = "State:/Network/Service/LinerMesh/DNS"
+	const write = "d.init\nd.add ServerAddresses * 198.18.0.2\nd.add SupplementalMatchDomains * liner\nd.add SearchDomains * liner\nset " + key + "\n"
+	const show = "show " + key + "\n"
+	const remove = "remove " + key + "\n"
+	const readback = `<dictionary> {
+  SearchDomains : <array> {
+    0 : liner
+  }
+  ServerAddresses : <array> {
+    0 : 198.18.0.2
+  }
+  SupplementalMatchDomains : <array> {
+    0 : liner
+  }
+}`
+	for _, bad := range []string{"", "No such key", strings.Replace(readback, "0.2", "0.20", 1),
+		strings.Replace(readback, "liner", "other", 1), strings.Replace(readback, "<array>", "<dictionary>", 1),
+		strings.Replace(readback, "SearchDomains", "SupplementalMatchDomains", 1), strings.Replace(readback, "0.2", "0.2\n    1 : 192.0.2.9", 1)} {
+		if darwinTunMeshDNSMatches(bad, ip) {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+	for _, mode := range []string{"overwrite", "write", "write diagnostic", "read", "mismatch", "remove", "still present", "verify", "already gone", "rollback failure"} {
+		t.Run(mode, func(t *testing.T) {
+			var scripts []string
+			failed := errors.New("scutil failed")
+			stored := "stale"
+			first := true
+			run := func(script string) (string, error) {
+				scripts = append(scripts, script)
+				switch script {
+				case write:
+					stored = readback
+					switch mode {
+					case "write", "rollback failure":
+						return "", failed
+					case "write diagnostic":
+						return "permission denied", nil
+					case "mismatch":
+						stored = "stale"
+					}
+				case show:
+					if mode == "read" && len(scripts) == 2 || mode == "verify" && len(scripts) == 4 {
+						return "", failed
+					}
+					return stored, nil
+				case remove:
+					if first {
+						first = false
+						switch mode {
+						case "remove", "rollback failure":
+							return "", failed
+						case "still present":
+							return "access denied", nil
+						case "already gone":
+							stored = "  No such key\n"
+							return "No such key", nil
+						}
+					}
+					stored = "No such key"
+				default:
+					t.Fatalf("unexpected script: %q", script)
+				}
+				return "", nil
+			}
+			cleanup, err := darwinTunMeshDNS(ip, run)
+			want := []string{write, show}
+			switch mode {
+			case "write", "write diagnostic", "read", "mismatch":
+				if mode == "write" || mode == "write diagnostic" {
+					want = want[:1]
+				}
+				if err == nil || cleanup != nil || !slices.Equal(scripts, append(want, remove, show)) {
+					t.Fatal("rollback", err, scripts)
+				}
+				return
+			case "rollback failure":
+				if !errors.Is(err, failed) || cleanup == nil {
+					t.Fatal("lost rollback", err)
+				}
+				want = []string{write, remove}
+			default:
+				if err != nil || cleanup == nil || !slices.Equal(scripts, want) {
+					t.Fatal("install", err, scripts)
+				}
+				if mode == "remove" || mode == "still present" || mode == "verify" {
+					if err := cleanup(); err == nil {
+						t.Fatal("accepted failed removal")
+					}
+					want = append(want, remove)
+					if mode != "remove" {
+						want = append(want, show)
+					}
+				}
+			}
+			if err := cleanup(); err != nil || !slices.Equal(scripts, append(want, remove, show)) {
+				t.Fatal("cleanup", err, scripts)
+			}
+		})
 	}
 }

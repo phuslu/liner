@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -235,5 +236,68 @@ throw 10.5.0.0/16 table 200
 	_, err = linuxTunMeshLocalRoutes(func(...string) (string, error) { return "private output", failed })
 	if !errors.Is(err, failed) || strings.Contains(err.Error(), "private output") {
 		t.Fatalf("route error = %v", err)
+	}
+}
+
+func TestLinuxTunMeshDNS(t *testing.T) {
+	ip := netip.MustParseAddr("198.18.0.2")
+	steps := []string{"default-route tun0 false", "domain tun0 liner", "dnssec tun0 no", "dnsovertls tun0 no", "dns tun0 198.18.0.2"}
+	const revert = "revert tun0"
+	failure, busy := errors.New("setup failed"), errors.New("revert failed")
+	for _, mode := range append(slices.Clone(steps), "success", "retry", "gone", "unknown", "rollback failure") {
+		t.Run(mode, func(t *testing.T) {
+			interfaces := func() ([]net.Interface, error) {
+				switch mode {
+				case "gone":
+					return []net.Interface{{Name: "eth0"}}, nil
+				case "unknown":
+					return nil, errors.New("list failed")
+				}
+				return []net.Interface{{Name: "tun0"}}, nil
+			}
+			var calls []string
+			run := func(args ...string) error {
+				cmd := strings.Join(args, " ")
+				calls = append(calls, cmd)
+				if cmd == mode || mode == "rollback failure" && cmd == steps[4] {
+					return failure
+				}
+				if cmd == revert && len(calls) == 6 && mode != "success" && !slices.Contains(steps, mode) {
+					return busy
+				}
+				return nil
+			}
+			cleanup, err := linuxTunMeshDNS("tun0", ip, interfaces, run)
+			if i := slices.Index(steps, mode); i >= 0 {
+				want := append(slices.Clone(steps[:i+1]), revert)
+				if !errors.Is(err, failure) || !strings.Contains(err.Error(), "systemd-resolved") || cleanup != nil || !slices.Equal(calls, want) {
+					t.Fatal("rollback", err, calls)
+				}
+				return
+			}
+			want := append(slices.Clone(steps), revert)
+			if mode == "rollback failure" {
+				if !errors.Is(err, failure) || !errors.Is(err, busy) || cleanup == nil {
+					t.Fatal("lost rollback", err)
+				}
+			} else {
+				if err != nil || cleanup == nil || !slices.Equal(calls, steps) {
+					t.Fatal("install", err, calls)
+				}
+				err = cleanup()
+			}
+			if mode == "success" || mode == "gone" {
+				if err != nil || !slices.Equal(calls, want) {
+					t.Fatal("cleanup", err, calls)
+				}
+				return
+			}
+			if !errors.Is(err, busy) || !slices.Equal(calls, want) {
+				t.Fatal("missed revert error", err, calls)
+			}
+			if err := cleanup(); err != nil || !slices.Equal(calls, append(want, revert)) {
+				t.Fatal("retry", err, calls)
+			}
+		})
 	}
 }

@@ -515,6 +515,48 @@ func linuxTunMeshLocalRoutes(run func(...string) (string, error)) ([]tunMeshSubn
 	return routes, nil
 }
 
+func tunMeshDNS(name string, ip netip.Addr) (func() error, error) {
+	return linuxTunMeshDNS(name, ip, net.Interfaces, func(args ...string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "resolvectl", args...).CombinedOutput()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	})
+}
+
+func linuxTunMeshDNS(name string, ip netip.Addr, interfaces func() ([]net.Interface, error), run func(...string) error) (func() error, error) {
+	cleanup := func() error {
+		if err := run("revert", name); err != nil {
+			// resolved drops all per-link settings when the link disappears.
+			if ifis, e := interfaces(); e == nil && !slices.ContainsFunc(ifis, func(ifi net.Interface) bool { return ifi.Name == name }) {
+				return nil
+			}
+			return fmt.Errorf("resolvectl revert: %w", err)
+		}
+		return nil
+	}
+	// Set the server last. A link with a server but no default-route setting
+	// would receive every other lookup until the remaining steps are done.
+	for _, step := range [][2]string{
+		{"default-route", "false"}, {"domain", "liner"}, {"dnssec", "no"}, {"dnsovertls", "no"}, {"dns", ip.String()},
+	} {
+		if err := run(step[0], name, step[1]); err != nil {
+			err = fmt.Errorf("tun mesh DNS requires systemd-resolved: resolvectl %s: %w", step[0], err)
+			if rollback := cleanup(); rollback != nil {
+				return cleanup, errors.Join(err, rollback)
+			}
+			return nil, err
+		}
+	}
+	return cleanup, nil
+}
+
 func tunMeshBypass(name string, ip netip.Addr) (func() error, error) {
 	return linuxTunMeshBypass(name, ip, linuxRunIP)
 }

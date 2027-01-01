@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -95,6 +97,11 @@ func TestTunMeshInvalidRoutes(t *testing.T) {
 		{"", []string{"198.19.0.0/24"}},
 		{"", []string{"198.16.0.0/12"}},
 		{"10.201.1.1/24", []string{"10.201.0.0/16"}},
+		{"198.18.0.1/32", []string{"10.201.0.0/16"}},
+		{"198.18.0.3/30", []string{"10.201.0.0/16"}},
+		{"198.18.0.2/30", []string{"10.201.0.0/16"}},
+		{"198.19.255.254/15", []string{"10.201.0.0/16"}},
+		{"255.255.255.255/24", []string{"10.201.0.0/16"}},
 		{"invalid", []string{"10.201.0.0/16"}},
 	} {
 		h := TunHandler{Dialers: map[string]Dialer{"net": new(HTTPDialer)}}
@@ -103,6 +110,116 @@ func TestTunMeshInvalidRoutes(t *testing.T) {
 		if err := h.loadMeshRoutes(); err == nil {
 			t.Errorf("accepted address %q routes %v", tc.address, tc.routes)
 		}
+	}
+}
+
+func TestTunMeshDNSRoute(t *testing.T) {
+	lan := netip.MustParsePrefix("10.201.0.0/16")
+	for address, peer := range map[string]string{"": "198.18.0.2/32", "192.0.2.1/30": "192.0.2.2/32", "198.18.0.255/15": "198.18.1.0/32"} {
+		h := TunHandler{meshPin: new(tunMeshPin), meshEntry: &url.URL{Host: "entry.invalid"}, Dialers: map[string]Dialer{"net": new(HTTPDialer)}}
+		h.Config = TunConfig{Address: address, Routes: []string{lan.String()}}
+		h.Config.Forward.Dialer = "net"
+		if err := h.loadMeshRoutes(); err != nil {
+			t.Fatal(err)
+		}
+		dns := netip.MustParsePrefix(peer)
+		h.routes = h.withMeshDNSRoute([]netip.Prefix{lan})
+		if !slices.Equal(h.routes, []netip.Prefix{lan, dns}) || !slices.Equal(h.withMeshDNSRoute(h.meshRoutes), h.routes) {
+			t.Fatalf("wrong capture for %q: %v", address, h.routes)
+		}
+		if h.meshTarget(dns.Addr()) || !h.interceptTunDNS(53, dns.Addr()) || !slices.Equal(h.meshRoutes, []netip.Prefix{lan}) {
+			t.Fatal("DNS peer classified as mesh traffic")
+		}
+		h.meshSnapshot = func() ([]tunMeshSubnet, error) { return []tunMeshSubnet{{prefix: dns}}, nil }
+		if conflicts, err := h.meshConflicts(); err != nil || len(conflicts) != 0 {
+			t.Fatalf("DNS route caused a conflict: %v %v", conflicts, err)
+		}
+	}
+	var plain TunHandler
+	if len(plain.withMeshDNSRoute(nil)) != 0 {
+		t.Fatal("ordinary TUN added DNS route")
+	}
+	if err := plain.installMeshDNS(t.Context(), func(string, netip.Addr) (func() error, error) {
+		t.Fatal("ordinary TUN installed mesh DNS")
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTunMeshDNSUnload(t *testing.T) {
+	for _, mode := range []string{"success", "install failure", "canceled", "retry DNS", "retry bypass"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls []string
+			failed, busy := errors.New("install failed"), errors.New("busy")
+			dev := &tunTestDevice{closed: make(chan struct{})}
+			h := TunHandler{name: "test0", address: netip.MustParsePrefix("192.0.2.5/24"), meshPin: new(tunMeshPin), device: dev}
+			h.ctx, h.cancel = context.WithCancel(t.Context())
+			remove := func(what string) func() error {
+				return func() error {
+					calls = append(calls, what)
+					if mode == "retry "+what && len(calls) < 4 {
+						return busy
+					}
+					return nil
+				}
+			}
+			h.meshCleanup = remove("bypass")
+			h.meshHosts = map[netip.Addr]func() error{netip.MustParseAddr("192.0.2.7"): remove("host")}
+			h.cleanup = func() { calls = append(calls, "routes") }
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			err := h.installMeshDNS(ctx, func(name string, ip netip.Addr) (func() error, error) {
+				if name != h.name || ip.String() != "192.0.2.6" {
+					t.Fatalf("unexpected install: %s %v", name, ip)
+				}
+				switch mode {
+				case "install failure":
+					return remove("DNS"), failed
+				case "canceled":
+					cancel()
+				}
+				return remove("DNS"), nil
+			})
+			want := []string{"DNS", "bypass", "host", "routes"}
+			switch mode {
+			case "install failure":
+				if !errors.Is(err, failed) {
+					t.Fatal(err)
+				}
+			case "canceled":
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+			default:
+				if err != nil || len(calls) != 0 {
+					t.Fatal(err, calls)
+				}
+				err = h.Unload()
+				if mode == "success" && err != nil || mode != "success" && !errors.Is(err, busy) {
+					t.Fatal(err)
+				}
+			}
+			if !slices.Equal(calls, want) || h.ctx.Err() == nil {
+				t.Fatal("rollback order", calls)
+			}
+			select {
+			case <-dev.closed:
+			default:
+				t.Fatal("device not closed")
+			}
+			if mode == "retry DNS" {
+				want = append(want, "DNS")
+			}
+			if mode == "retry bypass" {
+				want = append(want, "bypass")
+			}
+			for range 2 {
+				if err := h.Unload(); err != nil || !slices.Equal(calls, want) {
+					t.Fatal("retry", err, calls)
+				}
+			}
+		})
 	}
 }
 
