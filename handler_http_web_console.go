@@ -306,6 +306,8 @@ func consoleError(w http.ResponseWriter, status, retry int) {
 		resp.Error.Code = "not_found"
 	case 409:
 		resp.Error.Code = "conflict"
+	case 413:
+		resp.Error.Code = "too_large"
 	case 425:
 		resp.Error.Code = "too_early"
 	case 429:
@@ -409,7 +411,7 @@ func (h *HTTPWebConsoleHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 		}
 	case req.Method == "GET" && (poll && id != "" && !strings.Contains(id, "/") ||
 		slices.Contains([]string{"self", "devices", "services", "routes", "pending", "groups", "keys"}, action)):
-	case req.Method == "POST" && slices.Contains([]string{"join", "approve", "deny", "revoke", "set", "keys", "keys/revoke"}, action):
+	case req.Method == "POST" && slices.Contains([]string{"join", "approve", "deny", "revoke", "set", "keys", "keys/revoke", "advertise"}, action):
 		if req.TLS == nil || !req.TLS.HandshakeComplete {
 			consoleError(w, 425, 0)
 			return
@@ -426,15 +428,23 @@ func (h *HTTPWebConsoleHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	deviceQuery := action == "self" || action == "names"
+	deviceQuery := action == "self" || action == "names" || action == "advertise"
 	if poll || action == "join" || deviceQuery {
 		ri := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo)
 		ip := ri.RemoteAddr.Addr()
 		if deviceQuery {
 			snap := h.State.snapshot.Load()
 			d := snap.authenticate(&ri.AuthUserInfo, ip)
-			if d == nil {
+			if d == nil || action == "advertise" && len(req.Header.Values("Authorization")) != 1 {
 				consoleError(w, 401, 0)
+				return
+			}
+			if action == "advertise" {
+				if status := h.advertise(w, req, d); status != 0 {
+					consoleError(w, status, 0)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
 				return
 			}
 			if action == "self" {
@@ -501,6 +511,45 @@ func decodeConsole(r io.Reader, dst any) error {
 		return nil
 	}
 	return err
+}
+
+func (h *HTTPWebConsoleHandler) advertise(w http.ResponseWriter, req *http.Request, d *netDevice) int {
+	if len(d.relay) == 0 {
+		return 403
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, req.Body, 64<<10))
+	if _, oversized := errors.AsType[*http.MaxBytesError](err); oversized {
+		return h.State.rejectAdvertisement(d, "size")
+	}
+	var in struct {
+		Session string               `json:"session"`
+		Seq     int64                `json:"seq"`
+		Routes  []netAdvertisedRoute `json:"routes"`
+	}
+	if err != nil || decodeConsole(bytes.NewReader(data), &in) != nil || in.Routes == nil ||
+		!validNetRelaySession(in.Session) || in.Seq <= 0 {
+		return 400
+	}
+	if len(in.Routes) > 1024 {
+		return h.State.rejectAdvertisement(d, "routes")
+	}
+	seen := make(map[string]bool, len(in.Routes))
+	for _, route := range in.Routes {
+		if !validNetDeviceName(route.Name) || seen[route.Name] || len(route.Path) < 1 || len(route.Path) > 8 || route.Hops != len(route.Path) {
+			return h.State.rejectAdvertisement(d, "invalid")
+		}
+		seen[route.Name] = true
+		for i, node := range route.Path {
+			if checkNetServerName(node) != nil || slices.Contains(route.Path[:i], node) {
+				return h.State.rejectAdvertisement(d, "invalid")
+			}
+		}
+	}
+	// Reject malformed entries even if the path would be dropped as a loop.
+	routes := slices.DeleteFunc(in.Routes, func(route netAdvertisedRoute) bool {
+		return slices.Contains(route.Path, h.ServerName)
+	})
+	return h.State.advertise(d, in.Session, in.Seq, routes)
 }
 
 func consoleWindow(times []time.Time, now time.Time) []time.Time {
@@ -1491,11 +1540,7 @@ func (h *HTTPWebConsoleHandler) write(req *http.Request, user, action string) (a
 				if !validNetRelay(*set.Relay) {
 					return nil, 400
 				}
-				d.relay = nil
-				if *set.Relay != "" {
-					d.relay = strings.Split(*set.Relay, "|")
-					d.relayPort = cmp.Or(d.relayPort, 3129)
-				}
+				d.setRelay(*set.Relay)
 			}
 			allow = set.Allow
 		}

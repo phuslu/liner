@@ -92,7 +92,7 @@ func TestNetRelayColumns(t *testing.T) {
 	rows := netRelayRows()
 	for _, tc := range []struct{ from, to string }{
 		{"db|cache", "*"}, {"*,8123", "other|cache,8123"}, {"db|cache", "@home"}, {"db|cache", "db|*"}, {"db|cache", "a|"}, {"db|cache", "relay"},
-		{"db|cache,3129", "db,22"}, {"db|cache,3129", ",22"}, {"db|cache,3129", "db,3128"}, {"db|cache,3129", ",3128"}, {"3128,db|cache,3129", "3129,db,"}, {"22,*,", "3129,*,"}, {"1,0,,,,0", "0,1,,,,0"},
+		{"db|cache,3129", "db,22"}, {"db|cache,3129", ",22"}, {"db|cache,3129", "db,3128"}, {"db|cache,3129", ",3128"}, {"3128,db|cache,3129", "3129,db,3129"}, {"22,*,", "3129,*,"}, {"1,0,,,,0", "0,1,,,,0"},
 		{"8123", "0"}, {"8123", "01"}, {"8123", "65536"}, {"8123", "-1"}, {"8123", "1|2"},
 	} {
 		if _, err := parseNetDevices(strings.NewReader(strings.Replace(rows, tc.from, tc.to, 1)), s.groups); err == nil {
@@ -167,11 +167,31 @@ func TestConsoleRelayChange(t *testing.T) {
 }
 
 func TestConsoleRelayFirstPort(t *testing.T) {
-	for _, fields := range []string{"1,0,3129,,,0,,", "1,0,,,,1,,3129", "1,0,,,,0,,3129", "0,1,,,,0,,"} {
+	for _, tc := range []struct {
+		fields string
+		want   uint16
+	}{
+		{"1,0,3129,,,0,,", 3130}, {"1,0,,,,1,,3129", 3130}, {"1,0,,,,0,,3129", 3130},
+		{"1,0,3129|3131|3133,,,1,,3130", 3132}, {"0,1,,,,0,,", 0},
+	} {
 		cfg := newNetConfig(t)
-		writeNetFile(t, cfg.Https[0].Web[0].Console.DeviceTable, testExitHeader+"\nnas,"+testNetDigest+",home,240.1.0.10,"+fields+"\n")
+		row := "nas," + testNetDigest + ",home,240.1.0.10," + tc.fields
+		writeNetFile(t, cfg.Https[0].Web[0].Console.DeviceTable, testExitHeader+"\n"+row+"\n")
 		h := testConsole(t, cfg)
-		consoleAPI(t, h, "set", `{"name":"nas","relay":"*"}`, 400)
+		if tc.want == 0 {
+			consoleAPI(t, h, "set", `{"name":"nas","relay":"*"}`, 400)
+			continue
+		}
+		consoleAPI(t, h, "set", `{"name":"nas","relay":"*"}`, 200)
+		loaded, err := parseNetDevices(strings.NewReader(netDeviceHeader+"\n"+row+",*,\n"), h.State.groups)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, snap := range []*netSnapshot{loaded, h.State.snapshot.Load()} {
+			if port := snap.byAddr[snap.byName["nas"]].relayPort; port != tc.want {
+				t.Errorf("%s: got %d want %d", tc.fields, port, tc.want)
+			}
+		}
 	}
 }
 

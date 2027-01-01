@@ -48,6 +48,7 @@ type netGroup struct {
 // The indexes and their records are read-only after parsing.
 type netSnapshot struct {
 	byName      map[string]netip.Addr
+	relayOwners map[string]string
 	byAddr      map[netip.Addr]*netDevice
 	lans        []netLAN
 	routes      []netRoute // Visible prefixes only.
@@ -157,6 +158,20 @@ func (src *netDevice) allows(dst *netDevice) bool {
 
 func (d *netDevice) hasExit() bool {
 	return d.exitNode || len(d.routes) != 0
+}
+
+func (d *netDevice) setRelay(grant string) {
+	d.relay = nil
+	if grant == "" {
+		return
+	}
+	d.relay = strings.Split(grant, "|")
+	if d.relayPort == 0 {
+		d.relayPort = 3129
+		for d.relayPort == d.exitPort || slices.Contains(d.ports, d.relayPort) {
+			d.relayPort++
+		}
+	}
 }
 
 func (d *netDevice) validRelay() bool {
@@ -273,13 +288,8 @@ func checkNetServer(config *Config, server *HTTPConfig) (*HTTPConsoleConfig, err
 		return nil, errors.New("console requires exactly one server_name")
 	}
 	name := server.ServerName[0]
-	if _, err := netip.ParseAddr(name); err == nil || len(name) > 253 {
-		return nil, errors.New("console requires an exact domain name")
-	}
-	for label := range strings.SplitSeq(name, ".") {
-		if !validNetLabel(label) {
-			return nil, errors.New("invalid console server_name")
-		}
+	if err := checkNetServerName(name); err != nil {
+		return nil, err
 	}
 	for i := range config.Https {
 		if &config.Https[i] == server {
@@ -420,6 +430,18 @@ func parseNetGroups(config *Config, c *HTTPConsoleConfig) (map[string]netGroup, 
 
 func (g netGroup) host(addr netip.Addr) bool {
 	return g.subnet.Contains(addr) && addr != g.subnet.Addr() && addr != netipx.RangeOfPrefix(g.subnet).To()
+}
+
+func checkNetServerName(name string) error {
+	if _, err := netip.ParseAddr(name); err == nil || len(name) > 253 {
+		return errors.New("console requires an exact domain name")
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if !validNetLabel(label) {
+			return errors.New("invalid console server_name")
+		}
+	}
+	return nil
 }
 
 func validNetLabel(s string) bool {
@@ -679,10 +701,10 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 		}
 	}
 
-	relayOwners := make(map[string]string)
 	snapshot := &netSnapshot{
-		byName: make(map[string]netip.Addr),
-		byAddr: make(map[netip.Addr]*netDevice),
+		relayOwners: make(map[string]string),
+		byName:      make(map[string]netip.Addr),
+		byAddr:      make(map[netip.Addr]*netDevice),
 	}
 	for _, g := range groups {
 		if g.lan.IsValid() {
@@ -817,14 +839,13 @@ func parseNetDevices(r io.Reader, groups map[string]netGroup) (*netSnapshot, err
 			if !validNetRelay(row[i]) {
 				return nil, fmt.Errorf("line %d: invalid relay", line)
 			}
-			d.relay = strings.Split(row[i], "|")
-			d.relayPort = cmp.Or(d.relayPort, 3129)
+			d.setRelay(row[i])
 			// The wildcard is itself a unique grant, not a claim on explicit names.
 			for _, item := range d.relay {
-				if owner := relayOwners[item]; owner != "" && owner != name {
+				if owner := snapshot.relayOwners[item]; owner != "" && owner != name {
 					return nil, fmt.Errorf("line %d: %w", line, errNetRelayConflict)
 				}
-				relayOwners[item] = name
+				snapshot.relayOwners[item] = name
 			}
 		}
 		if !d.validRelay() {
@@ -927,16 +948,20 @@ type netState struct {
 	services              *xsync.Map[string, *netRegistration]
 	exits                 *xsync.Map[string, *netRegistration]
 	relays                *xsync.Map[string, *netRegistration]
+	learned               atomic.Pointer[map[string]netLearnedRoute]
 
 	writeMu    sync.Mutex               // Management writers take this before mu.
 	reuseAfter map[netip.Addr]time.Time // LAN addresses, protected by writeMu
 
-	mu       sync.Mutex
-	accounts map[string]*netAccount
-	pending  map[string]*netRegistration
-	quic     map[*quic.Conn]*netRegistration
-	draining list.List
-	occupied map[netip.Addr]int
+	mu           sync.Mutex
+	accounts     map[string]*netAccount
+	pending      map[string]*netRegistration
+	quic         map[*quic.Conn]*netRegistration
+	draining     list.List
+	occupied     map[netip.Addr]int
+	conflicts    map[netRelayConflict]string
+	learnedCount int                       // Before truncation.
+	relayLimits  map[string]*netRelayLimit // Per device, across relay reconnects.
 }
 
 type netAccount struct {
@@ -1005,16 +1030,17 @@ func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, err
 		return nil, nil, fmt.Errorf("admin_table: %w", err)
 	}
 	s := &netState{
-		groups:    groups,
-		admins:    admins,
-		adminFile: ai,
-		services:  xsync.NewMap[string, *netRegistration](),
-		exits:     xsync.NewMap[string, *netRegistration](),
-		relays:    xsync.NewMap[string, *netRegistration](),
-		accounts:  make(map[string]*netAccount),
-		pending:   make(map[string]*netRegistration),
-		quic:      make(map[*quic.Conn]*netRegistration),
-		occupied:  make(map[netip.Addr]int),
+		groups:      groups,
+		admins:      admins,
+		adminFile:   ai,
+		services:    xsync.NewMap[string, *netRegistration](),
+		exits:       xsync.NewMap[string, *netRegistration](),
+		relays:      xsync.NewMap[string, *netRegistration](),
+		accounts:    make(map[string]*netAccount),
+		pending:     make(map[string]*netRegistration),
+		quic:        make(map[*quic.Conn]*netRegistration),
+		occupied:    make(map[netip.Addr]int),
+		relayLimits: make(map[string]*netRelayLimit),
 	}
 	s.publish(devices, di)
 	log.Info().Int("devices", len(devices.byName)).Int("admins", len(admins)).Msg("loaded net tables")
@@ -1154,8 +1180,14 @@ func (s *netState) publish(next *netSnapshot, info os.FileInfo) {
 			}
 		}
 	}
+	for name := range s.relayLimits {
+		if _, ok := next.byName[name]; !ok {
+			delete(s.relayLimits, name)
+		}
+	}
 	s.deviceFile = info
 	s.snapshot.Store(next)
+	s.rebuildLearnedLocked("grant")
 	s.mu.Unlock()
 
 	// Start the hold after publication, even if the last port was withdrawn
@@ -1190,6 +1222,12 @@ type netRegistration struct {
 	qconn        *quic.Conn
 	replacing    bool
 
+	// Protected by netState.mu. Expiration withdraws routes, not the sequence.
+	relaySeq      int64
+	relayAccepted time.Time
+	relayRoutes   []netAdvertisedRoute
+	relayTimer    *time.Timer
+
 	open          func(context.Context) (net.Conn, error)
 	close         func() error
 	interrupt     func()
@@ -1201,6 +1239,244 @@ type netRegistration struct {
 	element       *list.Element
 	reason        string
 	forcedStreams int64
+}
+
+type netAdvertisedRoute struct {
+	Name string   `json:"name"`
+	Hops int      `json:"hops"`
+	Path []string `json:"path"`
+}
+
+type netLearnedRoute struct {
+	nextHop string
+	path    []string // Immutable, one node per hop.
+}
+
+type netRelayConflict struct {
+	name, nextHop string
+}
+
+const netAdvertiseTTL = 90 * time.Second
+
+func validNetRelaySession(session string) bool {
+	return len(session) == 32 && strings.Trim(session, "0123456789abcdef") == ""
+}
+
+type netRelayLimit struct {
+	attempt, conflictWarn time.Time
+	rate, size, routes    int
+}
+
+// Like invalidPoll, emit one count for the whole minute, even if the burst stops.
+func (s *netState) warnRelayLocked(name string, l *netRelayLimit) {
+	if l.rate+l.size+l.routes != 1 {
+		return
+	}
+	time.AfterFunc(time.Minute, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.relayLimits[name] != l {
+			return
+		}
+		log.Warn().Str("next_hop", name).Int("count", l.rate+l.size+l.routes).
+			Int("rate_limited", l.rate).Int("too_large", l.size).Int("too_many_routes", l.routes).
+			Msg("net advertisement limits in last minute")
+		l.rate, l.size, l.routes = 0, 0, 0
+	})
+}
+
+// Recheck the authenticated identity after reading the body. An unrelated
+// device edit may have advanced its generation without changing credentials.
+func (s *netState) relayLimitLocked(d *netDevice) (*netRelayLimit, int) {
+	snap := s.snapshot.Load()
+	cur := snap.byAddr[snap.byName[d.name]]
+	if cur == nil || subtle.ConstantTimeCompare(cur.password[:], d.password[:]) != 1 {
+		return nil, http.StatusUnauthorized
+	}
+	if len(cur.relay) == 0 {
+		return nil, http.StatusForbidden
+	}
+	l := s.relayLimits[d.name]
+	if l == nil {
+		l = new(netRelayLimit)
+		s.relayLimits[d.name] = l
+	}
+	return l, 0
+}
+
+func (s *netState) rejectAdvertisement(d *netDevice, reason string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, status := s.relayLimitLocked(d)
+	if status != 0 {
+		return status
+	}
+	l.attempt = time.Now()
+	switch reason {
+	case "size":
+		l.size++
+	case "routes":
+		l.routes++
+	default:
+		return http.StatusBadRequest
+	}
+	s.warnRelayLocked(d.name, l)
+	return http.StatusRequestEntityTooLarge
+}
+
+func (s *netState) advertise(d *netDevice, session string, seq int64, routes []netAdvertisedRoute) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	l, status := s.relayLimitLocked(d)
+	if status != 0 {
+		return status
+	}
+	limited := now.Sub(l.attempt) < time.Second
+	l.attempt = now
+	r, ok := s.relays.Load(d.name)
+	if !ok || session != r.relaySession || seq <= r.relaySeq {
+		return http.StatusConflict
+	}
+	if limited {
+		l.rate++
+		s.warnRelayLocked(d.name, l)
+		return http.StatusTooManyRequests
+	}
+	old := r.relayRoutes
+	r.relayRoutes = routes
+	if !s.rebuildLearnedLocked("advertise") {
+		r.relayRoutes = old
+		return http.StatusTooManyRequests
+	}
+	r.relaySeq, r.relayAccepted = seq, now
+	if r.relayTimer == nil {
+		r.relayTimer = time.AfterFunc(time.Until(now.Add(netAdvertiseTTL)), func() { s.expireRelay(r) })
+	} else {
+		r.relayTimer.Reset(time.Until(now.Add(netAdvertiseTTL)))
+	}
+	return 0
+}
+
+func (s *netState) expireRelay(r *netRegistration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// A callback may already be waiting for mu at Reset or Stop.
+	if current, _ := s.relays.Load(r.name); current != r || r.relayTimer == nil || time.Since(r.relayAccepted) < netAdvertiseTTL {
+		return
+	}
+	r.relayTimer = nil
+	r.relayRoutes = nil
+	s.rebuildLearnedLocked("expired")
+}
+
+func (s *netState) rebuildLearnedLocked(reason string) bool {
+	snap := s.snapshot.Load()
+	learned := make(map[string]netLearnedRoute)
+	conflicts := make(map[netRelayConflict]string)
+	for via, r := range s.relays.All() {
+		for _, route := range r.relayRoutes {
+			name := route.Name
+			// Explicit grants reserve a name even when their relay is offline.
+			owner := snap.relayOwners[name]
+			if owner != via && snap.relayOwners["*"] != via {
+				continue
+			}
+			if _, local := snap.byName[name]; local {
+				conflicts[netRelayConflict{name, via}] = "local"
+			} else if owner != "" && owner != via {
+				conflicts[netRelayConflict{name, via}] = owner
+			} else {
+				learned[name] = netLearnedRoute{via, route.Path}
+			}
+		}
+	}
+	const limit = 8192
+	count := len(learned)
+	if count > limit {
+		// Grants give each name a unique owner. During one advertisement
+		// only this relay can change the count, including names past the cut.
+		if count > s.learnedCount {
+			log.Warn().Str("reason", reason).Int("names", count).Msg("net learned name limit exceeded")
+			if reason == "advertise" {
+				return false
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(learned))[limit:] {
+			delete(learned, name)
+		}
+	}
+	s.learnedCount = count
+	prev := s.learned.Swap(&learned)
+	s.logRelayConflictsLocked(conflicts, reason)
+	s.conflicts = conflicts
+	if prev != nil {
+		logLearnedChanges(*prev, learned, reason)
+	}
+	return true
+}
+
+const netRouteLogLimit = 32
+
+func (s *netState) logRelayConflictsLocked(conflicts map[netRelayConflict]string, reason string) {
+	now := time.Now()
+	var pending []netRelayConflict
+	count := 0
+	for key, owner := range conflicts {
+		if s.conflicts[key] == owner || now.Sub(s.relayLimits[key.nextHop].conflictWarn) < time.Minute {
+			continue
+		}
+		count++
+		if count <= netRouteLogLimit {
+			pending = append(pending, key)
+		}
+	}
+	if count > netRouteLogLimit {
+		for key, owner := range conflicts {
+			if s.conflicts[key] != owner {
+				s.relayLimits[key.nextHop].conflictWarn = now
+			}
+		}
+		log.Warn().Int("count", count).Str("reason", reason).Msg("net relay name conflicts")
+		return
+	}
+	for _, key := range pending {
+		s.relayLimits[key.nextHop].conflictWarn = now
+		log.Warn().Str("name", key.name).Str("next_hop", key.nextHop).Str("owner", conflicts[key]).Str("reason", reason).Msg("net relay name conflict")
+	}
+}
+
+func logLearnedChanges(old, learned map[string]netLearnedRoute, reason string) {
+	var added, removed []string
+	var n, m int
+	for name, route := range learned {
+		if before := old[name]; before.nextHop != route.nextHop || !slices.Equal(before.path, route.path) {
+			n++
+			if n <= netRouteLogLimit {
+				added = append(added, name)
+			}
+		}
+	}
+	for name := range old {
+		if _, ok := learned[name]; !ok {
+			m++
+			if n+m <= netRouteLogLimit {
+				removed = append(removed, name)
+			}
+		}
+	}
+	if n+m > netRouteLogLimit {
+		log.Info().Int("learned", n).Int("withdrawn", m).Str("reason", reason).Msg("net route changes")
+		return
+	}
+	for _, name := range added {
+		route := learned[name]
+		log.Info().Str("name", name).Str("next_hop", route.nextHop).Int("hops", len(route.path)).Strs("path", route.path).Str("reason", reason).Msg("net route learned")
+	}
+	for _, name := range removed {
+		route := old[name]
+		log.Info().Str("name", name).Str("next_hop", route.nextHop).Int("hops", len(route.path)).Strs("path", route.path).Str("reason", reason).Msg("net route withdrawn")
+	}
 }
 
 func (r *netRegistration) authorized(d *netDevice) bool {
@@ -1312,7 +1588,9 @@ func (s *netState) finishHandshake(r *netRegistration, ok bool) bool {
 		s.forgetLocked(r, a)
 		return false
 	}
-	if prev := a.online[key]; prev != nil {
+	prev := a.online[key]
+	withdraw := prev != nil && len(prev.relayRoutes) != 0
+	if prev != nil {
 		s.detachLocked(prev, true)
 	}
 	r.md.CreatedAt = time.Now().UnixNano()
@@ -1321,6 +1599,9 @@ func (s *netState) finishHandshake(r *netRegistration, ok bool) bool {
 		s.exits.Store(r.name, r)
 	} else if r.relay {
 		s.relays.Store(r.name, r)
+		if withdraw {
+			s.rebuildLearnedLocked("replace")
+		}
 	} else {
 		s.services.Store(key, r)
 	}
@@ -1551,6 +1832,15 @@ func (s *netState) detachLocked(r *netRegistration, drain bool) {
 		s.exits.Delete(r.name)
 	} else if r.relay {
 		s.relays.Delete(r.name)
+		if r.relayTimer != nil {
+			r.relayTimer.Stop()
+			r.relayTimer = nil
+			r.relayRoutes = nil
+		}
+		// Replacement and grant changes rebuild once after the whole update.
+		if !drain {
+			s.rebuildLearnedLocked("disconnect")
+		}
 	} else {
 		s.services.Delete(key)
 	}
@@ -1732,7 +2022,7 @@ func (h *NetTunnelHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request) 
 	var relaySession string
 	if port == d.relayPort {
 		values := req.Header.Values("X-Liner-Relay-Session")
-		if len(values) != 1 || len(values[0]) != 32 || strings.Trim(values[0], "0123456789abcdef") != "" {
+		if len(values) != 1 || !validNetRelaySession(values[0]) {
 			rw.WriteHeader(http.StatusBadRequest)
 			return
 		}
