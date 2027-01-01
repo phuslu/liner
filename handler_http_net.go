@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"container/list"
 	"context"
@@ -10,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -207,7 +209,7 @@ func CheckNet(config *Config) error {
 				continue
 			}
 			if !c.Enabled {
-				if c.TinyAuth != "" || c.AdminTable != "" || c.DeviceTable != "" || c.DefaultAllow != nil ||
+				if c.TinyAuth != "" || c.AdminTable != "" || c.DeviceTable != "" || c.DefaultAllow != nil || c.Export != "" ||
 					c.Subnet != "" || c.LAN != "" || c.Reserved != nil || c.Groups != nil {
 					return fmt.Errorf("https[%d]: disabled console has other fields", i)
 				}
@@ -217,6 +219,23 @@ func CheckNet(config *Config) error {
 				return errors.New("only one console may be enabled")
 			}
 			server = &config.Https[i]
+		}
+	}
+	for _, tunnel := range config.Tunnel {
+		for _, addr := range tunnel.RemoteListen {
+			if !strings.HasPrefix(addr, "relay.liner:") {
+				continue
+			}
+			if server == nil || tunnel.ProxyPass != "" {
+				return errors.New("relay tunnel requires an enabled console and empty proxy_pass")
+			}
+			h := TunnelHandler{Config: tunnel, Dialers: config.Dialer}
+			if err := h.Load(); err != nil {
+				return err
+			}
+			if h.netPort == 0 {
+				return errors.New("relay tunnel requires a verified HTTP dialer")
+			}
 		}
 	}
 	if server == nil {
@@ -233,6 +252,9 @@ func CheckNet(config *Config) error {
 	}
 	if c.DefaultAllow != nil && !validNetAllow(*c.DefaultAllow) {
 		return errors.New("invalid console default_allow")
+	}
+	if !validNetAllow(c.Export) {
+		return errors.New("invalid console export")
 	}
 
 	if !validNetTablePath(c.DeviceTable) {
@@ -944,6 +966,8 @@ type netAuth struct {
 const netNameTTL = 30 // seconds
 
 type netState struct {
+	serverName            string
+	export                atomic.Pointer[netDevice] // Name policy only; an upstream has no local group or exit.
 	groups                map[string]netGroup
 	admins                map[string]netAdmin
 	deviceFile, adminFile os.FileInfo
@@ -957,15 +981,16 @@ type netState struct {
 	writeMu    sync.Mutex               // Management writers take this before mu.
 	reuseAfter map[netip.Addr]time.Time // LAN addresses, protected by writeMu
 
-	mu           sync.Mutex
-	accounts     map[string]*netAccount
-	pending      map[string]*netRegistration
-	quic         map[*quic.Conn]*netRegistration
-	draining     list.List
-	occupied     map[netip.Addr]int
-	conflicts    map[netRelayConflict]string
-	learnedCount int                       // Before truncation.
-	relayLimits  map[string]*netRelayLimit // Per device, across relay reconnects.
+	mu            sync.Mutex
+	exportChanged chan struct{}
+	accounts      map[string]*netAccount
+	pending       map[string]*netRegistration
+	quic          map[*quic.Conn]*netRegistration
+	draining      list.List
+	occupied      map[netip.Addr]int
+	conflicts     map[netRelayConflict]string
+	learnedCount  int                       // Before truncation.
+	relayLimits   map[string]*netRelayLimit // Per device, across relay reconnects.
 }
 
 type netAccount struct {
@@ -999,9 +1024,11 @@ func loadNetTable(path, header string) (*os.File, os.FileInfo, error) {
 // the same descriptors used to record their identities.
 func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, error) {
 	var c *HTTPConsoleConfig
+	var serverName string
 	for _, server := range config.Https {
 		if len(server.Web) == 1 && server.Web[0].Console != nil && server.Web[0].Console.Enabled {
 			c = server.Web[0].Console
+			serverName = server.ServerName[0]
 			break
 		}
 	}
@@ -1034,6 +1061,7 @@ func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, err
 		return nil, nil, fmt.Errorf("admin_table: %w", err)
 	}
 	s := &netState{
+		serverName:  serverName,
 		groups:      groups,
 		admins:      admins,
 		adminFile:   ai,
@@ -1046,6 +1074,7 @@ func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, err
 		occupied:    make(map[netip.Addr]int),
 		relayLimits: make(map[string]*netRelayLimit),
 	}
+	s.setExport(c.Export)
 	s.publish(devices, di)
 	log.Info().Int("devices", len(devices.byName)).Int("admins", len(admins)).Msg("loaded net tables")
 	for _, servers := range [][]HTTPConfig{config.Http, config.Https} {
@@ -1192,6 +1221,7 @@ func (s *netState) publish(next *netSnapshot, info os.FileInfo) {
 	s.deviceFile = info
 	s.snapshot.Store(next)
 	s.rebuildLearnedLocked("grant")
+	s.notifyExportLocked()
 	s.mu.Unlock()
 
 	// Start the hold after publication, even if the last port was withdrawn
@@ -1249,6 +1279,86 @@ type netAdvertisedRoute struct {
 	Name string   `json:"name"`
 	Hops int      `json:"hops"`
 	Path []string `json:"path"`
+}
+
+func (s *netState) setExport(value string) {
+	policy := new(netDevice)
+	if value != "" {
+		policy.allowNames = strings.Split(value, "|")
+	}
+	s.mu.Lock()
+	s.export.Store(policy)
+	s.notifyExportLocked()
+	s.mu.Unlock()
+}
+
+// Broadcast once per snapshot. Slow upstreams coalesce changes independently.
+func (s *netState) notifyExportLocked() {
+	if s.exportChanged != nil {
+		close(s.exportChanged)
+		s.exportChanged = nil
+	}
+}
+
+func (s *netState) exportRoutes() ([]netAdvertisedRoute, <-chan struct{}) {
+	s.mu.Lock()
+	if s.exportChanged == nil {
+		s.exportChanged = make(chan struct{})
+	}
+	changed := s.exportChanged
+	policy, snap, learned := s.export.Load(), s.snapshot.Load(), s.learned.Load()
+	routes := make([]netAdvertisedRoute, 0)
+	if len(policy.allowNames) == 0 {
+		s.mu.Unlock()
+		return routes, changed
+	}
+	for name, a := range s.accounts {
+		for _, r := range a.online {
+			if r.exit || r.relay {
+				continue
+			}
+			if policy.allows(snap.byAddr[r.listen.Addr()]) {
+				routes = append(routes, netAdvertisedRoute{name, 1, []string{s.serverName}})
+			}
+			break
+		}
+	}
+	s.mu.Unlock()
+	for name, route := range *learned {
+		if len(route.path) >= 8 || slices.Contains(route.path, s.serverName) || !policy.allowsName(name, "") {
+			continue
+		}
+		path := append(slices.Clip(route.path), s.serverName)
+		routes = append(routes, netAdvertisedRoute{name, len(path), path})
+	}
+	slices.SortFunc(routes, func(a, b netAdvertisedRoute) int { return cmp.Compare(a.Name, b.Name) })
+	return routes, changed
+}
+
+// Match HTTPWebConsoleHandler.advertise. Count the actual envelope, including
+// the sequence number, before filling its empty routes array in name order.
+func encodeNetAdvertisement(session string, seq int64, routes []netAdvertisedRoute) ([]byte, int) {
+	const maxRoutes, maxBody = 1024, 64 << 10
+	body, _ := json.Marshal(struct {
+		Session string               `json:"session"`
+		Seq     int64                `json:"seq"`
+		Routes  []netAdvertisedRoute `json:"routes"`
+	}{session, seq, []netAdvertisedRoute{}})
+	const end = `]}`
+	body = body[:len(body)-len(end)]
+	sent := 0
+	for _, route := range routes[:min(len(routes), maxRoutes)] {
+		data, _ := json.Marshal(route)
+		if len(body)+min(sent, 1)+len(data)+len(end) > maxBody {
+			break
+		}
+		if sent != 0 {
+			body = append(body, ',')
+		}
+		body = append(body, data...)
+		sent++
+	}
+	return append(body, end...), sent
 }
 
 type netLearnedRoute struct {
@@ -1417,8 +1527,8 @@ func (s *netState) rebuildLearnedLocked(reason string) bool {
 	prev := s.learned.Swap(&learned)
 	s.logRelayConflictsLocked(conflicts, reason)
 	s.conflicts = conflicts
-	if prev != nil {
-		logLearnedChanges(*prev, learned, reason)
+	if prev != nil && logLearnedChanges(*prev, learned, reason) {
+		s.notifyExportLocked()
 	}
 	return true
 }
@@ -1458,7 +1568,7 @@ func (s *netState) logRelayConflictsLocked(conflicts map[netRelayConflict]string
 	}
 }
 
-func logLearnedChanges(old, learned map[string]netLearnedRoute, reason string) {
+func logLearnedChanges(old, learned map[string]netLearnedRoute, reason string) bool {
 	var added, removed []string
 	var n, m int
 	for name, route := range learned {
@@ -1479,7 +1589,7 @@ func logLearnedChanges(old, learned map[string]netLearnedRoute, reason string) {
 	}
 	if n+m > netRouteLogLimit {
 		log.Info().Int("learned", n).Int("withdrawn", m).Str("reason", reason).Msg("net route changes")
-		return
+		return true
 	}
 	for _, name := range added {
 		route := learned[name]
@@ -1489,6 +1599,7 @@ func logLearnedChanges(old, learned map[string]netLearnedRoute, reason string) {
 		route := old[name]
 		log.Info().Str("name", name).Str("next_hop", route.nextHop).Int("hops", len(route.path)).Strs("path", route.path).Str("reason", reason).Msg("net route withdrawn")
 	}
+	return n+m != 0
 }
 
 func (r *netRegistration) authorized(d *netDevice) bool {
@@ -1616,6 +1727,7 @@ func (s *netState) finishHandshake(r *netRegistration, ok bool) bool {
 		}
 	} else {
 		s.services.Store(key, r)
+		s.notifyExportLocked()
 	}
 	return true
 }
@@ -1634,7 +1746,7 @@ func (r *netRegistration) Open(ctx context.Context) (net.Conn, error) {
 	var err error
 	_, connect := ctx.(netExitContext)
 	setup := r.exit || r.relay && connect
-	if setup {
+	if r.exit || connect {
 		// yamux observes ctx on the SYN queues, but not while taking
 		// streamLock. A late result still belongs to the opener.
 		type result struct {
@@ -1666,6 +1778,11 @@ func (r *netRegistration) Open(ctx context.Context) (net.Conn, error) {
 		return nil, err
 	}
 	c := &netHalfStream{netStream{Conn: conn, r: r, handedOff: !setup}}
+	if q, ok := conn.(*netQuicStreamConn); ok && connect && !setup {
+		// Direct service opened by a relay: only the open frame used the budget.
+		q.setup = false
+		_ = q.SetWriteDeadline(time.Time{})
+	}
 	if _, raw := conn.(*netQuicStreamConn); setup && !raw {
 		if deadline, ok := ctx.Deadline(); ok {
 			if err := conn.SetWriteDeadline(deadline); err != nil {
@@ -1754,8 +1871,7 @@ func (c *netStream) abort() {
 
 func abortNetConn(conn net.Conn) {
 	if c, ok := conn.(*netQuicStreamConn); ok {
-		c.stream.CancelWrite(0)
-		c.stream.CancelRead(0)
+		c.abort()
 		return
 	}
 	// yamux queues FIN without a deadline, even on an expired stream.
@@ -1777,7 +1893,7 @@ func (f netExitDialer) DialContext(ctx context.Context, network, address string)
 
 type netExitContext struct {
 	context.Context
-	relay bool
+	hops int
 }
 
 func (ctx netExitContext) Value(key any) any {
@@ -1786,8 +1902,8 @@ func (ctx netExitContext) Value(key any) any {
 	case DialerMemoryDialersContextKey:
 		return nil
 	case DialerHTTPHeaderContextKey:
-		if ctx.relay {
-			return http.Header{"x-liner-hops": {"8"}}
+		if ctx.hops != 0 {
+			return http.Header{"x-liner-hops": {strconv.Itoa(ctx.hops)}}
 		}
 		return nil
 	}
@@ -1796,6 +1912,14 @@ func (ctx netExitContext) Value(key any) any {
 
 // Exits and relays share the same CONNECT setup budget and stream handoff.
 func (r *netRegistration) dialExit(ctx context.Context, target string) (net.Conn, error) {
+	hops := 0
+	if r.relay {
+		hops = 8
+	}
+	return r.dialConnect(ctx, target, hops)
+}
+
+func (r *netRegistration) dialConnect(ctx context.Context, target string, hops int) (net.Conn, error) {
 	if !r.exit && !r.relay {
 		return nil, net.ErrClosed
 	}
@@ -1828,7 +1952,7 @@ func (r *netRegistration) dialExit(ctx context.Context, target string) (net.Conn
 		})
 		return conn, nil
 	})
-	conn, err := d.DialContext(netExitContext{ctx, r.relay}, "tcp", target)
+	conn, err := d.DialContext(netExitContext{ctx, hops}, "tcp", target)
 	if stop == nil {
 		return nil, err
 	}
@@ -1882,6 +2006,7 @@ func (s *netState) detachLocked(r *netRegistration, drain bool) {
 		}
 	} else {
 		s.services.Delete(key)
+		s.notifyExportLocked()
 	}
 	s.occupied[r.listen.Addr()]++
 	r.since = time.Now()
@@ -2242,10 +2367,11 @@ func (s netQuicMemorySession) Close() error {
 }
 
 type netQuicStreamConn struct {
-	stream *quic.Stream
-	conn   *quic.Conn
-	idle   time.Duration
-	setup  bool // Don't extend the CONNECT deadline on first I/O.
+	stream    *quic.Stream
+	conn      *quic.Conn
+	idle      time.Duration
+	setup     bool        // Don't extend the CONNECT deadline on first I/O.
+	writeDone atomic.Bool // FIN and CancelWrite are mutually exclusive.
 
 	// internal absolute timestamp
 	deadline atomic.Int64
@@ -2276,7 +2402,21 @@ func (c *netQuicStreamConn) touch() {
 
 func (c *netQuicStreamConn) Close() error {
 	c.stream.CancelRead(0)
+	return c.CloseWrite()
+}
+
+func (c *netQuicStreamConn) CloseWrite() error {
+	if !c.writeDone.CompareAndSwap(false, true) {
+		return nil
+	}
 	return c.stream.Close()
+}
+
+func (c *netQuicStreamConn) abort() {
+	if c.writeDone.CompareAndSwap(false, true) {
+		c.stream.CancelWrite(0)
+	}
+	c.stream.CancelRead(0)
 }
 
 func (c *netQuicStreamConn) LocalAddr() net.Addr {
@@ -2576,4 +2716,96 @@ func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 	receive = <-done
 	log.Debug().Xid("trace_id", ri.TraceID).NetIPAddr("remote_ip", ip).Str("username", username).
 		Str("http_host", req.Host).Int64("receive_bytes", receive).Int64("transmit_bytes", transmit).Bool("copy_failed", err != nil).Msg("net forward log")
+}
+
+// Only a registered upstream session can supply these streams. Its authority
+// is the current export policy, never the peer's headers or a selected exit.
+type NetRelayHandler struct {
+	State *netState
+}
+
+func (h *NetRelayHandler) handle(ctx context.Context, upstream net.Conn) {
+	// Apply mesh setup and half-close semantics only to this raw QUIC stream.
+	if q, ok := upstream.(*QuicStreamConn); ok {
+		upstream = &netQuicStreamConn{stream: q.stream, conn: q.conn, idle: q.idle, setup: true}
+	}
+	defer upstream.Close()
+	setup, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(setup, func() { _ = upstream.SetDeadline(time.Now()) })
+	defer stop()
+
+	reader := bufio.NewReader(io.LimitReader(upstream, 16<<10))
+	req, err := http.ReadRequest(reader)
+	if err != nil || req.Method != http.MethodConnect || req.Proto != "HTTP/1.1" || req.ContentLength != 0 || len(req.TransferEncoding) != 0 {
+		io.WriteString(upstream, "HTTP/1.1 400 Bad Request\r\n\r\n")
+		return
+	}
+	target, ok := normalizeNetName(req.RequestURI)
+	values := req.Header.Values("X-Liner-Hops")
+	if !ok || target != req.RequestURI || len(values) != 1 || len(values[0]) != 1 || values[0][0] < '1' || values[0][0] > '8' {
+		io.WriteString(upstream, "HTTP/1.1 400 Bad Request\r\n\r\n")
+		return
+	}
+	hops := int(values[0][0] - '0')
+	s := h.State
+	r, _, _ := s.target(s.snapshot.Load(), s.export.Load(), target)
+	var conn net.Conn
+	switch {
+	case r == nil || r.exit || r.relay && hops == 1:
+		err = net.ErrClosed
+	case r.relay:
+		conn, err = r.dialConnect(setup, target, hops-1)
+	default:
+		conn, err = r.md.DialContext(netExitContext{Context: setup}, "tcp", r.md.Address)
+	}
+	if err != nil {
+		io.WriteString(upstream, "HTTP/1.1 403 Forbidden\r\n\r\n")
+		return
+	}
+	defer conn.Close()
+	// HTTPDialer can wrap the stream with buffered CONNECT response data.
+	stream := conn
+	if buffered, ok := stream.(*ConnWithData); ok {
+		stream = buffered.Conn
+	}
+	abort := stream.(interface{ abort() }).abort
+	// A QUIC idle refresh can overwrite a deadline. Abort the stream itself.
+	interrupt := func() {
+		abort()
+		if q, ok := upstream.(*netQuicStreamConn); ok {
+			q.abort()
+		} else {
+			_ = upstream.SetDeadline(time.Now())
+		}
+	}
+	if err = setup.Err(); err == nil {
+		_, err = io.WriteString(upstream, "HTTP/1.1 200 Connection Established\r\n\r\n")
+	}
+	if err != nil || !stop() || setup.Err() != nil {
+		interrupt()
+		return
+	}
+	cancel()
+	if q, ok := upstream.(*netQuicStreamConn); ok {
+		q.setup = false
+	}
+	var input io.Reader = upstream
+	if n := reader.Buffered(); n != 0 {
+		data, _ := reader.Peek(n)
+		input = &ConnWithData{upstream, data}
+	}
+	defer context.AfterFunc(ctx, interrupt)()
+	copyStream := func(dst net.Conn, src io.Reader) {
+		if _, err := io.Copy(dst, src); err == nil {
+			if cw, ok := dst.(interface{ CloseWrite() error }); ok && cw.CloseWrite() == nil {
+				return
+			}
+		}
+		interrupt()
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); copyStream(conn, input) }()
+	copyStream(upstream, conn)
+	<-done
 }

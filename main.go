@@ -1335,6 +1335,9 @@ func main() {
 		if err = h.Load(); err != nil {
 			log.Fatal().Err(err).Msg("tunnel handler load error")
 		}
+		if h.netPort != 0 && strings.HasPrefix(tunnel.RemoteListen[0], "relay.liner:") {
+			h.RelayHandler = &NetRelayHandler{State: network}
+		}
 
 		go h.Serve(context.Background())
 	}

@@ -120,6 +120,7 @@ type HTTPConsoleConfig struct {
 	AdminTable   string                      `json:"admin_table" yaml:"admin_table"`
 	DeviceTable  string                      `json:"device_table" yaml:"device_table"`
 	DefaultAllow *string                     `json:"default_allow" yaml:"default_allow"`
+	Export       string                      `json:"export" yaml:"export"`
 	Subnet       string                      `json:"subnet" yaml:"subnet"`
 	LAN          string                      `json:"lan" yaml:"lan"`
 	Reserved     map[string]string           `json:"reserved" yaml:"reserved"`

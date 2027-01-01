@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -32,6 +33,7 @@ type TunnelHandler struct {
 	DnsResolver     *DnsResolver
 	LocalDialer     Dialer
 	Dialers         map[string]string
+	RelayHandler    *NetRelayHandler
 
 	tlsDialer    chrometls.Dialer
 	netPort      uint16 // zero for legacy tunnels
@@ -208,6 +210,18 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 		}
 
 		defer ln.Close()
+		var stopped chan struct{}
+		if relay && h.RelayHandler != nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			client, dialer := h.advertiseClient(ctx, ln.(*TunnelListener), dialerURL)
+			stopped = make(chan struct{})
+			go func(session string) {
+				defer close(stopped)
+				h.RelayHandler.advertise(ctx, client, dialer, session)
+			}(h.relaySession)
+			defer func() { cancel(); <-stopped }()
+		}
 
 		if h.netPort != 0 {
 			attempt = 0
@@ -232,7 +246,11 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 				}
 				if relay {
 					// A relay must never reach proxy_pass or the shared memory listeners.
-					rconn.Close()
+					if h.RelayHandler != nil {
+						go h.RelayHandler.handle(ctx, rconn)
+					} else {
+						rconn.Close()
+					}
 					continue
 				}
 				go h.handle(ctx, rconn, h.Config.ProxyPass)
@@ -248,6 +266,7 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 
 		select {
 		case <-canceled:
+		case <-stopped:
 		case <-exit:
 			log.Info().Msg("tunnel listener accepting is exit")
 		case <-done:
@@ -306,6 +325,134 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 		log.Info().Dur("delay_ms", delay).Msg("tunnel loop...")
 		time.Sleep(delay)
 		last = time.Now()
+	}
+}
+
+func (h *TunnelHandler) advertiseClient(ctx context.Context, ln *TunnelListener, dialerURL string) (*http.Client, *url.URL) {
+	// Use the peer selected by the successful dial (including resolve, ECH
+	// hints or a mesh pin), but verify TLS against the original hostname.
+	var peer string
+	if q, ok := ln.Listener.(*QuicTunnelListener); ok {
+		peer = q.conn.RemoteAddr().String()
+	} else {
+		peer = ln.Listener.(interface{ RemoteAddr() net.Addr }).RemoteAddr().String()
+	}
+	u, _ := url.Parse(dialerURL) // Already validated by Load and registration.
+	const timeout = 5 * time.Second
+	client := &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			IdleConnTimeout:     time.Minute,
+			TLSHandshakeTimeout: timeout,
+			DialContext: func(_ context.Context, network, _ string) (net.Conn, error) {
+				// Transport detaches dials from request cancellation.
+				dial, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+				if h.meshPin != nil {
+					host, err := h.meshPin.host()
+					if err != nil {
+						return nil, err
+					}
+					_, port, _ := net.SplitHostPort(peer)
+					return h.LocalDialer.DialContext(dial, network, net.JoinHostPort(host, port))
+				}
+				return h.LocalDialer.DialContext(dial, network, peer)
+			},
+		},
+	}
+	return client, u
+}
+
+func (h *NetRelayHandler) advertise(ctx context.Context, client *http.Client, dialer *url.URL, session string) {
+	defer client.CloseIdleConnections()
+	endpoint := "https://" + dialer.Host + "/console/api/advertise"
+	var seq int64
+	var attempt, conflicts int
+	var lastTotal, lastSent int
+	var previous []netAdvertisedRoute
+	var keepalive time.Time
+	var changed <-chan struct{}
+	var next time.Time
+	for ctx.Err() == nil {
+		if !keepalive.IsZero() && attempt == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-changed:
+			case <-time.After(time.Until(keepalive)):
+			}
+		}
+		if delay := time.Until(next); delay > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+		}
+		routes, signal := h.State.exportRoutes()
+		changed = signal
+		body, sent := encodeNetAdvertisement(session, seq+1, routes)
+		total := len(routes)
+		if sent < total {
+			if total != lastTotal || sent != lastSent {
+				log.Warn().Str("server", dialer.Host).Int("total", total).Int("sent", sent).Msg("net advertisement truncated")
+			}
+			routes = slices.Clone(routes[:sent])
+		}
+		lastTotal, lastSent = total, sent
+		if attempt == 0 && time.Now().Before(keepalive) && slices.EqualFunc(previous, routes, func(a, b netAdvertisedRoute) bool {
+			return a.Name == b.Name && slices.Equal(a.Path, b.Path)
+		}) {
+			continue
+		}
+		seq++
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return
+		}
+		req.SetBasicAuth(dialer.User.Username(), first(dialer.User.Password()))
+		req.Header.Set("Content-Type", "application/json")
+		var status int
+		var retry string
+		if resp, err := client.Do(req); err == nil {
+			status, retry = resp.StatusCode, resp.Header.Get("Retry-After")
+			resp.Body.Close()
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if status != http.StatusConflict {
+			conflicts = 0
+		}
+		if status == http.StatusNoContent {
+			attempt, previous = 0, routes
+			// Space sends from the acknowledgement: the receiver limits
+			// arrival times, and the first POST also pays for a handshake.
+			next = time.Now().Add(time.Second)
+			keepalive = time.Now().Add(30 * time.Second)
+			continue
+		}
+		attempt++
+		delay := tunnelRetryDelay(attempt, status, retry)
+		switch status {
+		case http.StatusConflict:
+			// The first POST can reach the parent before finishHandshake.
+			conflicts++
+			if conflicts > 5 {
+				log.Warn().Str("server", dialer.Host).Int("attempt", attempt).Int("status", status).Msg("net advertisement conflict, closing tunnel session")
+				return
+			}
+			delay = time.Second
+		case http.StatusTooManyRequests:
+			if n, err := strconv.ParseUint(retry, 10, 32); err == nil {
+				delay = time.Duration(max(1, n)) * time.Second
+			} else if at, err := http.ParseTime(retry); err == nil {
+				delay = max(time.Second, time.Until(at))
+			}
+		}
+		next = time.Now().Add(delay)
+		log.Warn().Str("server", dialer.Host).Int("attempt", attempt).Int("status", status).Int64("retry_after", int64(delay/time.Second)).Msg("net advertisement retry")
 	}
 }
 
