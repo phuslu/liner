@@ -68,7 +68,8 @@ func TestTunMeshLoadProtectionAndSnapshot(t *testing.T) {
 		called = true
 		return nil, errors.New("snapshot called")
 	}}
-	if err := h.Load(t.Context()); err == nil || errors.Is(err, errors.ErrUnsupported) != (runtime.GOOS != "linux") || called {
+	unsupported := runtime.GOOS != "linux" && runtime.GOOS != "darwin"
+	if err := h.Load(t.Context()); err == nil || errors.Is(err, errTunMeshUnsupported) != unsupported || called {
 		t.Fatalf("mesh protection err=%v snapshot=%v", err, called)
 	}
 

@@ -492,26 +492,61 @@ func darwinTunMeshBypass(name string, ip netip.Addr, ifis []net.Interface, table
 	if err != nil {
 		return nil, fmt.Errorf("read tun mesh bypass routes: %w", err)
 	}
+	active := make(map[int]net.Interface, len(ifis))
+	for _, ifi := range ifis {
+		if ifi.Index > 0 && ifi.Name != "" && ifi.Flags&net.FlagUp != 0 && ifi.Flags&net.FlagLoopback == 0 {
+			active[ifi.Index] = ifi
+		}
+	}
+	var best netip.Prefix
 	var gateway netip.Addr
 	var iface net.Interface
+	var capture tunMeshSubnet
 	var scopedHosts []int
 	host := netip.PrefixFrom(ip, 32)
-	best := -1
 	for _, msg := range msgs {
 		m, ok := msg.(*route.RouteMessage)
 		if !ok {
 			continue
 		}
 		p := darwinTunMeshPrefix(m)
-		if p == host {
-			if m.Flags&unix.RTF_IFSCOPE != 0 {
-				scopedHosts = append(scopedHosts, m.Index)
-				continue
-			}
-			return nil, fmt.Errorf("tun mesh bypass %s/32: route already exists", ip)
+		if !p.Contains(ip) {
+			continue
 		}
-		if p.Bits() <= best || !p.Contains(ip) || m.Flags&unix.RTF_UP == 0 ||
-			m.Flags&(unix.RTF_IFSCOPE|unix.RTF_REJECT|unix.RTF_BLACKHOLE|unix.RTF_WASCLONED) != 0 {
+		if m.Flags&unix.RTF_IFSCOPE != 0 {
+			if p == host {
+				scopedHosts = append(scopedHosts, m.Index)
+			}
+			continue
+		}
+		ifi, ok := active[m.Index]
+		usable := ok && m.Flags&unix.RTF_UP != 0 && m.Flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE|unix.RTF_WASCLONED) == 0
+		isTun := ifi.Name == name || strings.HasPrefix(ifi.Name, "utun")
+		if p == host {
+			// Darwin installs unscoped UCS network /32s for on-link routers
+			// and local addresses. They outrank shorter routes on any interface.
+			const cloning = unix.RTF_CLONING | unix.RTF_STATIC
+			var link *route.LinkAddr
+			if len(m.Addrs) > unix.RTAX_GATEWAY {
+				link, _ = m.Addrs[unix.RTAX_GATEWAY].(*route.LinkAddr)
+			}
+			if !usable || isTun || best == host || m.Flags&(cloning|unix.RTF_HOST|unix.RTF_GATEWAY) != cloning ||
+				link == nil || link.Index != ifi.Index || (link.Name != "" && link.Name != ifi.Name) {
+				return nil, fmt.Errorf("tun mesh bypass %s: route already exists", host)
+			}
+			best, gateway, iface = host, netip.Addr{}, ifi
+			continue
+		}
+		if !usable {
+			continue
+		}
+		if isTun {
+			if p.Bits() > capture.prefix.Bits() {
+				capture = tunMeshSubnet{prefix: p, name: ifi.Name}
+			}
+			continue
+		}
+		if p.Bits() <= best.Bits() {
 			continue
 		}
 		var next netip.Addr
@@ -524,27 +559,30 @@ func darwinTunMeshBypass(name string, ip netip.Addr, ifis []net.Interface, table
 			if next.IsUnspecified() || next.IsLoopback() || next.IsMulticast() || gw.IP == [4]byte{255, 255, 255, 255} {
 				continue
 			}
-			// A gateway used as a DNS server is itself on-link.
-			if next == ip {
-				next = netip.Addr{}
-			}
 		} else if link, ok := m.Addrs[unix.RTAX_GATEWAY].(*route.LinkAddr); ok && link.Index != 0 && link.Index != m.Index {
 			continue
 		}
-		for _, ifi := range ifis {
-			if ifi.Index != m.Index || ifi.Index <= 0 || ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 ||
-				ifi.Name == "" || ifi.Name == name || strings.HasPrefix(ifi.Name, "utun") {
-				continue
-			}
-			best, gateway, iface = p.Bits(), next, ifi
-			break
-		}
+		best, gateway, iface = p, next, ifi
 	}
-	if best < 0 {
+	if !best.IsValid() {
 		return nil, fmt.Errorf("tun mesh bypass %s: no physical IPv4 route", ip)
+	}
+	if gateway == ip {
+		return nil, fmt.Errorf("tun mesh bypass %s: no direct route to gateway on %s", ip, iface.Name)
 	}
 	if slices.Contains(scopedHosts, iface.Index) {
 		return nil, fmt.Errorf("tun mesh bypass %s/32: scoped route already exists on %s", ip, iface.Name)
+	}
+	if !gateway.IsValid() && (best == host || iface.Flags&net.FlagPointToPoint == 0) {
+		// On ARP links -interface pins our MAC as the peer's. The direct
+		// route must beat both current captures and the /1s added at startup.
+		if capture.prefix.Bits() >= best.Bits() {
+			return nil, fmt.Errorf("tun mesh bypass %s: tun route %s on %s conflicts with direct route %s on %s", ip, capture.prefix, capture.name, best, iface.Name)
+		}
+		if best.Bits() <= 1 {
+			return nil, fmt.Errorf("tun mesh bypass %s: direct route %s on %s cannot outrank /1 capture", ip, best, iface.Name)
+		}
+		return func() error { return nil }, nil
 	}
 	add := []string{"-n", "add", "-host", "-proto1", "-proto2", ip.String()}
 	del := []string{"-n", "delete", "-host", ip.String()}

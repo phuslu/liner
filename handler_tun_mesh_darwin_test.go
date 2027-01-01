@@ -93,6 +93,11 @@ func TestTunDarwinMeshBypass(t *testing.T) {
 	}
 	readErr = nil
 	for _, replacement := range []*route.RouteMessage{
+		entry(4, flags&^unix.RTF_GATEWAY, ip.String(), "192.0.2.254", zero),
+		entry(4, flags&^unix.RTF_HOST, ip.String(), "192.0.2.254", "255.255.255.255"),
+		entry(4, flags&^unix.RTF_STATIC, ip.String(), "192.0.2.254", zero),
+		entry(4, flags|unix.RTF_IFSCOPE, ip.String(), "192.0.2.254", zero),
+		entry(4, flags|unix.RTF_WASCLONED, ip.String(), "192.0.2.254", zero),
 		entry(4, flags&^unix.RTF_PROTO1, ip.String(), "192.0.2.254", zero),
 		entry(4, flags&^unix.RTF_PROTO2, ip.String(), "192.0.2.254", zero),
 		entry(3, flags, ip.String(), "192.0.2.254", zero),
@@ -194,14 +199,13 @@ func TestTunDarwinMeshBypassRoute(t *testing.T) {
 		{"no physical route", unusable, ""},
 		{"fallback", append(unusable, def), "192.0.2.1 -ifp en1"},
 		{"non-default", []route.Message{def, via}, "198.51.100.1 -ifp en0"},
-		{"direct", []route.Message{def, via, direct}, "-interface en1"},
-		{"direct first", []route.Message{direct, via, def}, "-interface en1"},
-		{"on-link gateway", []route.Message{darwinMeshRoute(3, 0, "0.0.0.0/0", ip.String())}, "-interface en0"},
-		{"point-to-point", []route.Message{darwinMeshRoute(7, 0, "0.0.0.0/0", "")}, "-interface ppp0"},
+		{"gateway more specific", []route.Message{darwinMeshRoute(4, 0, "203.0.0.0/16", ""), via}, "198.51.100.1 -ifp en0"},
+		{"gateway under capture", []route.Message{via, darwinMeshRoute(5, 0, "203.0.113.0/25", "")}, "198.51.100.1 -ifp en0"},
+		{"point-to-point under capture", []route.Message{darwinMeshRoute(5, 0, "128.0.0.0/1", ""), darwinMeshRoute(7, 0, "0.0.0.0/0", "")}, "-interface ppp0"},
+		{"point-to-point subnet", []route.Message{def, darwinMeshRoute(7, 0, subnet, "")}, "-interface ppp0"},
 		{"point-to-point gateway", []route.Message{darwinMeshRoute(7, 0, subnet, "192.0.2.2")}, "192.0.2.2 -ifp ppp0"},
 		{"unrelated scope", []route.Message{scoped, def, via}, "198.51.100.1 -ifp en0"},
 		{"selected scope", []route.Message{via, scoped, direct}, ""},
-		{"existing direct", []route.Message{direct, darwinMeshRoute(3, unix.RTF_STATIC, host, "")}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var commands []string
@@ -225,9 +229,9 @@ func TestTunDarwinMeshBypassRoute(t *testing.T) {
 	}
 }
 
-func TestTunDarwinMeshBypassDirectCleanup(t *testing.T) {
+func TestTunDarwinMeshBypassPointToPointCleanup(t *testing.T) {
 	ip := netip.MustParseAddr("203.0.113.7")
-	ifis := []net.Interface{{Index: 3, Name: "en0", Flags: net.FlagUp}}
+	ifis := []net.Interface{{Index: 3, Name: "ppp0", Flags: net.FlagUp | net.FlagPointToPoint}}
 	const own = unix.RTF_HOST | unix.RTF_STATIC | unix.RTF_PROTO1 | unix.RTF_PROTO2
 	for _, tc := range []struct {
 		flags, index int
@@ -235,7 +239,7 @@ func TestTunDarwinMeshBypassDirectCleanup(t *testing.T) {
 		remove       bool
 	}{
 		{own, 3, &route.LinkAddr{Index: 3}, true},
-		{own, 3, &route.LinkAddr{Index: 3, Name: "en0"}, true},
+		{own, 3, &route.LinkAddr{Index: 3, Name: "ppp0"}, true},
 		{own, 4, &route.LinkAddr{Index: 3}, false},
 		{own, 3, &route.LinkAddr{Index: 4}, false},
 		{own, 3, &route.LinkAddr{Index: 3, Name: "en1"}, false},
@@ -248,22 +252,23 @@ func TestTunDarwinMeshBypassDirectCleanup(t *testing.T) {
 		{own &^ unix.RTF_PROTO1, 3, &route.LinkAddr{Index: 3}, false},
 		{own &^ unix.RTF_PROTO2, 3, &route.LinkAddr{Index: 3}, false},
 	} {
-		rows := []route.Message{darwinMeshRoute(3, 0, "203.0.113.0/24", "")}
-		var deletes int
+		rows := []route.Message{darwinMeshRoute(3, 0, "0.0.0.0/0", "")}
+		var adds, deletes int
 		cleanup, err := darwinTunMeshBypass("utun53", ip, ifis, func() ([]route.Message, error) {
 			return rows, nil
 		}, func(cmd string, args ...string) (string, error) {
 			switch cmd + " " + strings.Join(args, " ") {
-			case "route -n add -host -proto1 -proto2 203.0.113.7 -interface en0":
-			case "route -n delete -host 203.0.113.7 -interface en0":
+			case "route -n add -host -proto1 -proto2 203.0.113.7 -interface ppp0":
+				adds++
+			case "route -n delete -host 203.0.113.7 -interface ppp0":
 				deletes++
 			default:
 				t.Fatalf("unexpected command %s %v", cmd, args)
 			}
 			return "", nil
 		})
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || cleanup == nil || adds != 1 {
+			t.Fatalf("point-to-point install: %v, adds=%d", err, adds)
 		}
 		row := darwinMeshRoute(tc.index, tc.flags, "203.0.113.7/32", "")
 		row.Addrs[unix.RTAX_GATEWAY] = tc.gateway
@@ -276,6 +281,97 @@ func TestTunDarwinMeshBypassDirectCleanup(t *testing.T) {
 		if deletes != btoi(tc.remove) {
 			t.Fatalf("%+v: deletes=%d", tc, deletes)
 		}
+	}
+}
+
+func TestTunDarwinMeshBypassDirectCleanup(t *testing.T) {
+	ip := netip.MustParseAddr("203.0.113.7")
+	ifis := []net.Interface{
+		{Index: 3, Name: "en0", Flags: net.FlagUp | net.FlagBroadcast},
+		{Index: 4, Name: "en1", Flags: net.FlagUp},
+		{Index: 5, Name: "utun53", Flags: net.FlagUp},
+		{Index: 6, Name: "utun9", Flags: net.FlagUp},
+	}
+	const host = "203.0.113.7/32"
+	const cloning = unix.RTF_CLONING | unix.RTF_STATIC
+	direct := darwinMeshRoute(3, unix.RTF_CLONING, "203.0.113.0/24", "")
+	via := darwinMeshRoute(4, 0, "203.0.0.0/16", "192.0.2.1")
+	gateway := darwinMeshRoute(3, 0, "0.0.0.0/0", ip.String())
+	clone := darwinMeshRoute(3, cloning, host, "")
+	otherClone := darwinMeshRoute(4, cloning, host, "")
+	scoped := darwinMeshRoute(4, unix.RTF_IFSCOPE|unix.RTF_HOST|unix.RTF_STATIC, host, "192.0.2.1")
+	hostOnly := darwinMeshRoute(3, unix.RTF_HOST|unix.RTF_STATIC, host, "")
+	hostOnly.Addrs = hostOnly.Addrs[:1]
+	badLink := darwinMeshRoute(3, cloning, host, "")
+	badLink.Addrs[unix.RTAX_GATEWAY] = &route.LinkAddr{Index: 4}
+	badGateway := darwinMeshRoute(3, cloning, host, "")
+	badGateway.Addrs[unix.RTAX_GATEWAY] = &route.Inet4Addr{}
+	split := darwinMeshRoute(5, 0, "128.0.0.0/1", "")
+	capture := darwinMeshRoute(5, 0, "203.0.113.0/25", "")
+	for _, tc := range []struct {
+		name    string
+		rows    []route.Message
+		wantErr string
+	}{
+		{"direct", []route.Message{via, direct}, ""},
+		{"direct first", []route.Message{direct, via}, ""},
+		{"split defaults", []route.Message{darwinMeshRoute(5, 0, "0.0.0.0/1", ""), direct, split}, ""},
+		{"on-link gateway", []route.Message{gateway, split, direct}, ""},
+		{"gateway without direct route", []route.Message{gateway}, "no direct route"},
+		{"gateway under capture", []route.Message{gateway, capture, direct}, "utun53"},
+		{"system clone", []route.Message{clone}, ""},
+		{"gateway with clone only", []route.Message{clone, gateway}, ""},
+		{"router clone", []route.Message{gateway, direct, clone, capture}, ""},
+		{"broadcast default before capture", []route.Message{darwinMeshRoute(3, 0, "0.0.0.0/0", "")}, "/1"},
+		{"broadcast half before capture", []route.Message{darwinMeshRoute(3, 0, "128.0.0.0/1", "")}, "/1"},
+		{"broadcast more specific", []route.Message{darwinMeshRoute(3, 0, "192.0.0.0/2", "")}, ""},
+		{"unrelated capture", []route.Message{direct, darwinMeshRoute(5, 0, "203.0.113.128/25", "")}, ""},
+		{"longer capture", []route.Message{direct, capture, split}, "203.0.113.0/25 on utun53"},
+		{"equal capture", []route.Message{darwinMeshRoute(5, 0, "203.0.113.0/24", ""), direct}, "203.0.113.0/24 on utun53"},
+		{"other tun capture", []route.Message{direct, darwinMeshRoute(6, 0, "203.0.113.0/26", "")}, "utun9"},
+		{"static host", []route.Message{direct, darwinMeshRoute(3, cloning|unix.RTF_HOST, host, "")}, "already exists"},
+		{"host without gateway field", []route.Message{direct, hostOnly}, "already exists"},
+		{"static network", []route.Message{direct, darwinMeshRoute(3, unix.RTF_STATIC, host, "")}, "already exists"},
+		{"non-static clone", []route.Message{direct, darwinMeshRoute(3, unix.RTF_CLONING, host, "")}, "already exists"},
+		{"scoped clone", []route.Message{direct, darwinMeshRoute(3, cloning|unix.RTF_IFSCOPE, host, "")}, "already exists"},
+		{"gateway route", []route.Message{direct, darwinMeshRoute(3, cloning, host, "192.0.2.1")}, "already exists"},
+		{"non-link gateway", []route.Message{direct, badGateway}, "already exists"},
+		{"clone and conflicting host", []route.Message{clone, darwinMeshRoute(3, unix.RTF_HOST|unix.RTF_STATIC, host, "")}, "already exists"},
+		{"wrong link", []route.Message{direct, badLink}, "already exists"},
+		{"clone on other interface", []route.Message{otherClone, direct, capture}, ""},
+		{"clone after other gateway", []route.Message{via, clone, scoped}, ""},
+		{"scope on clone interface", []route.Message{scoped, direct, otherClone}, "scoped route already exists on en1"},
+		{"clone and tun host", []route.Message{direct, otherClone, darwinMeshRoute(5, unix.RTF_HOST, host, "")}, "already exists"},
+		{"two clones", []route.Message{clone, otherClone}, "already exists"},
+		{"tun host", []route.Message{direct, darwinMeshRoute(5, cloning, host, "")}, "already exists"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			cleanup, err := darwinTunMeshBypass("utun53", ip, ifis, func() ([]route.Message, error) {
+				reads++
+				return tc.rows, nil
+			}, func(cmd string, args ...string) (string, error) {
+				t.Fatalf("unexpected command %s %v", cmd, args)
+				return "", nil
+			})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || cleanup != nil {
+					t.Fatalf("want rejection containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil || cleanup == nil {
+				t.Fatalf("expected no-op cleanup, got %v", err)
+			}
+			for range 2 {
+				if err := cleanup(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if reads != 1 {
+				t.Fatalf("read route table %d times", reads)
+			}
+		})
 	}
 }
 

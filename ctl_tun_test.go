@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -175,6 +176,11 @@ func TestCtlTunRefresh(t *testing.T) {
 }
 
 func TestCtlTunKeepEnabled(t *testing.T) {
+	help := runCtl(nil, 0, "help", "join")
+	help.check(t, 0)
+	if !strings.Contains(help.out, "Linux and macOS") || strings.Contains(help.out, "Linux only") {
+		t.Error("missing mesh TUN platforms in join help")
+	}
 	const lan = "10.201.0.0/16"
 	result := ctlRouteResult(ConsoleGrant{Roles: []string{"access"}})
 	result.Groups[0].LAN = lan
@@ -188,7 +194,29 @@ func TestCtlTunKeepEnabled(t *testing.T) {
 	}))
 	defer srv.Close()
 	path := filepath.Join(t.TempDir(), "laptop.yaml")
-	runCtl(srv, 5*time.Second, "join", srv.URL, path, "--tun").check(t, 0)
+	checkNotice := func(out ctlOutput, enabled bool) {
+		t.Helper()
+		out.check(t, 0)
+		if !strings.Contains(out.err, "Linux and macOS") || !strings.Contains(out.err, "No system routes or DNS settings were changed") {
+			t.Error("missing mesh TUN platform or system changes notice")
+		}
+		switch {
+		case runtime.GOOS != "linux" && runtime.GOOS != "darwin":
+			if !strings.Contains(out.err, "unsupported") || strings.Contains(out.err, "stays enabled") {
+				t.Error("missing unsupported platform warning")
+			}
+		case enabled:
+			if !strings.Contains(out.err, "stays enabled (enabled: true)") || strings.Contains(out.err, "enabled: false") {
+				t.Error("missing enabled TUN notice")
+			}
+		default:
+			if !strings.Contains(out.err, "enabled: false") || !strings.Contains(out.err, "enabled: true") ||
+				!strings.Contains(out.err, "root") || strings.Contains(out.err, "systemd-resolved") != (runtime.GOOS == "linux") {
+				t.Error("incorrect platform prerequisites for disabled TUN")
+			}
+		}
+	}
+	checkNotice(runCtl(srv, 5*time.Second, "join", srv.URL, path, "--tun"), false)
 	staged := string(must(os.ReadFile(path)))
 	checkCtlTun(t, path, true, lan)
 	for _, line := range []string{"  - enabled: true\n    mesh: true\n", "  - mesh: true\n"} {
@@ -197,7 +225,7 @@ func TestCtlTunKeepEnabled(t *testing.T) {
 			t.Fatal("generated TUN block changed")
 		}
 		writeNetFile(t, path, edited)
-		runCtl(srv, 5*time.Second, "join", "--refresh", srv.URL, path).check(t, 0)
+		checkNotice(runCtl(srv, 5*time.Second, "join", "--refresh", srv.URL, path), true)
 		if got := string(must(os.ReadFile(path))); got != strings.Replace(staged, "enabled: false", "enabled: true", 1) {
 			t.Fatal("refresh turned off an enabled TUN")
 		}
@@ -211,7 +239,7 @@ func TestCtlTunKeepEnabled(t *testing.T) {
 		t.Fatal("missing warning about the removed TUN")
 	}
 	result.Groups[0].LAN = lan
-	runCtl(srv, 5*time.Second, "join", "--refresh", srv.URL, path).check(t, 0)
+	checkNotice(runCtl(srv, 5*time.Second, "join", "--refresh", srv.URL, path), false)
 	if string(must(os.ReadFile(path))) != staged {
 		t.Fatal("restored TUN is not disabled")
 	}

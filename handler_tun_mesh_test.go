@@ -15,6 +15,23 @@ import (
 	"testing"
 )
 
+func TestTunMeshDeviceName(t *testing.T) {
+	want := "tun%d"
+	if runtime.GOOS == "darwin" {
+		want = "utun"
+	}
+	for _, mesh := range []bool{false, true} {
+		cfg := TunConfig{Mesh: mesh}
+		if got := cfg.deviceName(); got != want {
+			t.Errorf("mesh=%t: default device name = %q, want %q", mesh, got, want)
+		}
+		cfg.Name = "utun53"
+		if got := cfg.deviceName(); got != cfg.Name {
+			t.Errorf("mesh=%t: device name = %q, want %q", mesh, got, cfg.Name)
+		}
+	}
+}
+
 func TestTunMeshPreview(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "preview.yaml")
@@ -25,21 +42,32 @@ func TestTunMeshPreview(t *testing.T) {
 	}
 	h := TunHandler{Config: cfg.Tun[0], Dialers: map[string]Dialer{"net": new(HTTPDialer)}}
 	h.Config.Enabled = nil
-	// A second preflight error keeps this test away from device setup even
-	// if the mesh guard is removed.
+	// A supported platform must reach the snapshot, never device setup.
+	supported := runtime.GOOS == "linux" || runtime.GOOS == "darwin"
+	stop := errors.New("stop at snapshot")
+	h.meshPin = new(tunMeshPin)
+	h.meshSnapshot = func() ([]tunMeshSubnet, error) { return nil, stop }
 	h.Config.CaptivePortalProbeURL = "invalid"
-	if err := h.Load(t.Context()); err == nil || errors.Is(err, errors.ErrUnsupported) != (runtime.GOOS != "linux") {
-		t.Fatal("expected mesh rejection before normal TUN setup", err)
+	want := errTunMeshUnsupported
+	if supported {
+		want = stop
 	}
-	// A second block from an overlay must fail before startup can install a fence.
+	if err := h.Load(t.Context()); !errors.Is(err, want) {
+		t.Errorf("mesh load: got %v, want %v", err, want)
+	}
+	// Check active overlays before startup can install a fence.
 	overlay := filepath.Join(dir, "preview.d")
 	if err := os.Mkdir(overlay, 0700); err != nil {
 		t.Fatal(err)
 	}
 	for _, enabled := range []string{"", "    enabled: true\n"} {
 		writeNetFile(t, filepath.Join(overlay, "active.yaml"), "tun:\n  - mesh: true\n"+enabled+"    killswitch: true\n    routes: ['0.0.0.0/0']\n")
-		if _, err := NewConfig(path); runtime.GOOS == "linux" && err != nil || runtime.GOOS != "linux" && !errors.Is(err, errors.ErrUnsupported) {
-			t.Fatal("unexpected platform check during config loading", err)
+		if cfg, err := NewConfig(path); supported {
+			if err != nil || len(cfg.Tun) != 2 || !cfg.Tun[1].Mesh {
+				t.Errorf("active mesh overlay rejected or missing: %v", err)
+			}
+		} else if !errors.Is(err, errTunMeshUnsupported) {
+			t.Errorf("active mesh overlay: got %v, want unsupported", err)
 		}
 	}
 }

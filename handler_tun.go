@@ -166,10 +166,20 @@ func (tc *TunConfig) checkKillswitch() error {
 	return nil
 }
 
+// Mesh TUN requires verified entry bypass and split DNS on each platform.
+const tunMeshSupported = runtime.GOOS == "linux" || runtime.GOOS == "darwin"
+
 var errTunMeshUnsupported = fmt.Errorf("tun mesh platform protections are not ready: %w", errors.ErrUnsupported)
 
 func (tc *TunConfig) addressPrefix() (netip.Prefix, error) {
 	return netip.ParsePrefix(cmp.Or(strings.TrimSpace(tc.Address), "198.18.0.1/15"))
+}
+
+func (tc *TunConfig) deviceName() string {
+	if runtime.GOOS == "darwin" {
+		return cmp.Or(tc.Name, "utun")
+	}
+	return cmp.Or(tc.Name, "tun%d")
 }
 
 type tunMeshSubnet struct {
@@ -862,8 +872,7 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		return err
 	}
 	if h.Config.Mesh {
-		// Routing and split DNS are verified on Linux only.
-		if runtime.GOOS != "linux" {
+		if !tunMeshSupported {
 			return errTunMeshUnsupported
 		}
 		if err := h.loadMeshRoutes(); err != nil {
@@ -966,7 +975,7 @@ func (h *TunHandler) Load(ctx context.Context) error {
 	}
 
 	h.mtu.Store(int64(cmp.Or(h.Config.MTU, map[bool]int{false: 9000, true: 4064}[runtime.GOOS == "darwin"])))
-	h.device, err = tun.CreateTUN(cmp.Or(h.Config.Name, "tun%d"), int(h.mtu.Load()))
+	h.device, err = tun.CreateTUN(h.Config.deviceName(), int(h.mtu.Load()))
 	if err != nil {
 		return err
 	}

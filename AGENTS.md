@@ -85,9 +85,10 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   names through the unrestricted subnet dialer, even when DNS resolves them
   to an approved prefix.
 - `join --tun` stages a disabled mesh TUN alongside the existing proxy.
-  Refresh keeps the operator's `enabled` value. Mesh TUN starts on Linux only.
-  Keep both platform checks (`NewConfig` and `TunHandler.Load`) until macOS and
-  Windows routing and split DNS are verified on real systems.
+  Refresh keeps the operator's `enabled` value. Mesh TUN runs on Linux and
+  macOS as root. Linux also requires systemd-resolved. Keep both platform
+  checks (`NewConfig` and `TunHandler.Load`). Do not enable Windows until
+  routing and split DNS are verified on real systems.
   Only opt-in device responses include `tun_routes`. Derive these from the
   same snapshot as `available_routes`, excluding the requesting gateway by
   address even when it publishes aliases. Preserve the distinction between
