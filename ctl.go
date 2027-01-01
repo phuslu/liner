@@ -48,6 +48,7 @@ var ctlCommands = []ctlCommand{
 	{"list pending", "List pending joins and changes with current grants. --group does not filter this list.", "[--group GROUP]", "group", "list pending", 0},
 	{"list groups", "List network subnets, utilization and address conflicts.", "[--group GROUP]", "group", "list groups", 0},
 	{"list routes", "List approved routes and full exits, including offline devices.", "", "", "list routes", 0},
+	{"list learned", "List names learned from relays and name conflicts.", "", "", "list learned", 0},
 	{"list keys", "List public join key IDs, bindings, expiration and usage.", "", "", "list keys", 0},
 	{"key create", "Issue a single-use join key and save it in a new private file.",
 		"--name NAME --role ROLE [--group GROUP] [--address IP] [--port P[,P]] [--route CIDR[,...]] [--exit] [--exit-port P] [--allow ITEMS|'*'|''] [--ttl DURATION] --out PATH",
@@ -675,6 +676,7 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 	var pending consoleList[consolePending]
 	var groups consoleList[consoleGroup]
 	var exits consoleList[consoleRoute]
+	var learned consoleLearnedRoutes
 	var keys consoleList[consoleKeyInfo]
 	var create consoleKeyRequest
 	var issued consoleResult[consoleKeyResult]
@@ -692,6 +694,10 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 		out = &groups
 	case "routes":
 		out = &exits
+	case "learned":
+		// Older entries return only items.
+		learned.Learned, learned.Conflicts = []consoleLearnedRoute{}, []consoleRelayConflict{}
+		action, out = "routes", &learned
 	case "keys":
 		out = &keys
 	case "key create":
@@ -863,6 +869,20 @@ func (c *ctlRun) admin(roles []string, ports []uint16, routes []string) *ctlErro
 		}
 		c.print(groups.Items, table.String())
 	case "routes":
+		if c.cmd == "list learned" {
+			table.WriteString("NAME\tNEXT_HOP\tHOPS\tPATH\n")
+			for _, r := range learned.Learned {
+				fmt.Fprintf(&table, "%s\t%s\t%d\t%s\n", r.Name, r.NextHop, r.Hops, strings.Join(r.Path, ","))
+			}
+			if len(learned.Conflicts) != 0 {
+				table.WriteString("\nCONFLICTS\nNAME\tNEXT_HOP\tOWNER\n")
+				for _, r := range learned.Conflicts {
+					fmt.Fprintf(&table, "%s\t%s\t%s\n", r.Name, r.NextHop, r.Owner)
+				}
+			}
+			c.print(learned, table.String())
+			break
+		}
 		table.WriteString("NAME\tROUTES\tEXIT_NODE\tEXIT_PORT\tONLINE\n")
 		for _, r := range exits.Items {
 			fmt.Fprintf(&table, "%s\t%s\t%t\t%d\t%t\n", r.Name, strings.Join(r.Routes, ","), r.ExitNode, r.ExitPort, r.Online)

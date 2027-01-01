@@ -206,6 +206,14 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   gateway declarations and exit policies in real addresses. Advertise the
   visible prefix to access clients. Authorize the selected gateway before
   translating the destination and never route the translated address again.
+- Only administrators grant `relay`. Fix `relay_port` at the first grant
+  and reserve it even after revocation. A child's `export` cannot expand
+  the parent's grant; check export again on each relayed CONNECT.
+- Keep learned names in memory only. Local devices win even offline, then
+  explicit relay grants, then `*`. Never fall back to an exit. Start with
+  eight hops and subtract one when relaying to another relay.
+- A tunnel's `NetRelayHandler` trusts that specific parent session. Never
+  accept relayed streams through a shared `MemoryListener`.
 - Mesh handlers take the peer IP from `ri.RemoteAddr.Addr()`, never `RealIP`.
 - An optional group `lan` maps IPv4 host bits to the group's internal subnet
   at the entry. Keep the mapping out of the device table. A LAN match stays

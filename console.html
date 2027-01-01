@@ -31,7 +31,8 @@ button,select,input{font:inherit;padding:6px 10px;background:white;color:inherit
 button,select{cursor:pointer}
 button:hover{background:#e7f5f1}
 button.primary{background:#076858;color:white;border-color:#076858}
-button.danger,#error,#notice{color:#af3426}
+button.danger,#error,#notice,#conflicts,#conflicts th{color:#af3426}
+#conflicts{border-color:#c65643;background:#fff6f3}
 button:disabled{opacity:.5}
 p{margin:0;color:#647284}
 section>p{padding:18px}
@@ -57,6 +58,9 @@ footer{padding:16px 0 36px;color:#647284}
 <section id="services"></section>
 <div class="bar"><h2>路由</h2><small>命中离线网段时连接失败，不会改走全量出口</small></div>
 <section id="routes"></section>
+<div class="bar"><h2>学到的名字</h2><small>仅支持代理按名字访问 · 路径从服务所在入口到下一跳</small></div>
+<section id="conflicts" hidden></section>
+<section id="learned"></section>
 <div class="bar"><h2>加入密钥</h2><button class="primary" id="issue">签发密钥</button></div>
 <section id="keys"></section>
 <div class="bar"><h2>地址池</h2><small>使用量含静态保留、密钥预留和排空中的地址</small></div>
@@ -87,7 +91,7 @@ function el(tag,text){
  return e
 }
 const labels={approve:'批准',deny:'拒绝',set:'修改',revoke:'吊销',keys:'签发','keys/revoke':'作废'}
-const errors={unauthorized:'登录已过期，请刷新页面',forbidden:'没有操作权限或来源不符',conflict:'名称、地址或路由冲突，地址池已满，或申请已处理',invalid:'请检查分组、地址、角色、端口、路由和访问范围',not_found:'记录不存在',internal:'写入失败，请检查入口日志',too_early:'握手尚未完成，请稍后再操作'}
+const errors={unauthorized:'登录已过期，请刷新页面',forbidden:'没有操作权限或来源不符',conflict:'名称、地址、路由或中继授权冲突，地址池已满，或申请已处理',invalid:'请检查分组、地址、角色、端口、路由、中继授权和访问范围',not_found:'记录不存在',internal:'写入失败，请检查入口日志',too_early:'握手尚未完成，请稍后再操作'}
 async function api(path,body){
  const resp=await fetch('/console/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})
  const data=await resp.json()
@@ -146,8 +150,8 @@ function showDevices(){
   box.ontoggle=()=>{if(box.isConnected)box.open?collapsed.delete(g.name):collapsed.add(g.name)}
   box.append(el('summary',g.name+' · '+list.length))
   const root=el('div')
-  table(root,'设备 地址 角色 授权端口 访问范围 选用出口 登记 最近认证 来源 操作',list.map(d=>[
-   d.name,d.address,d.roles.join(', '),d.ports.join(', '),d.allow||'拒绝全部',d.exit||'',
+  table(root,'设备 地址 角色 授权端口 访问范围 选用出口 中继授权 中继端口 登记 最近认证 来源 操作',list.map(d=>[
+   d.name,d.address,d.roles.join(', '),d.ports.join(', '),d.allow||'拒绝全部',d.exit||'',d.relay||'',d.relay_port||'',
    (d.online?'在线':'离线')+(d.forcing?' · 强制关闭中 '+d.forcing:''),date(d.last_auth),d.remote_ip||'',buttons(d,'set','revoke')
   ]),'暂无设备')
   box.append(root)
@@ -185,6 +189,14 @@ async function refresh(){
   table($('routes'),'出口设备 路由网段 全量出口 出口端口 登记',r.items.map(v=>[
    v.name,cidrs(v),v.exit_node?'是':'否',v.exit_port,v.online?'在线':'离线'
   ]),'暂无已批准的出口')
+  const conflicts=r.conflicts||[]
+  $('conflicts').hidden=!conflicts.length
+  table($('conflicts'),'同名冲突 被忽略的下一跳 归属',conflicts.map(v=>[
+   v.name,v.next_hop,v.owner==='local'?'本级 (local)':v.owner
+  ]))
+  table($('learned'),'名字 下一跳 跳数 路径',(r.learned||[]).map(v=>[
+   v.name,v.next_hop,v.hops,v.path.join(' → ')
+  ]),'暂无学到的名字')
   table($('keys'),'公开ID 设备 分组 预留地址 角色 端口 路由网段 全量出口 出口端口 访问范围 状态 过期时间 操作',k.items.map(v=>{
    const status=v.used?'已使用':v.revoked?'已作废':Date.parse(v.expires)<=Date.now()?'已过期':'可用'
    return [v.id,v.name,v.group,v.address,v.roles.join(', '),v.ports?.join(', ')||'',cidrs(v),v.exit_node?'是':'否',
@@ -218,7 +230,7 @@ function edit(action,item){
   if(tip)fields.append(el('small',tip))
   return e
  }
- let name,group,address,roles,ports,allow,routes,full,exit,exitPort,ttl
+ let name,group,address,roles,ports,allow,routes,full,exit,exitPort,ttl,relay
  if(approve||set||issue){
   if(approve||issue){
    name=field('设备名',item.name||item.host||'')
@@ -244,6 +256,10 @@ function edit(action,item){
   if(item.exit_port)field('出口端口',item.exit_port).readOnly=true
   if(item.routes?.length)routes=field('路由网段',item.routes.join(','),null,'逗号分隔，真实网段只能收窄。用「真实网段 via 等长别名网段」设置别名。留空收回全部网段。')
   if(item.exit_node)full=field('提供全量出口','是',['是','否'],set?'关闭会清除所有设备对该出口的选择。':'')
+  if(set&&item.roles.includes('service')){
+   relay=field('中继授权',item.relay||'',null,'用 | 分隔设备名，如 db|app，不支持分组。* 接受所有未被占用的名字，留空收回授权。')
+   if(item.relay_port)fields.append(el('small','固定中继端口：'+item.relay_port))
+  }
   if(set&&item.roles.includes('access')){
    exit=field('选用全量出口',item.exit||'none',['none',...devices.filter(d=>d.exit_node).map(d=>d.name)],'所选设备必须在访问范围内。')
    exit.options[0].text='不使用'
@@ -279,6 +295,15 @@ function edit(action,item){
     if(!exitPort.disabled&&exitPort.value)data.exit_port=Number(exitPort.value)
    }
    if(exit&&exit.value!==(item.exit||'none'))data.exit=exit.value
+   if(relay&&relay.value!==(item.relay||'')){
+    const v=relay.value
+    if(v&&v!=='*'&&v.split('|').some(n=>['none','exit','relay'].includes(n)||!/^[a-z0-9][a-z0-9-]{0,62}$/.test(n)||n.endsWith('-'))){
+     $('error').textContent='中继授权只接受用 | 分隔的设备名、* 或空值。设备名须为 1–63 位小写字母、数字或内部连字符，不能用 none、exit、relay。'
+     return
+    }
+    if(v==='*'&&!confirm('允许 '+item.name+' 通告所有未被本级设备或其他中继显式占用的名字？'))return
+    data.relay=v
+   }
    if(set&&Object.keys(data).length===1){$('error').textContent='尚未修改任何字段';return}
   }
   $('submit').disabled=$('cancel').disabled=true

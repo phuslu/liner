@@ -250,3 +250,28 @@ func TestConsoleTunRoutes(t *testing.T) {
 		t.Fatal("expected explicit empty TUN routes with only a self alias")
 	}
 }
+
+func TestConsoleRoutesLearned(t *testing.T) {
+	h := testAdvertiseConsole(t)
+	const exits = `[{"name":"nas","routes":[],"exit_node":true,"exit_port":3128,"online":false}]`
+	check := func(learned, conflicts string) {
+		t.Helper()
+		raw := consoleAPI(t, h, "routes", "", 200)
+		var out map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &out); err != nil || string(out["items"]) != exits ||
+			string(out["learned"]) != learned || string(out["conflicts"]) != conflicts {
+			t.Fatal(raw)
+		}
+	}
+	check(`[]`, `[]`)
+	testOnlineRelay(t, h.State, "nas", testRelaySession)
+	testOnlineRelay(t, h.State, "box", testRelaySession)
+	consoleCheck(t, h, advertiseRequest("nas", advertiseBody(1, testDBRoute)), 204)
+	consoleCheck(t, h, advertiseRequest("box", advertiseBody(1, testDBRoute,
+		`{"name":"nas","hops":1,"path":["branch.example"]}`,
+		`{"name":"app","hops":2,"path":["leaf.example","branch.example"]}`)), 204)
+	check(`[{"name":"app","next_hop":"box","hops":2,"path":["leaf.example","branch.example"]},{"name":"db","next_hop":"nas","hops":1,"path":["child.example"]}]`,
+		`[{"name":"db","next_hop":"box","owner":"nas"},{"name":"nas","next_hop":"box","owner":"local"}]`)
+	consoleAPI(t, h, "set", `{"name":"box","relay":""}`, 200)
+	check(`[{"name":"db","next_hop":"nas","hops":1,"path":["child.example"]}]`, `[]`)
+}

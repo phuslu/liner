@@ -404,6 +404,7 @@ func (h *NetRelayHandler) advertise(ctx context.Context, client *http.Client, di
 		if attempt == 0 && time.Now().Before(keepalive) && slices.EqualFunc(previous, routes, func(a, b netAdvertisedRoute) bool {
 			return a.Name == b.Name && slices.Equal(a.Path, b.Path)
 		}) {
+			next = time.Now().Add(time.Second)
 			continue
 		}
 		seq++

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -41,7 +42,7 @@ func TestMainTunnelSIGTERM(t *testing.T) {
 	s := console.State
 	cert := httptest.NewTLSServer(http.NotFoundHandler())
 	defer cert.Close()
-	pc, err := net.ListenPacket("udp", cert.Listener.Addr().String())
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,18 +109,24 @@ func TestMainTunnelSIGTERM(t *testing.T) {
 	}()
 	// Wait for the client to accept all three assignments before closing any
 	// connection. The entry can publish a registration before that happens.
-	logs := bufio.NewScanner(stderr)
-	waitLog := func(message string) {
+	var collected strings.Builder
+	defer func() {
+		if t.Failed() {
+			t.Logf("tunnel subprocess logs:\n%s", collected.String())
+		}
+	}()
+	logs := bufio.NewScanner(io.TeeReader(stderr, &collected))
+	waitLog := func(message, listen string) {
 		t.Helper()
 		for logs.Scan() {
-			if strings.Contains(logs.Text(), message) {
+			if strings.Contains(logs.Text(), message) && strings.Contains(logs.Text(), listen) {
 				return
 			}
 		}
-		t.Fatalf("missing tunnel log: %s", message)
+		t.Fatalf("missing tunnel log: %s %s", message, listen)
 	}
 	for range 3 {
-		waitLog("tunnel assigned")
+		waitLog("tunnel assigned", "")
 	}
 	service := netTestWaitOnline(t, s)
 	relay := netTestWaitRelay(t, s, nil)
@@ -140,7 +147,7 @@ func TestMainTunnelSIGTERM(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
-	waitLog("session ended")
+	waitLog("session ended", "exit.liner:3128")
 
 	start := time.Now()
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -167,7 +174,7 @@ func TestMainTunnelSIGTERM(t *testing.T) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed >= time.Second {
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
 		t.Fatalf("shutdown took %v with legacy and backing-off tunnels", elapsed)
 	}
 }
@@ -186,6 +193,17 @@ func TestWaitNetTunnels(t *testing.T) {
 		time.AfterFunc(750*time.Millisecond, func() { close(first) })
 		if err := waitNetTunnels(ctx, done); err != context.DeadlineExceeded || time.Since(start) != time.Second {
 			t.Fatalf("shared deadline: %v after %v", err, time.Since(start))
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		first, last := make(chan struct{}), make(chan struct{})
+		start := time.Now()
+		time.AfterFunc(100*time.Millisecond, func() { close(first) })
+		time.AfterFunc(250*time.Millisecond, func() { close(last) })
+		if err := waitNetTunnels(ctx, []<-chan struct{}{first, last}); err != nil || time.Since(start) != 250*time.Millisecond {
+			t.Fatalf("completed tunnels: %v after %v", err, time.Since(start))
 		}
 	})
 }

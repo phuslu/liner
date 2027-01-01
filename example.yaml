@@ -197,7 +197,8 @@ https:
           tiny_auth: auth.example.org
           admin_table: admins.csv
           # Optional device columns are routes (IPv4 CIDRs separated by |),
-          # exit_node (0 or 1), exit (device name) and exit_port (default 3128).
+          # exit_node (0 or 1), exit (device name), exit_port (default 3128),
+          # relay and relay_port (see the child entry example below).
           # An exit registers exit.liner:<exit_port> separately from services.
           device_table: devices.csv
           default_allow: '*'
@@ -218,6 +219,54 @@ https:
             # to home. This does not install client routes.
             home: {subnet: 240.1.0.0/16, expose: false, reserved: {nas: 240.1.0.10}}
             work: {subnet: 240.2.0.0/16}
+# Automatic name routing: net.example.org (above) <- branch.example.org.
+# On the parent, use an enrolled service device named branch with a free
+# service slot. Only the parent administrator can authorize imports:
+#   liner ctl set branch --relay 'app|db'
+#   liner ctl list devices
+# Use its fixed RELAY_PORT below (first free port from 3129). To revoke:
+#   liner ctl set branch --relay ''
+# Explicit grants must be disjoint. At most one relay may take unclaimed
+# names with --relay '*' --yes. Local devices win even when offline.
+#
+# For two levels, enroll app and db at branch and start their service tunnels.
+# Separate child configuration (not another console in this process).
+# Use the branch device token from enrollment, not an administrator token.
+# Keep this file private. Do not set proxy_pass on a relay tunnel.
+# dialer:
+#   parent: https://branch.liner:REPLACE_WITH_DEVICE_TOKEN@net.example.org:443
+# https:
+#   - listen: [':443']
+#     server_name: ['branch.example.org']
+#     tunnel: {enabled: true}
+#     web:
+#       - location: /console/
+#         console:
+#           enabled: true
+#           admin_table: admins.csv
+#           device_table: devices.csv
+#           subnet: 240.129.0.0/16
+#           export: 'app|db'
+# tunnel:
+#   - remote_listen: ['relay.liner:3129']
+#     dialer: parent
+#
+# Omitted or empty export publishes nothing. Only online services and
+# learned names matching export are announced. Even with an HTTP/3 tunnel,
+# announcements use the parent's HTTPS management API over TCP on the same
+# port; UDP-only entries cannot use automatic routing. Each child advertises
+# up to 1024 names (64 KiB per snapshot, truncated in name order).
+#
+# For three levels, register app at branch and db at leaf.example.org.
+# At branch, authorize its service device leaf: liner ctl set leaf --relay db
+# At leaf, repeat the child config with its own server_name and tables,
+# export: 'db', the leaf device credentials at branch.example.org and the
+# relay_port assigned by branch. Keep db in both branch export and the
+# parent's grant. Use a unique server_name at each level. At the parent:
+#   liner ctl list learned  # app via branch: 1 hop; db via branch: 2 hops
+# An access device needs the name or '*' in allow_names (@groups are local).
+# Connect through its explicit proxy by name, e.g. db.liner:5432. Learned
+# names have no local address and are not covered by mesh TUN.
 http:
   - listen: [':123']
     server_name: ['127.0.0.1', '192.168.50.7']

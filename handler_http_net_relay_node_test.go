@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -448,7 +449,38 @@ func TestNetRelayNodeAdvertiseLimits(t *testing.T) {
 					}
 					if seq == 1 {
 						first = body
-						time.Sleep(30 * time.Second)
+						// Changing only the truncated tail still costs a full rebuild.
+						changeTail := func(node string) {
+							next := maps.Clone(learned)
+							next[fmt.Sprintf("pc%04d", total-1)] = netLearnedRoute{path: []string{node}}
+							s.mu.Lock()
+							s.learned.Store(&next)
+							s.notifyExportLocked()
+							s.mu.Unlock()
+						}
+						// exportRoutes subscribes again only when it recomputes.
+						recomputed := func() bool {
+							synctest.Wait()
+							s.mu.Lock()
+							defer s.mu.Unlock()
+							return s.exportChanged != nil
+						}
+						keepalive := time.Now().Add(30 * time.Second)
+						changeTail("first.example")
+						time.Sleep(time.Second)
+						if !recomputed() || len(posts) != 0 {
+							t.Fatal("expected one unchanged recomputation without a POST")
+						}
+						changeTail("second.example")
+						time.Sleep(time.Second - time.Nanosecond)
+						if recomputed() {
+							t.Fatal("recomputed unchanged snapshot within one second")
+						}
+						time.Sleep(time.Nanosecond)
+						if !recomputed() || len(posts) != 0 {
+							t.Fatal("expected a fresh computation after one second without a POST")
+						}
+						time.Sleep(time.Until(keepalive))
 					} else if !bytes.Equal(body, bytes.Replace(first, []byte(`"seq":1`), []byte(`"seq":2`), 1)) {
 						t.Fatal("unstable keepalive snapshot")
 					}

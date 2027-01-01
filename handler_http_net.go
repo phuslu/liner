@@ -988,9 +988,10 @@ type netState struct {
 	quic          map[*quic.Conn]*netRegistration
 	draining      list.List
 	occupied      map[netip.Addr]int
-	conflicts     map[netRelayConflict]string
-	learnedCount  int                       // Before truncation.
-	relayLimits   map[string]*netRelayLimit // Per device, across relay reconnects.
+	conflicts     map[netRelayConflict]string // Complete, immutable routes view.
+	conflictLogs  map[netRelayConflict]string // Conflicts already reported for the current owner.
+	learnedCount  int                         // Before truncation.
+	relayLimits   map[string]*netRelayLimit   // Per device, across relay reconnects.
 }
 
 type netAccount struct {
@@ -1525,8 +1526,14 @@ func (s *netState) rebuildLearnedLocked(reason string) bool {
 	}
 	s.learnedCount = count
 	prev := s.learned.Swap(&learned)
-	s.logRelayConflictsLocked(conflicts, reason)
 	s.conflicts = conflicts
+	// Cooldown filters only the log history, never the published view.
+	var reported map[netRelayConflict]string
+	if len(conflicts) != 0 {
+		reported = maps.Clone(conflicts)
+		s.logRelayConflictsLocked(reported, reason)
+	}
+	s.conflictLogs = reported
 	if prev != nil && logLearnedChanges(*prev, learned, reason) {
 		s.notifyExportLocked()
 	}
@@ -1540,7 +1547,7 @@ func (s *netState) logRelayConflictsLocked(conflicts map[netRelayConflict]string
 	var pending []netRelayConflict
 	count := 0
 	for key, owner := range conflicts {
-		if s.conflicts[key] == owner {
+		if s.conflictLogs[key] == owner {
 			continue
 		}
 		if now.Sub(s.relayLimits[key.nextHop].conflictWarn) < time.Minute {
@@ -1555,7 +1562,7 @@ func (s *netState) logRelayConflictsLocked(conflicts map[netRelayConflict]string
 	}
 	if count > netRouteLogLimit {
 		for key, owner := range conflicts {
-			if s.conflicts[key] != owner {
+			if s.conflictLogs[key] != owner {
 				s.relayLimits[key.nextHop].conflictWarn = now
 			}
 		}

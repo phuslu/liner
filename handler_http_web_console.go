@@ -207,6 +207,24 @@ type consoleRoute struct {
 	Online   bool     `json:"online"`
 }
 
+type consoleLearnedRoute struct {
+	Name    string   `json:"name"`
+	NextHop string   `json:"next_hop"`
+	Hops    int      `json:"hops"`
+	Path    []string `json:"path"`
+}
+
+type consoleRelayConflict struct {
+	Name    string `json:"name"`
+	NextHop string `json:"next_hop"`
+	Owner   string `json:"owner"`
+}
+
+type consoleLearnedRoutes struct {
+	Learned   []consoleLearnedRoute  `json:"learned"`
+	Conflicts []consoleRelayConflict `json:"conflicts"`
+}
+
 type consolePending struct {
 	Type      string        `json:"type"`
 	Current   *ConsoleGrant `json:"current,omitempty"`
@@ -1791,9 +1809,15 @@ func (h *HTTPWebConsoleHandler) view(action string) any {
 		}
 		return out
 	case "routes":
-		out := consoleList[consoleRoute]{Items: []consoleRoute{}}
+		var out struct {
+			consoleList[consoleRoute]
+			consoleLearnedRoutes
+		}
+		out.Items = []consoleRoute{}
 		s.mu.Lock()
 		snap := s.snapshot.Load()
+		// Both maps are replaced, never mutated, after a rebuild.
+		learned, conflicts := *s.learned.Load(), s.conflicts
 		for _, d := range snap.byAddr {
 			if !d.hasExit() {
 				continue
@@ -1805,6 +1829,18 @@ func (h *HTTPWebConsoleHandler) view(action string) any {
 		}
 		s.mu.Unlock()
 		slices.SortFunc(out.Items, func(a, b consoleRoute) int { return cmp.Compare(a.Name, b.Name) })
+		out.Learned = make([]consoleLearnedRoute, 0, len(learned))
+		for _, name := range slices.Sorted(maps.Keys(learned)) {
+			r := learned[name]
+			out.Learned = append(out.Learned, consoleLearnedRoute{name, r.nextHop, len(r.path), r.path})
+		}
+		out.Conflicts = make([]consoleRelayConflict, 0, len(conflicts))
+		for key, owner := range conflicts {
+			out.Conflicts = append(out.Conflicts, consoleRelayConflict{key.name, key.nextHop, owner})
+		}
+		slices.SortFunc(out.Conflicts, func(a, b consoleRelayConflict) int {
+			return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.NextHop, b.NextHop))
+		})
 		return out
 	case "services":
 		out := consoleList[consoleService]{Items: []consoleService{}}

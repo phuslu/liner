@@ -182,3 +182,43 @@ func TestCtlRouteDeclaration(t *testing.T) {
 		t.Fatal("missing declaration not restored from self")
 	}
 }
+
+func TestCtlListLearned(t *testing.T) {
+	admin := filepath.Join(t.TempDir(), "admin")
+	writeNetFile(t, admin, consoleAdminToken)
+	t.Setenv("LINER_TOKEN_FILE", admin)
+	const exits = `[{"name":"gw","routes":[],"exit_node":true,"exit_port":3128,"online":false}]`
+	const learned = `[{"name":"app","next_hop":"branch","hops":2,"path":["leaf.example","branch.example"]}]`
+	const conflicts = `[{"name":"db","next_hop":"branch","owner":"local"}]`
+	for _, tc := range []struct{ fields, json, table string }{
+		{"", `{"learned":[],"conflicts":[]}`, "NAME NEXT_HOP HOPS PATH"},
+		{`,"learned":` + learned, `{"learned":` + learned + `,"conflicts":[]}`, "NAME NEXT_HOP HOPS PATH app branch 2 leaf.example,branch.example"},
+		{`,"learned":` + learned + `,"conflicts":` + conflicts, `{"learned":` + learned + `,"conflicts":` + conflicts + `}`,
+			"NAME NEXT_HOP HOPS PATH app branch 2 leaf.example,branch.example CONFLICTS NAME NEXT_HOP OWNER db branch local"},
+	} {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "GET" || r.URL.Path != "/console/api/routes" || consoleBearer(r) != consoleAdminToken {
+				t.Error("unexpected console request")
+			}
+			io.WriteString(w, `{"items":`+exits+tc.fields+`}`)
+		}))
+		defer srv.Close()
+		t.Setenv("LINER_SERVER", srv.URL)
+		for _, name := range []string{"routes", "learned"} {
+			wantJSON, wantTable := tc.json, tc.table
+			if name == "routes" {
+				wantJSON, wantTable = exits, "NAME ROUTES EXIT_NODE EXIT_PORT ONLINE gw true 3128 false"
+			}
+			o := runCtl(srv, 0, "list", name)
+			o.check(t, 0)
+			if strings.Join(strings.Fields(o.out), " ") != wantTable {
+				t.Fatal(o.out)
+			}
+			o = runCtl(srv, 0, "list", name, "-o", "json")
+			o.check(t, 0)
+			if strings.TrimSpace(o.out) != wantJSON {
+				t.Fatal(o.out)
+			}
+		}
+	}
+}

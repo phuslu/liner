@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -635,17 +637,30 @@ func TestNetAdvertiseDeferredConflict(t *testing.T) {
 			logs.Reset()
 			consoleCheck(t, h, advertiseRequest("box", advertiseBody(seq, routes...)), 204)
 		}
+		checkView := func(want ...consoleRelayConflict) {
+			t.Helper()
+			var view consoleLearnedRoutes
+			raw := consoleAPI(t, h, "routes", "", 200)
+			if err := json.Unmarshal([]byte(raw), &view); err != nil || !slices.Equal(view.Conflicts, want) {
+				t.Fatalf("want conflicts %v, got %s", want, raw)
+			}
+		}
+		dbConflict := consoleRelayConflict{"db", "box", "nas"}
+		cacheConflict := consoleRelayConflict{"cache", "box", "nas"}
 		send(1, testDBRoute)
+		checkView(dbConflict)
 		if !strings.Contains(logs.String(), `"name":"db"`) {
 			t.Fatal("missing initial conflict")
 		}
 		time.Sleep(time.Second)
 		send(2, testDBRoute, cache)
+		checkView(cacheConflict, dbConflict)
 		if logs.Len() != 0 {
 			t.Fatal("reported a new conflict during cooldown")
 		}
 		time.Sleep(59 * time.Second)
 		send(3, testDBRoute, cache)
+		checkView(cacheConflict, dbConflict)
 		if strings.Count(logs.String(), "net relay name conflict") != 1 || !strings.Contains(logs.String(), `"name":"cache"`) {
 			t.Fatal("expected only the previously suppressed conflict")
 		}
@@ -653,6 +668,11 @@ func TestNetAdvertiseDeferredConflict(t *testing.T) {
 		send(4, testDBRoute, cache)
 		if logs.Len() != 0 {
 			t.Fatal("repeated a reported conflict")
+		}
+		netTestPublish(t, h.State, netRelayRows()+"db,"+testNetDigest+",home,240.1.0.12,0,1,,,,0,,,,\n")
+		checkView(cacheConflict, consoleRelayConflict{"db", "box", "local"})
+		if strings.Count(logs.String(), "net relay name conflict") != 1 || !strings.Contains(logs.String(), `"owner":"local"`) {
+			t.Fatal("expected a new warning after the owner changed")
 		}
 	})
 }
