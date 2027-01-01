@@ -722,6 +722,7 @@ func (h *SshHandler) handleSession(ctx context.Context, channel ssh.Channel, req
 	var envs = map[string]string{}
 	var sessionBusy bool
 	var sessionProc atomic.Pointer[os.Process]
+	var tty *sshExecPty
 
 	if raddr, laddr := conn.RemoteAddr(), conn.LocalAddr(); raddr != nil && laddr != nil {
 		rap, lap := AddrPortFromNetAddr(raddr), AddrPortFromNetAddr(laddr)
@@ -776,7 +777,7 @@ func (h *SshHandler) handleSession(ctx context.Context, channel ssh.Channel, req
 					Str("command", payload.Command).
 					Msg("ssh exec command")
 			}
-			go h.startExec(ctx, channel, payload.Command, maps.Clone(envs), &sessionProc)
+			go h.startExec(ctx, channel, payload.Command, maps.Clone(envs), &sessionProc, tty)
 		case "shell":
 			if sessionBusy {
 				req.Reply(false, nil)
@@ -835,6 +836,11 @@ func (h *SshHandler) handleSession(ctx context.Context, channel ssh.Channel, req
 			if shell != nil {
 				pty.SetSize(shell, &winsize)
 			}
+			if tty == nil {
+				tty = &sshExecPty{gone: make(chan struct{})}
+				defer close(tty.gone)
+			}
+			tty.resize(winsize)
 			// Responding true (OK) here will let the client
 			// know we have a pty ready for input
 			req.Reply(true, nil)
@@ -849,6 +855,9 @@ func (h *SshHandler) handleSession(ctx context.Context, channel ssh.Channel, req
 			h.Logger.Info().Str("req_type", req.Type).Uint16("width", winsize.Cols).Uint16("height", winsize.Rows).Msg("handle ssh request")
 			if shell != nil {
 				pty.SetSize(shell, &winsize)
+			}
+			if tty != nil {
+				tty.resize(winsize)
 			}
 		case "subsystem":
 			if sessionBusy {
@@ -1054,7 +1063,25 @@ func (h *SshHandler) sshShellEnv(currentUser *user.User, shell string, shellPath
 	return env, nil
 }
 
-func (h *SshHandler) startExec(ctx context.Context, channel ssh.Channel, command string, envs map[string]string, sessionProc *atomic.Pointer[os.Process]) {
+// sshExecPty is the terminal requested for an exec. The mutex keeps a resize
+// from reaching a file descriptor that is already closed and reused.
+type sshExecPty struct {
+	mu   sync.Mutex
+	size pty.Winsize
+	file pty.Pty
+	gone chan struct{} // closed when the client closes the session
+}
+
+func (t *sshExecPty) resize(size pty.Winsize) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.size = size
+	if t.file != nil {
+		pty.SetSize(t.file, &t.size)
+	}
+}
+
+func (h *SshHandler) startExec(ctx context.Context, channel ssh.Channel, command string, envs map[string]string, sessionProc *atomic.Pointer[os.Process], tty *sshExecPty) {
 	defer channel.Close()
 
 	exitStatus := 127
@@ -1156,6 +1183,52 @@ func (h *SshHandler) startExec(ctx context.Context, channel ssh.Channel, command
 	if runAs {
 		spa := *h.runAsAttr
 		shellcmd.SysProcAttr = &spa
+	}
+
+	if tty != nil {
+		tty.mu.Lock()
+		file, err := pty.StartWithSize(ctx, shellcmd, &tty.size)
+		if err == nil {
+			tty.file = file
+		}
+		tty.mu.Unlock()
+		if err != nil {
+			h.Logger.Printf("Could not start pty (%s)", err)
+			fmt.Fprintln(channel.Stderr(), err)
+			return
+		}
+		defer func() {
+			tty.mu.Lock()
+			defer tty.mu.Unlock()
+			tty.file = nil
+			file.Close()
+		}()
+		sessionProc.Store(shellcmd.Process)
+		exited, drained := make(chan struct{}), make(chan struct{})
+		go func() {
+			select {
+			case <-tty.gone:
+				shellcmd.Process.Signal(syscall.SIGHUP)
+			case <-exited:
+			}
+		}()
+		go io.Copy(file, channel)
+		go func() {
+			defer close(drained)
+			io.Copy(channel, file)
+		}()
+		shellcmd.Wait()
+		close(exited)
+		if exitStatus = shellcmd.ProcessState.ExitCode(); exitStatus < 0 {
+			exitStatus = 128
+		}
+		// A background job may hold the terminal open after the command exits,
+		// output still pending after 5 seconds is dropped.
+		select {
+		case <-drained:
+		case <-time.After(5 * time.Second):
+		}
+		return
 	}
 
 	pr, pw, err := os.Pipe()
