@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,11 +19,30 @@ func TestTunMeshConflicts(t *testing.T) {
 		{prefix: netip.MustParsePrefix("198.18.0.0/15"), name: "tun0", ip: tunMeshDefaultAddress},
 		{prefix: netip.MustParsePrefix("10.0.0.0/24"), name: "eth0"},
 		{prefix: netip.MustParsePrefix("10.0.0.0/24"), name: "eth0"},
-		{prefix: netip.MustParsePrefix("10.0.0.7/32"), name: "eth0"},
+		{prefix: netip.MustParsePrefix("10.0.0.7/32"), name: "eth1"},
 	}
 	got := tunMeshConflicts(mesh, local, "tun0", netip.MustParsePrefix("10.0.0.7/32"))
 	if len(got) != 1 || got[0].mesh.prefix.String() != "10.0.0.0/16" || got[0].local.prefix.String() != "10.0.0.0/24" || got[0].local.name != "eth0" {
 		t.Fatalf("conflicts = %+v", got)
+	}
+}
+
+func TestTunMeshConflictWidest(t *testing.T) {
+	mesh := []netip.Prefix{netip.MustParsePrefix("10.201.0.0/16"), netip.MustParsePrefix("10.202.0.0/16")}
+	local := []tunMeshSubnet{
+		{prefix: netip.MustParsePrefix("10.201.5.1/32"), name: "eth0"},
+		{prefix: netip.MustParsePrefix("10.201.5.0/24"), name: "eth0"},
+		{prefix: netip.MustParsePrefix("10.201.5.255/32"), name: "eth0"},
+		{prefix: netip.MustParsePrefix("10.201.5.9/32"), name: "eth1"},
+		{prefix: netip.MustParsePrefix("10.201.6.1/32"), name: "eth0"},
+		{prefix: netip.MustParsePrefix("10.202.5.1/32"), name: "eth0"},
+	}
+	var got []string
+	for _, c := range tunMeshConflicts(mesh, local, "tun0") {
+		got = append(got, c.local.prefix.String()+" "+c.local.name)
+	}
+	if want := []string{"10.201.5.0/24 eth0", "10.201.5.9/32 eth1", "10.201.6.1/32 eth0", "10.202.5.1/32 eth0"}; !slices.Equal(got, want) {
+		t.Fatalf("conflicts = %v, want %v", got, want)
 	}
 }
 

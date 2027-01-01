@@ -221,7 +221,14 @@ func tunMeshConflicts(mesh []netip.Prefix, local []tunMeshSubnet, ownName string
 			})
 		}
 	}
-	return conflicts
+	// Linux also lists the address and broadcast of each subnet as routes.
+	// Report only the widest prefix per interface.
+	all := slices.Clone(conflicts)
+	return slices.DeleteFunc(conflicts, func(c tunMeshConflict) bool {
+		return slices.ContainsFunc(all, func(o tunMeshConflict) bool {
+			return o.mesh == c.mesh && o.local.name == c.local.name && o.local.prefix.Bits() < c.local.prefix.Bits() && o.local.prefix.Contains(c.local.prefix.Addr())
+		})
+	})
 }
 
 func tunMeshOwnInterface(local []tunMeshSubnet) string {
