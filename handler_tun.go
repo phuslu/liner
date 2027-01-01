@@ -106,6 +106,7 @@ type TunHandler struct {
 	meshTunnels    []TunnelConfig
 	meshSelf       atomic.Pointer[tunMeshSelf]
 	meshSelfMu     sync.Mutex
+	meshSnapshot   func() ([]tunMeshSubnet, error)
 	meshRetryAfter time.Time
 	meshRetryPin   *netip.Addr
 	bypass         []netip.Prefix
@@ -169,6 +170,62 @@ func (tc *TunConfig) addressPrefix() (netip.Prefix, error) {
 type tunMeshSubnet struct {
 	prefix netip.Prefix
 	name   string
+	ip     netip.Addr
+}
+
+type tunMeshConflict struct {
+	mesh, local tunMeshSubnet
+}
+
+var tunMeshDefaultAddress = netip.MustParseAddr("198.18.0.1")
+
+// tunMeshConflicts compares the routes a mesh TUN will take over with one
+// local snapshot. The snapshot may contain both interface prefixes and routes;
+// a default route is not a useful conflict, and the caller's own TUN is not a
+// local network for this check.
+func tunMeshConflicts(mesh []netip.Prefix, local []tunMeshSubnet, ownName string, bypass ...netip.Prefix) []tunMeshConflict {
+	seen := make(map[string]int)
+	var conflicts []tunMeshConflict
+	for _, p := range mesh {
+		p = p.Masked()
+		if !p.IsValid() || !p.Addr().Is4() || p.Bits() == 0 ||
+			p == netip.MustParsePrefix("0.0.0.0/1") || p == netip.MustParsePrefix("128.0.0.0/1") {
+			continue
+		}
+		for _, subnet := range local {
+			q := subnet.prefix.Masked()
+			if !q.IsValid() || !q.Addr().Is4() || q.Bits() == 0 ||
+				q == netip.MustParsePrefix("0.0.0.0/1") || q == netip.MustParsePrefix("128.0.0.0/1") ||
+				ownName != "" && subnet.name == ownName {
+				continue
+			}
+			if !p.Overlaps(q) || slices.Contains(bypass, q) {
+				continue
+			}
+			key := p.String() + "\x00" + q.String()
+			if i, ok := seen[key]; ok {
+				if conflicts[i].local.name == "" && subnet.name != "" {
+					conflicts[i].local.name = subnet.name
+				}
+				continue
+			}
+			seen[key] = len(conflicts)
+			conflicts = append(conflicts, tunMeshConflict{
+				mesh:  tunMeshSubnet{prefix: p},
+				local: tunMeshSubnet{prefix: q, name: subnet.name},
+			})
+		}
+	}
+	return conflicts
+}
+
+func tunMeshOwnInterface(local []tunMeshSubnet) string {
+	for _, subnet := range local {
+		if subnet.name != "" && subnet.ip == tunMeshDefaultAddress {
+			return subnet.name
+		}
+	}
+	return ""
 }
 
 func tunMeshLocalSubnets() ([]tunMeshSubnet, error) {
@@ -204,7 +261,7 @@ func tunMeshInterfaceSubnets(ifis []net.Interface, addresses func(*net.Interface
 				return nil, err
 			}
 			if p.Bits() > 0 {
-				subnets = append(subnets, tunMeshSubnet{p.Masked(), ifi.Name})
+				subnets = append(subnets, tunMeshSubnet{prefix: p.Masked(), name: ifi.Name, ip: p.Addr()})
 			}
 		}
 	}
@@ -605,6 +662,79 @@ func (h *TunHandler) meshTarget(addr netip.Addr) bool {
 	return ok
 }
 
+func (h *TunHandler) meshLocalSubnets() ([]tunMeshSubnet, error) {
+	if h.meshSnapshot != nil {
+		return h.meshSnapshot()
+	}
+	return tunMeshLocalSubnets()
+}
+
+func (h *TunHandler) meshConflicts() ([]tunMeshConflict, error) {
+	if len(h.meshRoutes) == 0 {
+		return nil, nil
+	}
+	local, err := h.meshLocalSubnets()
+	if err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	bypass := slices.Clone(h.bypass)
+	for ip := range h.meshHosts {
+		bypass = append(bypass, netip.PrefixFrom(ip, 32))
+	}
+	h.mu.Unlock()
+	if h.meshPin != nil {
+		if ip := h.meshPin.ip.Load(); ip != nil {
+			bypass = append(bypass, netip.PrefixFrom(*ip, 32))
+		} else if h.meshEntry != nil {
+			if ip, err := netip.ParseAddr(h.meshEntry.Hostname()); err == nil {
+				ip = ip.Unmap()
+				bypass = append(bypass, netip.PrefixFrom(ip, ip.BitLen()))
+			}
+		}
+	}
+	return tunMeshConflicts(h.meshRoutes, local, h.name, bypass...), nil
+}
+
+func tunMeshConflictProbe(conflict tunMeshConflict) netip.Addr {
+	p := conflict.mesh.prefix
+	if p.Bits() < conflict.local.prefix.Bits() {
+		p = conflict.local.prefix
+	}
+	ip := p.Addr()
+	if p.Bits() < 31 {
+		ip = ip.Next()
+	}
+	return ip
+}
+
+func (h *TunHandler) logMeshConflicts() {
+	conflicts, err := h.meshConflicts()
+	if err != nil {
+		log.Warn().Err(err).Str("tun_name", h.name).Msg("tun mesh conflict snapshot failed")
+		return
+	}
+	for _, conflict := range conflicts {
+		probe := tunMeshConflictProbe(conflict)
+		path := "unknown"
+		var routeErr error
+		if ip, err := GetPreferedLocalIP(probe.String()); err != nil {
+			routeErr = err
+		} else if iface, err := GetNetInterfaceByLocalIP(ip); err != nil {
+			routeErr = err
+		} else if iface == h.name {
+			path = "tun"
+		} else {
+			path = iface
+		}
+		e := log.Warn().Str("tun_name", h.name).Str("tun_mesh_subnet", conflict.mesh.prefix.String()).Str("tun_local_subnet", conflict.local.prefix.String()).Str("tun_local_interface", cmp.Or(conflict.local.name, "unknown interface")).Str("tun_route", path)
+		if routeErr != nil {
+			e = e.Err(routeErr)
+		}
+		e.Msg("tun mesh subnet conflicts with local subnet")
+	}
+}
+
 func (h *TunHandler) Load(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -614,6 +744,15 @@ func (h *TunHandler) Load(ctx context.Context) error {
 			return fmt.Errorf("%w: %w", errTunMeshUnsupported, err)
 		}
 		return errTunMeshUnsupported
+	}
+
+	if h.meshPin != nil {
+		if conflicts, err := h.meshConflicts(); err != nil {
+			return fmt.Errorf("read tun mesh local snapshot: %w", err)
+		} else if len(conflicts) > 0 {
+			c := conflicts[0]
+			return fmt.Errorf("tun mesh route %s overlaps local subnet %s on %q; use an exit alias (real via alias)", c.mesh.prefix, c.local.prefix, cmp.Or(c.local.name, "unknown interface"))
+		}
 	}
 
 	var loaded bool
@@ -1398,9 +1537,15 @@ func (h *TunHandler) watchEgress(ctx context.Context) {
 					e = log.Info()
 				}
 				e.Err(err).Str("tun_name", h.name).Int("attempt", attempt).Msg("tun egress route repin failed, retrying")
+				if h.meshPin != nil && (attempt == 1 || attempt%10 == 0) {
+					h.logMeshConflicts()
+				}
 				continue
 			}
 			log.Info().Str("tun_name", h.name).NetIPAddr("tun_local_ip", ip).Str("tun_local_interface", iface).Int("attempt", attempt).Msg("tun egress route repinned")
+			if h.meshPin != nil {
+				h.logMeshConflicts()
+			}
 			h.gateway, h.gatewayIndex = gateway, index
 			attempt = 0
 			repinned = time.Now().UnixNano()

@@ -1574,12 +1574,17 @@ func (d ctlDeclaration) config(endpoint, token string, j consoleJoinResult, snap
 			if err != nil {
 				return "", &ctlError{1, "tun_snapshot", "cannot read local IPv4 interfaces or routes", "check access to the local routing table and network interfaces"}
 			}
-			for _, p := range tunRoutes {
-				for _, subnet := range local {
-					if subnet.prefix.Bits() > 0 && p.Overlaps(subnet.prefix) {
-						return "", &ctlError{2, "tun_conflict", fmt.Sprintf("mesh route %s overlaps local subnet %s on %q", p, subnet.prefix, cmp.Or(subnet.name, "unknown interface")), "ask the administrator to use a non-overlapping exit alias (real via alias) or change the group LAN"}
-					}
+			// A running TUN owns the host route to a literal entry address.
+			var bypass []netip.Prefix
+			if host, _, err := net.SplitHostPort(endpoint); err == nil {
+				if ip, err := netip.ParseAddr(host); err == nil {
+					ip = ip.Unmap()
+					bypass = append(bypass, netip.PrefixFrom(ip, ip.BitLen()))
 				}
+			}
+			if conflicts := tunMeshConflicts(tunRoutes, local, tunMeshOwnInterface(local), bypass...); len(conflicts) > 0 {
+				c := conflicts[0]
+				return "", &ctlError{2, "tun_conflict", fmt.Sprintf("mesh route %s overlaps local subnet %s on %q", c.mesh.prefix, c.local.prefix, cmp.Or(c.local.name, "unknown interface")), "ask the administrator to use a non-overlapping exit alias (real via alias) or change the group LAN"}
 			}
 		}
 		if selected {

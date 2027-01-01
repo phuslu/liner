@@ -284,7 +284,7 @@ func TestCtlTunLocalConflict(t *testing.T) {
 		if local == "" {
 			return nil, errors.New("private snapshot detail")
 		}
-		return []tunMeshSubnet{{netip.MustParsePrefix("0.0.0.0/0"), "default"}, {netip.MustParsePrefix(local), "test0"}}, nil
+		return []tunMeshSubnet{{prefix: netip.MustParsePrefix("0.0.0.0/0"), name: "default"}, {prefix: netip.MustParsePrefix(local), name: "test0"}}, nil
 	}
 	join := func(flag string) ctlOutput {
 		return runCtlWithSubnets(srv, time.Second, snapshot, "join", srv.URL, path, flag)
@@ -312,6 +312,24 @@ func TestCtlTunLocalConflict(t *testing.T) {
 	join("--refresh").check(t, 1, "private snapshot detail")
 	if calls != 7 || string(before) != string(must(os.ReadFile(path))) {
 		t.Fatal("expected one snapshot per preview and unchanged configuration")
+	}
+}
+
+func TestCtlTunRunning(t *testing.T) {
+	d := ctlDeclaration{roles: []string{"access"}, transport: "https", tun: true}
+	j := ctlRouteResult(ConsoleGrant{Roles: d.roles}, "10.201.0.0/16")
+	j.TunRoutes = []string{"10.201.0.0/16"}
+	local := []tunMeshSubnet{
+		{prefix: netip.MustParsePrefix("198.18.0.0/15"), name: "tun0", ip: tunMeshDefaultAddress},
+		{prefix: netip.MustParsePrefix("10.201.0.0/16"), name: "tun0"},
+		{prefix: netip.MustParsePrefix("10.201.0.9/32"), name: "eth0"},
+	}
+	snapshot := func() ([]tunMeshSubnet, error) { return local, nil }
+	if _, e := d.config("10.201.0.9:443", "test", j, snapshot); e != nil {
+		t.Fatal("own routes caused conflict", e.Code)
+	}
+	if _, e := d.config("10.201.0.8:443", "test", j, snapshot); e == nil || e.Code != "tun_conflict" {
+		t.Fatal("missed foreign host route")
 	}
 }
 

@@ -473,7 +473,11 @@ func linuxTunMeshLocalRoutes(run func(...string) (string, error)) ([]tunMeshSubn
 		}
 		if f[0] != "nexthop" {
 			switch f[0] {
-			case "unicast", "local", "broadcast", "anycast", "multicast", "blackhole", "unreachable", "prohibit", "throw", "nat", "xresolve":
+			case "throw":
+				// The lookup continues with the next policy rule.
+				p = netip.Prefix{}
+				continue
+			case "unicast", "local", "broadcast", "anycast", "multicast", "blackhole", "unreachable", "prohibit", "nat", "xresolve":
 				f = f[1:]
 			}
 			p = netip.Prefix{}

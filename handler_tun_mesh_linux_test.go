@@ -210,6 +210,9 @@ func TestLinuxTunMeshLocalRoutes(t *testing.T) {
 192.0.2.9 dev tun0 table 123
 local 192.0.2.2 dev eth0 table local proto kernel scope host
 blackhole 10.2.0.0/16 table 201
+local 10.4.0.0/16 dev eth9 table local
+throw 10.5.0.0/16 table 200
+ nexthop via 192.0.2.8 dev eth9 weight 1
 10.3.0.0/16 table 202 proto static metric 50
  nexthop via 192.0.2.1 dev eth0 weight 1
  nexthop via 192.0.2.3 dev eth1 weight 1
@@ -221,6 +224,7 @@ blackhole 10.2.0.0/16 table 201
 		{prefix: netip.MustParsePrefix("192.0.2.9/32"), name: "tun0"},
 		{prefix: netip.MustParsePrefix("192.0.2.2/32"), name: "eth0"},
 		{prefix: netip.MustParsePrefix("10.2.0.0/16")},
+		{prefix: netip.MustParsePrefix("10.4.0.0/16"), name: "eth9"},
 		{prefix: netip.MustParsePrefix("10.3.0.0/16"), name: "eth0"},
 		{prefix: netip.MustParsePrefix("10.3.0.0/16"), name: "eth1"},
 	}

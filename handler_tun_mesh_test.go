@@ -187,7 +187,7 @@ func TestTunMeshInterfaceSubnets(t *testing.T) {
 			&net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)},
 		}, nil
 	})
-	want := []tunMeshSubnet{{netip.MustParsePrefix("192.168.12.0/24"), "eth0"}, {netip.MustParsePrefix("10.0.0.9/32"), "vpn0"}}
+	want := []tunMeshSubnet{{prefix: netip.MustParsePrefix("192.168.12.0/24"), name: "eth0", ip: netip.MustParseAddr("192.168.12.5")}, {prefix: netip.MustParsePrefix("10.0.0.9/32"), name: "vpn0", ip: netip.MustParseAddr("10.0.0.9")}}
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatal(got, err)
 	}
