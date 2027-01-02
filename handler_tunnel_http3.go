@@ -85,6 +85,12 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 		}
 	}
 
+	direct := h.netPort != 0 && targetHost != "exit.liner" && targetHost != "relay.liner"
+	req.Header.Del("X-Liner-Direct")
+	if direct {
+		req.Header.Set("X-Liner-Direct", "1")
+	}
+
 	cc := (&http3.Transport{
 		DisableCompression: false,
 		EnableDatagrams:    true,
@@ -166,6 +172,9 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 		)) * time.Second,
 	}
 
+	if direct {
+		ln.node = h
+	}
 	go ln.drain()
 
 	closeConn = false
@@ -317,6 +326,12 @@ type QuicTunnelListener struct {
 	stop      context.CancelFunc
 	once      sync.Once
 	idle      time.Duration
+
+	node      *TunnelHandler
+	directMu  sync.Mutex
+	direct    *quic.Listener
+	work      sync.WaitGroup
+	badFrames int
 }
 
 // drain drains the HTTP/3 reverse tunnel control body and closes the listener when it ends.
@@ -328,30 +343,36 @@ func (ln *QuicTunnelListener) drain() {
 }
 
 func (ln *QuicTunnelListener) Accept() (net.Conn, error) {
-	stream, err := ln.conn.AcceptStream(ln.ctx)
-	if err != nil {
-		return nil, err
+	for {
+		stream, err := ln.conn.AcceptStream(ln.ctx)
+		if err != nil {
+			return nil, err
+		}
+		var b [4]byte
+		if ln.idle > 0 {
+			_ = stream.SetReadDeadline(time.Now().Add(ln.idle))
+		}
+		if _, err := io.ReadFull(stream, b[:]); err != nil {
+			stream.CancelRead(0)
+			_ = stream.Close()
+			return nil, err
+		}
+		if ln.node != nil && b2s(b[:]) == HTTP3TunnelDirectFrame {
+			go ln.grantDirect(stream)
+			continue
+		}
+		if b2s(b[:]) != HTTP3TunnelOpenFrame {
+			stream.CancelRead(0)
+			_ = stream.Close()
+			return nil, fmt.Errorf("quic reverse stream: invalid open frame %x", b)
+		}
+		log.Debug().NetAddr("remote_addr", ln.conn.RemoteAddr()).Int64("quic_stream_id", int64(stream.StreamID())).Msg("quic reverse stream accept conn")
+		return &QuicStreamConn{
+			stream: stream,
+			conn:   ln.conn,
+			idle:   ln.idle,
+		}, nil
 	}
-	var b [4]byte
-	if ln.idle > 0 {
-		_ = stream.SetReadDeadline(time.Now().Add(ln.idle))
-	}
-	if _, err := io.ReadFull(stream, b[:]); err != nil {
-		stream.CancelRead(0)
-		_ = stream.Close()
-		return nil, err
-	}
-	if b2s(b[:]) != HTTP3TunnelOpenFrame {
-		stream.CancelRead(0)
-		_ = stream.Close()
-		return nil, fmt.Errorf("quic reverse stream: invalid open frame %x", b)
-	}
-	log.Debug().NetAddr("remote_addr", ln.conn.RemoteAddr()).Int64("quic_stream_id", int64(stream.StreamID())).Msg("quic reverse stream accept conn")
-	return &QuicStreamConn{
-		stream: stream,
-		conn:   ln.conn,
-		idle:   ln.idle,
-	}, nil
 }
 
 func (ln *QuicTunnelListener) Addr() net.Addr {
@@ -371,7 +392,11 @@ func (ln *QuicTunnelListener) Close() error {
 		if ln.conn.Context().Err() == nil {
 			err = ln.conn.CloseWithError(0, "")
 		}
-		closeHTTP3Transport(ln.transport)
+		if ln.node != nil {
+			ln.closeDirectTransport()
+		} else {
+			closeHTTP3Transport(ln.transport)
+		}
 	})
 	return err
 }

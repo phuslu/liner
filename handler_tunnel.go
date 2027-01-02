@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,6 +43,12 @@ type TunnelHandler struct {
 	meshPin      *tunMeshPin
 	relaySession string
 	waitRetry    func(context.Context, time.Duration)
+
+	directMu       sync.Mutex
+	directTLS      *tls.Config
+	directGrants   map[string]*tunnelDirectGrant
+	directWG       sync.WaitGroup
+	directStopping atomic.Bool
 }
 
 func (h *TunnelHandler) Load() error {
@@ -278,6 +287,7 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 
 	if h.netPort != 0 {
 		canceled = ctx.Done()
+		defer h.stopDirect()
 		for ctx.Err() == nil {
 			err := loop(ctx)
 			if ctx.Err() != nil {
