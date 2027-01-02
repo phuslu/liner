@@ -508,7 +508,19 @@ func TestHTTP3TransportLifetime(t *testing.T) {
 				} else {
 					h := TunnelHandler{Config: TunnelConfig{RemoteListen: []string{"127.0.0.1:22"}}}
 					var ln net.Listener
-					ln, err = h.h3tunnel(ctx, "test", "http3://user@entry.example:"+port+"?resolve=127.0.0.1&insecure=true")
+					for attempt := 1; ; attempt++ {
+						ln, err = h.h3tunnel(ctx, "test", "http3://user@entry.example:"+port+"?resolve=127.0.0.1&insecure=true")
+						// macOS can give one dual-stack racer an IPv4 port
+						// already bound on loopback. Retry on fresh sockets only
+						// for the all-handshakes-rejected case, checking every batch.
+						if mode != "handshake" || ctx.Err() != context.DeadlineExceeded || err == nil || attempt == 3 {
+							break
+						}
+						cancel()
+						checkHTTP3TunnelPorts(t, attempts)
+						ctx, cancel = context.WithTimeout(t.Context(), 5*time.Second)
+						defer cancel()
+					}
 					if err == nil {
 						l := ln.(*TunnelListener).Listener.(*QuicTunnelListener)
 						conn, tr, closeClient = l.conn, l.transport, func() { ln.Close() }

@@ -490,6 +490,8 @@ func TestHTTP3DirectRenewNearExpiry(t *testing.T) {
 			entry := d.conn.Load()
 			t.Cleanup(func() { entry.conn.CloseWithError(0, "") })
 			fp := directFingerprint(s.conn.ConnectionState().TLS.PeerCertificates[0].Raw)
+			io.WriteString(live, "live")
+			directTestRead(t, live, "live")
 			renewing.Store(true)
 			d.directMu.Lock()
 			cfg := d.directTLS
@@ -503,8 +505,6 @@ func TestHTTP3DirectRenewNearExpiry(t *testing.T) {
 				s.expires = time.Now().Add(6 * time.Second)
 			}
 			d.directMu.Unlock()
-			io.WriteString(live, "live")
-			directTestRead(t, live, "live")
 			d.renewDirect(s, cfg, fp, 10*time.Second)
 			d.directMu.Lock()
 			pending := s.renew.Stop()
