@@ -70,7 +70,7 @@ func (a *directAccessTest) entry(t *testing.T, enabled bool) {
 	cfg := newNetConfig(t)
 	cfg.Https[0].Forward.Log = false
 	c := cfg.Https[0].Web[0].Console
-	c.Direct = enabled
+	c.Direct = &enabled
 	c.Groups["home"] = HTTPConsoleGroup{Subnet: "240.1.0.0/24", LAN: "10.201.0.0/24"}
 	writeNetFile(t, c.DeviceTable, netTestRows())
 	a.console = testConsole(t, cfg)

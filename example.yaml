@@ -194,10 +194,11 @@ https:
       - location: /console/
         console:
           enabled: true
-          # Allow direct QUIC connections to local device service ports (off by default).
-          # Peers see each other's public and LAN addresses. Direct traffic bypasses
-          # this entry, so it logs grants but has no per-connection traffic logs.
-          direct: false
+          # Direct QUIC connections to local device service ports are on by default.
+          # Authorized peers see each other's public and LAN addresses. Direct traffic
+          # bypasses this entry, so it logs grants but not per-connection traffic.
+          # To disable direct connections, uncomment the following line:
+          # direct: false
           tiny_auth: auth.example.org
           admin_table: admins.csv
           # Optional device columns are routes (IPv4 CIDRs separated by |),

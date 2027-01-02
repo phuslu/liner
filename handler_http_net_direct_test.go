@@ -64,11 +64,12 @@ func TestConsoleDirect(t *testing.T) {
 	prev := log.DefaultLogger
 	log.DefaultLogger = log.Logger{Level: log.InfoLevel, Writer: log.IOWriter{Writer: &logs}}
 	defer func() { log.DefaultLogger = prev }()
+	c.Direct = new(false)
 	checkHidden(directRequest(directTestBody))
 	req := directRequest(directTestBody)
 	req.TLS.HandshakeComplete = false
 	checkHidden(req)
-	c.Direct = true
+	c.Direct = nil
 	consoleCheck(t, h, req, 425)
 	req = directRequest(directTestBody)
 	req.Header.Set("Origin", "https://other.example")
@@ -138,7 +139,6 @@ func TestConsoleDirect(t *testing.T) {
 
 func TestConsoleDirectOfflineSpecial(t *testing.T) {
 	h := relayForwardConsole(t)
-	h.Config.Direct = true
 	s := h.State
 	checkHidden := directHiddenCheck(t, h)
 	forward := &NetForwardHandler{State: s}
@@ -209,7 +209,6 @@ func TestConsoleDirectLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := newNetConfig(t)
 		c := cfg.Https[0].Web[0].Console
-		c.Direct = true
 		writeNetFile(t, c.DeviceTable, netTestRows())
 		h := testConsole(t, cfg)
 		for round := range 3 {
@@ -233,7 +232,7 @@ func TestConsoleDirectLimit(t *testing.T) {
 	})
 }
 
-func directHTTP3(t *testing.T, enabled bool) (*HTTPWebConsoleHandler, context.Context, func() (*quic.Conn, *http3.ClientConn)) {
+func directHTTP3(t *testing.T, enabled *bool) (*HTTPWebConsoleHandler, context.Context, func() (*quic.Conn, *http3.ClientConn)) {
 	t.Helper()
 	cfg := newNetConfig(t)
 	cfg.Https[0].Forward.Log = false
@@ -335,10 +334,17 @@ const directReply = `{"fingerprint":"` + directNodeFP + `","addrs":["1.2.3.4:5",
 
 func TestNetDirectHTTP3(t *testing.T) {
 	for _, tc := range []struct {
-		enabled      bool
+		name         string
+		enabled      *bool
 		header, want string
-	}{{false, "1", ""}, {true, "", ""}, {true, "0", ""}, {true, "1", "1"}} {
-		t.Run(fmt.Sprintf("enabled=%v/header=%s", tc.enabled, tc.header), func(t *testing.T) {
+	}{
+		{"disabled", new(false), "1", ""},
+		{"no header", nil, "", ""},
+		{"invalid header", nil, "0", ""},
+		{"default", nil, "1", "1"},
+		{"enabled", new(true), "1", "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			h, ctx, dial := directHTTP3(t, tc.enabled)
 			node, nc := dial()
 			access, cc := dial()
@@ -405,7 +411,7 @@ func TestNetDirectHTTP3(t *testing.T) {
 }
 
 func TestNetDirectFailures(t *testing.T) {
-	h, ctx, dial := directHTTP3(t, true)
+	h, ctx, dial := directHTTP3(t, nil)
 	node, nc := dial()
 	_, cc := dial()
 	directRegister(t, ctx, nc, "1", ".liner/22")
@@ -461,7 +467,7 @@ func TestNetDirectFailures(t *testing.T) {
 func TestNetDirectAuthorization(t *testing.T) {
 	for _, change := range []string{"deny", "revoke", "withdraw", "replace", "unrelated"} {
 		t.Run(change, func(t *testing.T) {
-			h, ctx, dial := directHTTP3(t, true)
+			h, ctx, dial := directHTTP3(t, nil)
 			node, nc := dial()
 			_, cc := dial()
 			directRegister(t, ctx, nc, "1", ".liner/22")
@@ -531,7 +537,7 @@ func TestNetDirectAuthorization(t *testing.T) {
 }
 
 func TestNetDirectSpecialPorts(t *testing.T) {
-	h, ctx, dial := directHTTP3(t, true)
+	h, ctx, dial := directHTTP3(t, nil)
 	s := h.State
 	netTestPublish(t, s, netRelayRows()+"desk,"+consoleDigest(netTestToken)+",home,240.1.0.12,0,1,,*,,0,nas,,,\n")
 	_, exit := dial()
@@ -563,7 +569,6 @@ func TestNetDirectSpecialPorts(t *testing.T) {
 
 func TestNetDirectProtocols(t *testing.T) {
 	cfg := newNetConfig(t)
-	cfg.Https[0].Web[0].Console.Direct = true
 	s := netTestState(t)
 	snap := s.snapshot.Load()
 	d := snap.byAddr[snap.byName["nas"]]

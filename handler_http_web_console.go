@@ -414,7 +414,7 @@ func (h *HTTPWebConsoleHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 	page := path == "/console/" && req.Method == "GET"
 	action, api := strings.CutPrefix(path, "/console/api/")
 	id, poll := strings.CutPrefix(action, "join/")
-	direct := action == "direct" && req.Method == "POST" && req.ProtoMajor == 3 && h.Config.Direct
+	direct := action == "direct" && req.Method == "POST" && req.ProtoMajor == 3 && h.Config.directEnabled()
 	switch {
 	case page:
 	case !api:

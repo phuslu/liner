@@ -193,6 +193,10 @@ type netAdmin struct {
 	allowConsole bool
 }
 
+func (c *HTTPConsoleConfig) directEnabled() bool {
+	return c != nil && c.Enabled && (c.Direct == nil || *c.Direct)
+}
+
 func CheckNet(config *Config) error {
 	for _, server := range config.Http {
 		for _, web := range server.Web {
@@ -210,7 +214,7 @@ func CheckNet(config *Config) error {
 				continue
 			}
 			if !c.Enabled {
-				if c.Direct || c.TinyAuth != "" || c.AdminTable != "" || c.DeviceTable != "" || c.DefaultAllow != nil || c.Export != "" ||
+				if c.Direct != nil || c.TinyAuth != "" || c.AdminTable != "" || c.DeviceTable != "" || c.DefaultAllow != nil || c.Export != "" ||
 					c.Subnet != "" || c.LAN != "" || c.Reserved != nil || c.Groups != nil {
 					return fmt.Errorf("https[%d]: disabled console has other fields", i)
 				}
@@ -2265,7 +2269,7 @@ func (h *NetTunnelHandler) handshake(rw http.ResponseWriter, req *http.Request, 
 			return nil, err
 		}
 		if raw {
-			if !r.exit && !r.relay && len(h.Config.Web) == 1 && h.Config.Web[0].Console != nil && h.Config.Web[0].Console.Direct {
+			if !r.exit && !r.relay && len(h.Config.Web) == 1 && h.Config.Web[0].Console.directEnabled() {
 				values := req.Header.Values("X-Liner-Direct")
 				r.direct = len(values) == 1 && values[0] == "1"
 			}

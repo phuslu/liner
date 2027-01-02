@@ -715,7 +715,6 @@ func TestTunnelDirectSIGTERM(t *testing.T) {
 	// Start labeling after the entry's process-wide UserAgentMap worker.
 	checkHTTP3Goroutines(t)
 	cfg := newNetConfig(t)
-	cfg.Https[0].Web[0].Console.Direct = true
 	handler.TunnelHandler.(*NetTunnelHandler).Config = cfg.Https[0]
 	addr := netTestHTTP3Server(t, handler)
 	_, port, _ := net.SplitHostPort(addr.String())

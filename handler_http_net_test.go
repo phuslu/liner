@@ -115,7 +115,7 @@ https:
 		t.Fatal("CheckNet modified config")
 	}
 	c := config.Https[1].Web[0].Console
-	if !c.Direct || c.TinyAuth != "auth.example.com" || c.DefaultAllow == nil || *c.DefaultAllow != "@own|@home" ||
+	if c.Direct == nil || !*c.Direct || c.TinyAuth != "auth.example.com" || c.DefaultAllow == nil || *c.DefaultAllow != "@own|@home" ||
 		c.DeviceTable != "devices.csv" || c.AdminTable != "admins.csv" ||
 		c.Reserved["desk"] != "240.128.0.10" || !c.Groups["home"].Expose || c.Groups["home"].Reserved["nas"] != "240.1.0.10" {
 		t.Fatal("console fields lost in overlay")
@@ -128,6 +128,28 @@ https:
 	config.Https = config.Https[:1]
 	if err := CheckNet(config); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNetDirectConfigOverlay(t *testing.T) {
+	t.Chdir(t.TempDir())
+	writeNetFile(t, "server.yaml", "https: [{server_name: [other.example.com]}]\n")
+	if err := os.Mkdir("server.d", 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		field string
+		want  bool
+	}{{"", true}, {", direct: true", true}, {", direct: false", false}} {
+		writeNetFile(t, "server.d/net.yaml", "https: [{web: [{console: {enabled: true"+tc.field+"}}]}]\n")
+		cfg, err := NewConfig("server.yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := cfg.Https[1].Web[0].Console
+		if (c.Direct == nil) != (tc.field == "") || c.directEnabled() != tc.want {
+			t.Fatalf("overlay %q: direct omitted=%t, enabled=%t", tc.field, c.Direct == nil, c.directEnabled())
+		}
 	}
 }
 
@@ -159,7 +181,8 @@ func TestCheckNetServer(t *testing.T) {
 		{"logtail", func(s *HTTPConfig) { s.Web[0].Logtail.Enabled = true }},
 		{"disabled with fields", func(s *HTTPConfig) { s.Web[0].Console.Enabled = false }},
 		{"disabled explicit empty allow", func(s *HTTPConfig) { s.Web[0].Console = &HTTPConsoleConfig{DefaultAllow: new(string)} }},
-		{"disabled with direct", func(s *HTTPConfig) { s.Web[0].Console = &HTTPConsoleConfig{Direct: true} }},
+		{"disabled with direct true", func(s *HTTPConfig) { s.Web[0].Console = &HTTPConsoleConfig{Direct: new(true)} }},
+		{"disabled with direct false", func(s *HTTPConfig) { s.Web[0].Console = &HTTPConsoleConfig{Direct: new(false)} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := newNetConfig(t)
