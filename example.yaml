@@ -257,7 +257,10 @@ https:
 # port; UDP-only entries cannot use automatic routing. Each child advertises
 # up to 1024 names (64 KiB per snapshot, truncated in name order).
 #
-# For three levels, register app at branch and db at leaf.example.org.
+# Names can travel up to 8 hops. For three levels, register app at branch
+# and db at leaf.example.org. If upgrading from the two-level example,
+# first run `liner ctl revoke db --yes` at branch, then enroll db at leaf.
+# Simply stopping db at branch leaves its local name ahead of the relay.
 # At branch, authorize its service device leaf: liner ctl set leaf --relay db
 # At leaf, repeat the child config with its own server_name and tables,
 # export: 'db', the leaf device credentials at branch.example.org and the

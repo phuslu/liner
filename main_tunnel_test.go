@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -23,6 +25,121 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
+
+// main registers the empty cron job after signal.Notify. Listener and tunnel
+// logs alone don't guarantee that the subprocess can handle SIGTERM yet.
+const mainSignalReady = "add cron job OK"
+
+func TestMainHTTP3SIGTERM(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cannot send SIGTERM on Windows")
+	}
+	if os.Getenv("LINER_TEST_HTTP3_MAIN") == "1" {
+		cert := httptest.NewTLSServer(nil)
+		cert.Close()
+		pair := cert.TLS.Certificates[0]
+		key := must(x509.MarshalPKCS8PrivateKey(pair.PrivateKey))
+		f := must(createPrivateFile("entry.pem"))
+		if err := pem.Encode(f, &pem.Block{Type: "PRIVATE KEY", Bytes: key}); err != nil {
+			t.Fatal(err)
+		}
+		if err := pem.Encode(f, &pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]}); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		main()
+		os.Exit(0)
+	}
+
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, must(os.Executable()), "-test.run=^TestMainHTTP3SIGTERM$")
+	cmd.Dir = t.TempDir()
+	cmd.Env = append(os.Environ(), "LINER_TEST_HTTP3_MAIN=1", "LINER_UI_NOTIFY=0", "ENV=",
+		"GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	cmd.Stdin = strings.NewReader(`
+global: {disable_geosite: true, log_to_stderr: true}
+cron: [{spec: '@every 1h'}]
+https:
+  - http3_listen: ['127.0.0.1:0']
+    server_name: ['entry.example']
+    keyfile: entry.pem
+    forward: {policy: bypass_auth}
+`)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var collected strings.Builder
+	defer func() {
+		if cmd.ProcessState == nil {
+			cancel()
+			io.Copy(&collected, stderr)
+			cmd.Wait()
+		}
+		if t.Failed() {
+			t.Logf("entry subprocess logs:\n%s", collected.String())
+		}
+	}()
+	logs := bufio.NewScanner(io.TeeReader(stderr, &collected))
+	var addr string
+	for {
+		if !logs.Scan() {
+			t.Fatal("entry did not register signal handlers")
+		}
+		if strings.Contains(logs.Text(), "liner listen and serve http3") {
+			addr = regexp.MustCompile(`127\.0\.0\.1:\d+`).FindString(logs.Text())
+		}
+		if strings.Contains(logs.Text(), mainSignalReady) {
+			break
+		}
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &HTTP3Dialer{Host: "entry.example", Resolve: host, Port: port, Insecure: true}
+	defer d.CloseIdleConnections()
+	// Leave both ends of the CONNECT open until the entry shuts down.
+	conn, err := d.DialContext(ctx, "tcp", upstream.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	qctx := d.conn.Load().conn.Context()
+	start := time.Now()
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-qctx.Done():
+		cause := context.Cause(qctx)
+		if e, ok := errors.AsType[*quic.ApplicationError](cause); !ok || !e.Remote || e.ErrorCode != quic.ApplicationErrorCode(http3.ErrCodeNoError) {
+			t.Fatalf("expected peer CONNECTION_CLOSE(H3_NO_ERROR), got %v", cause)
+		}
+		t.Logf("received peer CONNECTION_CLOSE in %v", time.Since(start))
+	case <-time.After(3 * time.Second):
+		t.Error("HTTP/3 connection still open 3 seconds after SIGTERM")
+	}
+	for logs.Scan() {
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed >= 5*time.Second {
+		t.Fatalf("entry shutdown took %v", elapsed)
+	}
+}
 
 func TestMainTunnelSIGTERM(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -66,6 +183,9 @@ func TestMainTunnelSIGTERM(t *testing.T) {
 	cfg := newNetConfig(t)
 	cfg.Global.DisableGeosite = true
 	cfg.Global.LogToStderr = true
+	if err := json.Unmarshal([]byte(`[{"spec":"@every 1h"}]`), &cfg.Cron); err != nil {
+		t.Fatal(err)
+	}
 	cfg.Https[0].Listen = nil
 	cfg.Https[0].ServerName = []string{"child.example"}
 	cfg.Dialer = map[string]string{
@@ -101,25 +221,29 @@ func TestMainTunnelSIGTERM(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	var collected strings.Builder
 	defer func() {
 		if cmd.ProcessState == nil {
 			cancel()
+			io.Copy(&collected, stderr)
 			cmd.Wait()
 		}
-	}()
-	// Wait for the client to accept all three assignments before closing any
-	// connection. The entry can publish a registration before that happens.
-	var collected strings.Builder
-	defer func() {
 		if t.Failed() {
 			t.Logf("tunnel subprocess logs:\n%s", collected.String())
 		}
 	}()
+	// Assignments may arrive before or after signal registration. The entry
+	// can publish a registration before the client accepts its assignment.
 	logs := bufio.NewScanner(io.TeeReader(stderr, &collected))
+	ready := false
 	waitLog := func(message, listen string) {
 		t.Helper()
 		for logs.Scan() {
-			if strings.Contains(logs.Text(), message) && strings.Contains(logs.Text(), listen) {
+			line := logs.Text()
+			if strings.Contains(line, mainSignalReady) {
+				ready = true
+			}
+			if strings.Contains(line, message) && strings.Contains(line, listen) {
 				return
 			}
 		}
@@ -127,6 +251,9 @@ func TestMainTunnelSIGTERM(t *testing.T) {
 	}
 	for range 3 {
 		waitLog("tunnel assigned", "")
+	}
+	if !ready {
+		waitLog(mainSignalReady, "")
 	}
 	service := netTestWaitOnline(t, s)
 	relay := netTestWaitRelay(t, s, nil)

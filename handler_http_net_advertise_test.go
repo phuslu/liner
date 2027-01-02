@@ -674,6 +674,17 @@ func TestNetAdvertiseDeferredConflict(t *testing.T) {
 		if strings.Count(logs.String(), "net relay name conflict") != 1 || !strings.Contains(logs.String(), `"owner":"local"`) {
 			t.Fatal("expected a new warning after the owner changed")
 		}
+		logs.Reset()
+		netTestPublish(t, h.State, netRelayRows())
+		checkView(cacheConflict, dbConflict)
+		if logs.Len() != 0 {
+			t.Fatal("reported the owner change during cooldown")
+		}
+		time.Sleep(time.Minute)
+		send(5, testDBRoute, cache)
+		if strings.Count(logs.String(), "net relay name conflict") != 1 || !strings.Contains(logs.String(), `"name":"db"`) || !strings.Contains(logs.String(), `"owner":"nas"`) {
+			t.Fatal("expected a deferred warning for db's new owner")
+		}
 	})
 }
 

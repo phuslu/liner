@@ -847,6 +847,7 @@ func main() {
 		}
 	}
 
+	var http3Servers []*http3.Server
 	for addr, handlers := range h2h3handlers {
 		server := &http.Server{
 			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -968,7 +969,31 @@ func main() {
 				log.Fatal().Err(err).Str("address", addr).Msg("quic.ListenEarly error")
 			}
 
-			go http3Server.ServeListener(ln)
+			http3Servers = append(http3Servers, http3Server)
+			go func() {
+				defer ln.Close() // ServeListener leaves the listener to the caller.
+				http3Server.ServeListener(ln)
+			}()
+		}
+	}
+	if len(http3Servers) != 0 {
+		atexit["92-close-http3-servers"] = func() error {
+			// Close sends CONNECTION_CLOSE but can wait indefinitely for handlers.
+			timeout := time.After(time.Second)
+			done := make(chan error, len(http3Servers))
+			for _, server := range http3Servers {
+				go func() { done <- server.Close() }()
+			}
+			var err error
+			for range http3Servers {
+				select {
+				case e := <-done:
+					err = cmp.Or(err, e)
+				case <-timeout:
+					return context.DeadlineExceeded
+				}
+			}
+			return err
 		}
 	}
 
