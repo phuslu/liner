@@ -19,6 +19,7 @@ import (
 	"github.com/libp2p/go-yamux/v5"
 	"github.com/mileusna/useragent"
 	"github.com/phuslu/log"
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/quic-go/quic-go"
 	"go4.org/netipx"
 )
@@ -410,7 +411,12 @@ func (h *HTTPTunnelHandler) h2tunnel(rw http.ResponseWriter, req *http.Request, 
 		count := 0
 		seconds := 5 + fastrandn(30)
 		for {
-			time.Sleep(time.Duration(seconds) * time.Second)
+			select {
+			case <-session.CloseChan():
+				exit <- nil
+				return
+			case <-time.After(time.Duration(seconds) * time.Second):
+			}
 			rtt, err := session.Ping()
 			switch {
 			case count == 3:
@@ -441,12 +447,13 @@ func (h *HTTPTunnelHandler) h2tunnel(rw http.ResponseWriter, req *http.Request, 
 
 	err = <-exit
 
-	if v, ok := h.MemoryDialers.Load(addrport.String()); ok && v.CreatedAt == md.CreatedAt {
-		log.Info().Str("tunnel_listen", addrport.String()).NetAddr("remote_addr", session.RemoteAddr()).Msg("tunnel delete listener in memory")
-		if v, ok := h.MemoryDialers.LoadAndDelete(addrport.String()); ok && v.CreatedAt != md.CreatedAt {
-			log.Info().Str("tunnel_listen", addrport.String()).NetAddr("remote_addr", session.RemoteAddr()).Msg("tunnel return listener in memory")
-			h.MemoryDialers.Store(addrport.String(), v)
+	if v, ok := h.MemoryDialers.Compute(md.Address, func(v *MemoryDialer, loaded bool) (*MemoryDialer, xsync.ComputeOp) {
+		if loaded && v.CreatedAt == md.CreatedAt {
+			return v, xsync.DeleteOp
 		}
+		return v, xsync.CancelOp
+	}); !ok && v != nil {
+		log.Info().Str("tunnel_listen", addrport.String()).NetAddr("remote_addr", session.RemoteAddr()).Msg("tunnel delete listener in memory")
 	}
 
 	log.Info().Err(err).Msg("http tunnel forwarding exit.")
