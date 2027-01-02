@@ -185,6 +185,8 @@ func TestNetRelayDirectTLS(t *testing.T) {
 			for i, r := range regs {
 				open := r.open
 				r.open = func(ctx context.Context) (net.Conn, error) { opens[i].Add(1); return open(ctx) }
+				// Publish the wrapper to Open via the atomic counter in acquire.
+				r.streams.Add(0)
 			}
 			a := top.access(t)
 			first := a.dial(t, relayForwardHost)
