@@ -62,7 +62,8 @@ func (h *HTTPWebProxyHandler) Load(ctx context.Context) error {
 		DisableCompression: false,
 		EnableDatagrams:    true,
 		QUICConfig: &quic.Config{
-			BBROptions: quic.BBROptions{FlexibleAppLimited: true},
+			EnableDatagrams: true,
+			BBROptions:      quic.BBROptions{FlexibleAppLimited: true},
 		},
 	}
 
