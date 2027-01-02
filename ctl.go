@@ -521,7 +521,16 @@ func (c *ctlRun) declaredExitPort(roles []string, ports []uint16, routes []strin
 	return port, nil
 }
 
+type ctlPollRetry struct {
+	transient bool
+	after     time.Duration
+}
+
 func (c *ctlRun) request(ctx context.Context, action, user, token string, in, out any) *ctlError {
+	return c.requestWithRetryInfo(ctx, action, user, token, in, out, nil)
+}
+
+func (c *ctlRun) requestWithRetryInfo(ctx context.Context, action, user, token string, in, out any, poll *ctlPollRetry) *ctlError {
 	method := "GET"
 	var data []byte
 	if in != nil {
@@ -548,16 +557,24 @@ func (c *ctlRun) request(ctx context.Context, action, user, token string, in, ou
 		}
 		resp, err := c.client.Do(req)
 		if err != nil {
+			if poll != nil {
+				poll.transient = true
+			}
 			return &ctlError{1, "internal", "HTTPS request failed", "check the server, network, TLS certificate and --timeout"}
 		}
 		const limit = 4 << 20
 		body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		resp.Body.Close()
 		if resp.StatusCode == 425 && method == "GET" && attempt == 0 {
-			fmt.Fprintln(c.stderr, "retry 1/1: 425 too early")
+			if poll == nil {
+				fmt.Fprintln(c.stderr, "retry 1/1: 425 too early")
+			}
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if poll != nil {
+				poll.transient = resp.StatusCode == 425 || resp.StatusCode == 429 || resp.StatusCode/100 == 5
+			}
 			switch resp.StatusCode {
 			case 400:
 				return c.usage("server rejected the request")
@@ -586,11 +603,26 @@ func (c *ctlRun) request(ctx context.Context, action, user, token string, in, ou
 			case 429:
 				var reply consoleErrorResponse
 				json.Unmarshal(body, &reply)
-				retry := cmp.Or(reply.Error.RetryAfter, first(strconv.Atoi(resp.Header.Get("Retry-After"))))
+				header := resp.Header.Get("Retry-After")
+				seconds, _ := strconv.Atoi(header)
+				if poll != nil {
+					// Bound seconds before converting an untrusted value to nanoseconds.
+					retry := max(0, seconds, reply.Error.RetryAfter)
+					poll.after = min(time.Duration(retry), time.Duration(1<<63-1)/time.Second) * time.Second
+					if at, err := http.ParseTime(header); err == nil {
+						poll.after = max(poll.after, time.Until(at))
+					}
+					return &ctlError{6, "rate_limited", "429 rate limited", "wait before retrying"}
+				}
+				retry := cmp.Or(reply.Error.RetryAfter, seconds)
 				return &ctlError{6, "rate_limited", fmt.Sprintf("rate limited (retry_after=%d)", max(1, retry)), "wait before retrying"}
 			default:
 				return &ctlError{1, "internal", fmt.Sprintf("unexpected HTTP status %d", resp.StatusCode), "check the HTTPS endpoint and server status"}
 			}
+		}
+		if poll != nil && err != nil {
+			poll.transient = true
+			return &ctlError{1, "internal", "HTTPS response read failed", "check the server, network and --timeout"}
 		}
 		if err != nil || len(body) > limit {
 			return ctlBadResponse()
@@ -1410,22 +1442,39 @@ func (c *ctlRun) enroll(in consoleJoinRequest, pairing, user, credential string)
 	defer progress.Stop()
 	poll := time.NewTimer(delay)
 	defer poll.Stop()
+	deadline, _ := ctx.Deadline()
+	var failures int
+	var lastFailure string
 	for {
 		select {
 		case <-ctx.Done():
-			return consoleJoinResult{}, &ctlError{8, "timeout", "approval timed out", "ask the administrator to check the request before joining again"}
+			message := "approval timed out"
+			if failures > 0 {
+				message += fmt.Sprintf(" (consecutive poll failures: %d, last: %s)", failures, lastFailure)
+			}
+			return consoleJoinResult{}, &ctlError{8, "timeout", message, "ask the administrator to check the request before joining again"}
 		case <-progress.C:
 			if !keyed {
 				fmt.Fprintf(c.stderr, "waiting for approval (%s elapsed)\n", time.Since(start).Truncate(time.Second))
 			}
 		case <-poll.C:
 			var r consoleResult[consoleJoinResult]
-			e := c.request(ctx, "join/"+j.ID, "", pairing, nil, &r)
+			var retry ctlPollRetry
+			e := c.requestWithRetryInfo(ctx, "join/"+j.ID, "", pairing, nil, &r, &retry)
 			if ctx.Err() != nil {
 				continue
 			}
 			if e != nil {
-				return consoleJoinResult{}, e
+				if !retry.transient {
+					return consoleJoinResult{}, e
+				}
+				failures++
+				lastFailure = e.Message
+				fmt.Fprintf(c.stderr, "poll failure %d: %s\n", failures, lastFailure)
+				if wait := max(pollInterval, retry.after); wait < time.Until(deadline) {
+					poll.Reset(wait)
+				}
+				continue
 			}
 			if r.Result.Code != "" || r.Result.ID != "" && r.Result.ID != j.ID {
 				return consoleJoinResult{}, ctlBadResponse()
@@ -1435,6 +1484,7 @@ func (c *ctlRun) enroll(in consoleJoinRequest, pairing, user, credential string)
 				if keyed {
 					return consoleJoinResult{}, ctlBadResponse()
 				}
+				failures = 0
 				poll.Reset(pollInterval)
 			case "approved":
 				return r.Result, nil
