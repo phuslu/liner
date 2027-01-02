@@ -18,7 +18,7 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// A target is negotiating, connected, or backing off (retry is set).
+// Backoff (retry) delays negotiation or, while connected, only new streams.
 // directMu guards the table and timers. Removed connections can only drain.
 type http3Direct struct {
 	target        string
@@ -26,6 +26,7 @@ type http3Direct struct {
 	cancel        context.CancelFunc
 	conn          *quic.Conn
 	streams       int
+	pending       int // subset of streams awaiting confirmation
 	last, expires time.Time
 	expiry, renew *time.Timer
 	attempts      int
@@ -81,13 +82,13 @@ func (d *HTTP3Dialer) startDirect(c *http3ClientConn, target string) {
 	now := time.Now()
 	var attempts int
 	if old := d.direct[target]; old != nil {
-		if old.retry.IsZero() || now.Before(old.retry) {
+		if old.conn != nil || old.retry.IsZero() || now.Before(old.retry) {
 			return
 		}
 		attempts = old.attempts
 	} else if len(d.direct) >= 256 {
 		for k, v := range d.direct {
-			if !v.retry.IsZero() && !now.Before(v.retry) {
+			if v.conn == nil && !v.retry.IsZero() && !now.Before(v.retry) {
 				delete(d.direct, k)
 			}
 		}
@@ -131,19 +132,28 @@ func (d *HTTP3Dialer) failDirect(s *http3Direct, err error) {
 		d.directMu.Unlock()
 		return
 	}
-	if s.conn != nil && !time.Now().Before(s.expires) {
+	now := time.Now()
+	if s.conn != nil && !now.Before(s.expires) {
 		d.directMu.Unlock()
 		d.expireDirect(s)
 		return
 	}
-	// A slow proxy_pass is not evidence that other streams are broken.
-	s.stop(err != errDirectTimeout || s.streams == 0)
+	if err == errDirectTimeout && now.Before(s.retry) {
+		d.directMu.Unlock()
+		return
+	}
 	n := s.attempts + 1
 	delay := min(30*time.Second<<min(n-1, 5), 10*time.Minute)
 	if errors.Is(err, errDirectDenied) {
 		delay = 10 * time.Minute
 	}
-	d.direct[s.target] = &http3Direct{target: s.target, attempts: n, retry: time.Now().Add(delay)}
+	// Keep renewing only for confirmed streams, not other pending opens.
+	if err == errDirectTimeout && s.streams > s.pending {
+		s.attempts, s.retry = n, now.Add(delay)
+	} else {
+		s.stop(err != errDirectTimeout || s.streams == 0)
+		d.direct[s.target] = &http3Direct{target: s.target, attempts: n, retry: now.Add(delay)}
+	}
 	d.directMu.Unlock()
 	if d.Logger != nil {
 		d.Logger.Warn("http3 direct failed", "target", s.target, "reason", err, "attempt", n, "retry_after", delay)
@@ -433,21 +443,26 @@ func (d *HTTP3Dialer) dialDirect(ctx context.Context, target string) (net.Conn, 
 	d.directMu.Lock()
 	d.checkDirectPin()
 	s := d.direct[target]
-	if s == nil || s.conn == nil || !time.Now().Before(s.expires) || s.conn.Context().Err() != nil {
+	now := time.Now()
+	if s == nil || s.conn == nil || now.Before(s.retry) || !now.Before(s.expires) || s.conn.Context().Err() != nil {
 		d.directMu.Unlock()
 		return nil, nil
 	}
 	s.streams++
+	s.pending++
 	d.directMu.Unlock()
-	release := sync.OnceFunc(func() {
+	release := func(pending bool) {
 		d.directMu.Lock()
+		if pending {
+			s.pending--
+		}
 		s.streams--
 		s.last = time.Now()
 		if s.streams == 0 && d.direct[target] != s {
 			s.stop(true)
 		}
 		d.directMu.Unlock()
-	})
+	}
 	setup, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	stream, err := s.conn.OpenStreamSync(setup)
@@ -463,17 +478,23 @@ func (d *HTTP3Dialer) dialDirect(ctx context.Context, target string) (net.Conn, 
 		if stop() && err == nil && setup.Err() == nil {
 			d.directMu.Lock()
 			d.checkDirectPin()
-			valid := d.direct[target] == s && time.Now().Before(s.expires) && setup.Err() == nil
-			d.directMu.Unlock()
-			if valid {
-				return &http3DirectStream{c, release}, nil
+			now := time.Now()
+			if d.direct[target] == s && now.Before(s.expires) && setup.Err() == nil {
+				s.pending--
+				// An already pending confirmation must not undo a concurrent timeout.
+				if s.attempts != 0 && !now.Before(s.retry) {
+					s.attempts, s.retry = 0, time.Time{}
+				}
+				d.directMu.Unlock()
+				return &http3DirectStream{c, sync.OnceFunc(func() { release(false) })}, nil
 			}
+			d.directMu.Unlock()
 		}
 		c.abort()
 	}
 	if setup.Err() != nil && ctx.Err() == nil {
 		d.failDirect(s, errDirectTimeout)
 	}
-	release()
+	release(true)
 	return nil, ctx.Err()
 }

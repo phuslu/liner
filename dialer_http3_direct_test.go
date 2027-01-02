@@ -662,6 +662,10 @@ func TestHTTP3DirectRevokeDevice(t *testing.T) {
 			var status atomic.Int32
 			a := newDirectAccess(t, true, recordDirectStatus(&status), nil)
 			s, live := a.open(t)
+			// Stream backoff must not mask a denied renewal.
+			other := a.dial(t, accessTarget)
+			a.d.failDirect(s, errDirectTimeout)
+			other.Close()
 			consoleAPI(t, a.console, "revoke", `{"name":"`+tc.name+`"}`, 200)
 			s.renew.Reset(0)
 			select {
@@ -747,6 +751,9 @@ func TestHTTP3DirectLifetime(t *testing.T) {
 			case "drain", "expiry":
 				if mode == "drain" {
 					d.CloseIdleConnections()
+					if s.ctx.Err() == nil || s.renew.Stop() {
+						t.Fatal("explicit drain did not stop renewal")
+					}
 				} else {
 					fail.Store(503)
 					s.renew.Reset(0)
@@ -926,26 +933,39 @@ func TestHTTP3DirectBackoff(t *testing.T) {
 }
 
 func TestHTTP3DirectSlowConfirmation(t *testing.T) {
+	t.Run("confirmed", func(t *testing.T) { testHTTP3DirectSlowConfirmation(t, true) })
+	t.Run("pendingOnly", func(t *testing.T) { testHTTP3DirectSlowConfirmation(t, false) })
+}
+
+func testHTTP3DirectSlowConfirmation(t *testing.T, confirmed bool) {
+	t.Parallel()
 	var calls atomic.Int32
-	slow := make(chan struct{})
+	slow := make(chan struct{}, 2)
 	a := newDirectAccess(t, true, nil, tunTestDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if calls.Add(1) == 3 {
-			close(slow)
+		if n := calls.Add(1); n == 3 || n == 4 {
+			slow <- struct{}{}
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
 		return new(net.Dialer).DialContext(ctx, network, addr)
 	}))
+	var logs directTestLog
+	a.d.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 	old, live := a.open(t)
+	if !confirmed {
+		live.Close()
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	start := time.Now()
-	result := make(chan net.Conn, 1)
-	go func() { c, _ := a.d.DialContext(ctx, "tcp", accessTarget); result <- c }()
-	select {
-	case <-slow:
-	case <-ctx.Done():
-		t.Fatal("missing pending direct stream")
+	result := make(chan net.Conn, cap(slow))
+	for range cap(result) {
+		go func() { c, _ := a.d.DialContext(ctx, "tcp", accessTarget); result <- c }()
+		select {
+		case <-slow:
+		case <-ctx.Done():
+			t.Fatal("missing pending direct stream")
+		}
 	}
 	echo := func(c net.Conn) {
 		t.Helper()
@@ -955,37 +975,172 @@ func TestHTTP3DirectSlowConfirmation(t *testing.T) {
 		}
 		directTestRead(t, c, "live")
 	}
-	echo(live)
-	fallback := <-result
-	if fallback == nil {
-		t.Fatal("no entry fallback")
+	if confirmed {
+		echo(live)
 	}
-	defer fallback.Close()
-	if elapsed := time.Since(start); elapsed < 2*time.Second || elapsed > 5*time.Second || a.connects.Load() != 2 || a.posts.Load() != 1 {
+	for n := 0; n < cap(result); {
+		select {
+		case fallback := <-result:
+			if _, ok := fallback.(*http3Stream); !ok {
+				t.Fatalf("expected entry fallback, got %T", fallback)
+			}
+			fallback.Close()
+			n++
+		case <-time.After(100 * time.Millisecond):
+			if confirmed {
+				echo(live)
+			}
+		case <-ctx.Done():
+			t.Fatal("entry fallback stuck")
+		}
+	}
+	if elapsed := time.Since(start); elapsed < 2*time.Second || elapsed > 5*time.Second || a.connects.Load() != 3 || a.posts.Load() != 1 {
 		t.Fatalf("fallback after %v: CONNECT %d POST %d", elapsed, a.connects.Load(), a.posts.Load())
 	}
+	logs.mu.Lock()
+	text := logs.b.String()
+	logs.mu.Unlock()
+	if strings.Count(text, "http3 direct failed") != 1 || !strings.Contains(text, `reason="http3dialer: direct confirmation timeout" attempt=1 retry_after=30s`) {
+		t.Fatal("expected one timeout backoff", text)
+	}
+	d := a.d
+	d.directMu.Lock()
+	remaining := old.pending
+	d.directMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("pending after fallback: %d", remaining)
+	}
+	if !confirmed {
+		d.directMu.Lock()
+		retry := d.direct[accessTarget]
+		retired := retry != nil && retry != old && retry.conn == nil && retry.attempts == 1 && time.Now().Before(retry.retry)
+		d.directMu.Unlock()
+		if !retired {
+			t.Fatal("concurrent timeouts without a confirmed stream did not replace the connection with backoff")
+		}
+		waitDirectAccess(t, func() bool { return old.conn.Context().Err() != nil })
+		d.directMu.Lock()
+		retry.retry = time.Now()
+		d.directMu.Unlock()
+		a.dial(t, accessTarget).Close()
+		fresh := a.wait(t, accessTarget, connected)
+		if fresh.conn == old.conn || a.posts.Load() != 2 || a.connects.Load() != 4 {
+			t.Fatal("did not renegotiate after backoff")
+		}
+		return
+	}
+	// Compress the remaining grant, keeping the real renewal and expiry callbacks.
+	d.directMu.Lock()
+	expires := time.Now().Add(2 * time.Second)
+	old.expires = expires
+	old.expiry.Reset(time.Until(expires))
+	pending := old.renew.Reset(0)
+	d.directMu.Unlock()
+	waitDirectAccess(t, func() bool {
+		echo(live)
+		d.directMu.Lock()
+		defer d.directMu.Unlock()
+		return a.posts.Load() == 2 && old.expires.After(expires)
+	})
+	for time.Now().Before(expires) {
+		echo(live)
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !pending || a.posts.Load() != 2 {
+		t.Errorf("timeout stopped renewal: pending=%v POSTs=%d", pending, a.posts.Load())
+	}
 	echo(live)
-	retry := a.wait(t, accessTarget, backedOff)
-	a.d.directMu.Lock()
+	entry := a.dial(t, accessTarget)
+	if _, ok := entry.(*http3Stream); !ok || a.posts.Load() != 2 {
+		t.Fatalf("expected entry during backoff, got %T", entry)
+	}
+	d.directMu.Lock()
+	retained := d.direct[accessTarget] == old && old.expires.After(expires) && old.attempts == 1
+	old.retry = time.Now()
+	d.directMu.Unlock()
+	if !retained {
+		t.Fatal("renewal lost the connection or reset stream backoff")
+	}
+	d.startDirect(d.conn.Load(), accessTarget)
+	next := a.dial(t, accessTarget)
+	if c, ok := next.(*http3DirectStream); !ok || c.conn != old.conn || a.connects.Load() != 4 || a.posts.Load() != 2 {
+		t.Fatal("did not reuse direct connection after backoff")
+	}
+	d.directMu.Lock()
+	reset := old.pending == 0 && old.attempts == 0 && old.retry.IsZero()
+	d.directMu.Unlock()
+	if !reset {
+		t.Fatal("successful confirmation did not clear backoff")
+	}
+	echo(next)
+	echo(live)
+}
+
+func TestHTTP3DirectTimeoutBackoff(t *testing.T) {
+	a := newDirectAccess(t, true, nil, nil)
+	old, opening := a.open(t)
+	d := a.d
+	live := a.dial(t, accessTarget)
+	// Stand in for an unconfirmed stream at each call to failDirect.
+	d.directMu.Lock()
+	old.pending = 1
+	d.directMu.Unlock()
+	for i, delay := range []time.Duration{30 * time.Second, time.Minute} {
+		start := time.Now()
+		d.failDirect(old, errDirectTimeout)
+		if i == 1 {
+			live.Close()
+			// The last timeout in the same batch must not retire the connection.
+			d.failDirect(old, errDirectTimeout)
+		}
+		d.directMu.Lock()
+		ok := d.direct[accessTarget] == old && old.attempts == i+1 && !old.retry.Before(start.Add(delay)) && !old.retry.After(time.Now().Add(delay))
+		old.retry = time.Now()
+		d.directMu.Unlock()
+		if !ok {
+			t.Fatal("wrong connected backoff", delay)
+		}
+	}
+	// A full table must not reclaim a connected target whose retry is due.
+	d.directMu.Lock()
+	for i := range 255 {
+		key := fmt.Sprint(i)
+		d.direct[key] = &http3Direct{target: key, retry: time.Now().Add(time.Minute)}
+	}
+	d.directMu.Unlock()
+	d.startDirect(d.conn.Load(), "other")
+	d.directMu.Lock()
+	full := len(d.direct) == 256 && d.direct[accessTarget] == old && d.direct["other"] == nil
+	d.directMu.Unlock()
+	if !full {
+		t.Fatal("reclaimed a live connection")
+	}
+	// With only the timing-out stream left, retire and renegotiate as before.
+	d.failDirect(old, errDirectTimeout)
+	d.directMu.Lock()
+	old.pending--
+	d.directMu.Unlock()
+	opening.Close()
+	waitDirectAccess(t, func() bool { return old.conn.Context().Err() != nil })
+	d.directMu.Lock()
+	retry := d.direct[accessTarget]
 	retry.retry = time.Now()
-	a.d.directMu.Unlock()
+	d.directMu.Unlock()
 	a.dial(t, accessTarget).Close()
 	fresh := a.wait(t, accessTarget, connected)
 	next := a.dial(t, accessTarget)
-	if fresh.conn == old.conn || a.connects.Load() != 3 || a.posts.Load() != 2 {
+	if fresh.conn == old.conn || a.connects.Load() != 2 || a.posts.Load() != 2 {
 		t.Fatal("missing replacement")
 	}
-	echo(live)
-	live.Close()
-	waitDirectAccess(t, func() bool { return old.conn.Context().Err() != nil })
 	// Even a queued expiry callback from the retired generation must be harmless.
-	a.d.directMu.Lock()
+	d.directMu.Lock()
 	old.expires = time.Now()
-	a.d.directMu.Unlock()
-	a.d.expireDirect(old)
-	echo(next)
+	d.directMu.Unlock()
+	d.expireDirect(old)
+	io.WriteString(next, "live")
+	directTestRead(t, next, "live")
 	a.dial(t, accessTarget).Close()
-	if a.connects.Load() != 3 {
+	if a.connects.Load() != 2 {
 		t.Fatal("old connection evicted its replacement")
 	}
 }
