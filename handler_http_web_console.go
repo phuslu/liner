@@ -542,7 +542,7 @@ func (h *HTTPWebConsoleHandler) direct(w http.ResponseWriter, req *http.Request)
 	var name, target, node string
 	fail := func(status, retry int, reason string) {
 		log.Warn().Xid("trace_id", ri.TraceID).Str("device", name).Str("target", target).Str("node", node).
-			Str("reason", reason).Msg("net direct failed")
+			Int("status", status).Str("reason", reason).Msg("net direct failed")
 		consoleError(w, status, retry)
 	}
 	if len(req.Header.Values("Authorization")) != 1 {
@@ -572,24 +572,12 @@ func (h *HTTPWebConsoleHandler) direct(w http.ResponseWriter, req *http.Request)
 		fail(400, 0, "invalid request")
 		return
 	}
-	r, exit, reason := h.State.target(snap, d, in.Target)
-	if reason == netInvalidTarget || reason == netInvalidAddress {
-		fail(400, 0, reason)
-		return
+	r, node, status, reason := h.State.directTarget(snap, d, in.Target)
+	if status != 400 {
+		target = in.Target
 	}
-	target = in.Target
 	if r == nil {
-		// Exits and relays never support direct connections, even when online.
-		if reason == netOffline && exit.target == "" {
-			fail(503, 0, reason)
-			return
-		}
-		fail(404, 0, reason)
-		return
-	}
-	node = r.name
-	if !r.direct {
-		fail(404, 0, "direct not supported")
+		fail(status, 0, reason)
 		return
 	}
 	if ri.ConnOps == nil || ri.ConnOps.QuicConn == nil {
@@ -597,7 +585,13 @@ func (h *HTTPWebConsoleHandler) direct(w http.ResponseWriter, req *http.Request)
 		return
 	}
 	in.candidates(AddrPortFromNetAddr(ri.ConnOps.QuicConn.RemoteAddr()))
-	out, status, reason := h.State.grantDirect(req.Context(), snap, r, d, in.netDirectPeer)
+	var out netDirectResult
+	if r.relay {
+		normalized, _ := normalizeNetName(target)
+		out, status, reason = h.State.relayDirect(req.Context(), snap, d, r, netRelayDirectRequest{name, normalized, in.netDirectPeer}, 8)
+	} else {
+		out, status, reason = h.State.grantDirect(req.Context(), snap, r, d, netDirectGrant{Name: name, netDirectPeer: in.netDirectPeer})
+	}
 	if status != 200 {
 		fail(status, 0, reason)
 		return

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -157,7 +158,12 @@ func TestConsoleDirectOfflineSpecial(t *testing.T) {
 	s.mu.Lock()
 	s.relays.Delete("nas")
 	s.mu.Unlock()
-	check(relayForwardHost, 502) // Registration disappeared before binding.
+	// Registration disappeared before binding. CONNECT still returns 502.
+	body := strings.Replace(directTestBody, "nas.liner:22", relayForwardHost, 1)
+	consoleCheck(t, h, directRequest(body), 503)
+	if w := relayForwardRequest(forward, relayForwardHost); w.Code != 502 {
+		t.Fatal(w.Code)
+	}
 	// Simulate a newer device snapshot with no grant for the learned route.
 	netTestPublish(t, s, netTestRows())
 	s.mu.Lock()
@@ -501,7 +507,7 @@ func TestNetDirectAuthorization(t *testing.T) {
 				}
 			}
 			if change == "withdraw" || change == "replace" {
-				if _, status, _ := s.grantDirect(ctx, snap, r, d, netDirectPeer{}); status != 503 {
+				if _, status, _ := s.grantDirect(ctx, snap, r, d, netDirectGrant{}); status != 503 {
 					t.Fatal("opened after detachment")
 				}
 				select {
@@ -541,7 +547,7 @@ func TestNetDirectSpecialPorts(t *testing.T) {
 	s := h.State
 	netTestPublish(t, s, netRelayRows()+"desk,"+consoleDigest(netTestToken)+",home,240.1.0.12,0,1,,*,,0,nas,,,\n")
 	_, exit := dial()
-	_, relay := dial()
+	child, relay := dial()
 	_, cc := dial()
 	directRegister(t, ctx, exit, "1", "exit.liner/3128")
 	directRegister(t, ctx, relay, "1", "relay.liner/3129")
@@ -562,8 +568,23 @@ func TestNetDirectSpecialPorts(t *testing.T) {
 		runtime.Gosched()
 	}
 	consoleCheck(t, h, advertiseRequest("nas", advertiseBody(1, testDBRoute)), 204)
-	for _, target := range []string{"example.com:443", "db.liner:5432"} {
-		directCheck(t, directPost(ctx, cc, strings.Replace(directTestBody, "nas.liner:22", target, 1)), 404)
+	directCheck(t, directPost(ctx, cc, strings.Replace(directTestBody, "nas.liner:22", "example.com:443", 1)), 404)
+	// A legacy relay rejects POST but keeps the session for further opens.
+	for range 2 {
+		result := directPost(ctx, cc, strings.Replace(directTestBody, "nas.liner:22", relayForwardHost, 1))
+		st, err := child.AcceptStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		directTestRead(t, st, HTTP3TunnelOpenFrame)
+		req, err := http.ReadRequest(bufio.NewReader(st))
+		if err != nil || req.Method != "POST" || req.RequestURI != "/console/api/direct" || req.Header.Get("X-Liner-Hops") != "8" || req.Header.Get("Authorization") != "" {
+			t.Fatal("wrong relay request", err)
+		}
+		io.WriteString(st, "HTTP/1.1 400 Bad Request\r\n\r\n")
+		st.CancelRead(0)
+		st.Close()
+		directCheck(t, result, 404)
 	}
 }
 

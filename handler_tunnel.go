@@ -220,10 +220,13 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 
 		defer ln.Close()
 		var stopped chan struct{}
+		var handler NetRelayHandler
 		if relay && h.RelayHandler != nil {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithCancel(ctx)
 			client, dialer := h.advertiseClient(ctx, ln.(*TunnelListener), dialerURL)
+			handler = *h.RelayHandler
+			handler.parent = dialer.Hostname()
 			stopped = make(chan struct{})
 			go func(session string) {
 				defer close(stopped)
@@ -256,7 +259,7 @@ func (h *TunnelHandler) Serve(ctx context.Context) {
 				if relay {
 					// A relay must never reach proxy_pass or the shared memory listeners.
 					if h.RelayHandler != nil {
-						go h.RelayHandler.handle(ctx, rconn)
+						go handler.handle(ctx, rconn)
 					} else {
 						rconn.Close()
 					}

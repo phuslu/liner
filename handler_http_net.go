@@ -972,6 +972,7 @@ const netNameTTL = 30 // seconds
 
 type netState struct {
 	serverName            string
+	console               *HTTPConsoleConfig
 	export                atomic.Pointer[netDevice] // Name policy only; an upstream has no local group or exit.
 	groups                map[string]netGroup
 	admins                map[string]netAdmin
@@ -1068,6 +1069,7 @@ func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, err
 	}
 	s := &netState{
 		serverName:  serverName,
+		console:     c,
 		groups:      groups,
 		admins:      admins,
 		adminFile:   ai,
@@ -2392,8 +2394,25 @@ func (p *netDirectPeer) candidates(peer netip.AddrPort) {
 	p.Addrs = addrs
 }
 
+// The first address is observed at the peer's own entry. Never replace it
+// with the address of a relay, or treat the remainder as observed endpoints.
+func (p netDirectPeer) validCandidates() bool {
+	if len(p.Addrs) == 0 {
+		return false
+	}
+	peer := netDirectPeer{p.Fingerprint, p.Addrs[1:]}
+	observed, err := netip.ParseAddrPort(p.Addrs[0])
+	ip := observed.Addr()
+	if !peer.valid() || err != nil || observed.Port() == 0 || ip.Zone() != "" || ip.Is4In6() || !ip.IsGlobalUnicast() && !ip.IsLoopback() {
+		return false
+	}
+	peer.candidates(observed)
+	return slices.Equal(peer.Addrs, p.Addrs)
+}
+
 type netDirectGrant struct {
-	Name string `json:"name"`
+	Name   string `json:"name"`
+	Parent string `json:"parent,omitempty"`
 	netDirectPeer
 	ExpiresIn int `json:"expires_in"`
 }
@@ -2403,14 +2422,211 @@ type netDirectResult struct {
 	ExpiresIn int `json:"expires_in"`
 }
 
-func (s *netState) grantDirect(ctx context.Context, snap *netSnapshot, r *netRegistration, src *netDevice, peer netDirectPeer) (netDirectResult, int, string) {
-	var out netDirectResult
-	// Reading the request, waiting for stream credit and waiting for the reply
-	// can all race a grant change. publish reuses unchanged device records.
-	current := func() bool {
-		now := s.snapshot.Load()
-		return now.byAddr[src.address] == src && now.byAddr[r.listen.Addr()] == snap.byAddr[r.listen.Addr()] && r.streams.Load() >= 0
+const netRelayDirectPath = "/console/api/direct"
+
+type netRelayDirectRequest struct {
+	Name   string `json:"name"`
+	Target string `json:"target"`
+	netDirectPeer
+}
+
+func (s *netState) directTarget(snap *netSnapshot, src *netDevice, target string) (*netRegistration, string, int, string) {
+	r, exit, reason := s.target(snap, src, target)
+	switch {
+	case reason == netInvalidTarget || reason == netInvalidAddress:
+		return nil, "", 400, reason
+	case exit.device != "":
+		return nil, exit.device, 404, "exit not supported"
+	case r != nil:
+		if !r.relay && !r.direct {
+			return nil, r.name, 404, "direct not supported"
+		}
+		return r, r.name, 200, ""
+	case reason == netOffline && exit.relay == "":
+		return nil, "", 503, reason
+	case reason == netUnknownName || exit.relay != "":
+		// Withdrawal (including an export change) and a restarting child
+		// look identical. With a valid owner, let the old grant expire in
+		// at most 90s. Never open a stream without a learned route.
+		normalized, _ := normalizeNetName(target)
+		name, _, _ := strings.Cut(normalized, ".liner:")
+		owner := cmp.Or(snap.relayOwners[name], snap.relayOwners["*"])
+		if owner != "" && src.allowsName(name, "") {
+			return nil, owner, 503, "relay route unavailable"
+		}
 	}
+	return nil, "", 404, reason
+}
+
+func (s *netState) directCurrent(snap *netSnapshot, r *netRegistration, src *netDevice) bool {
+	now := s.snapshot.Load()
+	if src.address.IsValid() {
+		if now.byAddr[src.address] != src {
+			return false
+		}
+	} else if s.export.Load() != src {
+		return false
+	}
+	d := snap.byAddr[r.listen.Addr()]
+	return d != nil && now.byAddr[r.listen.Addr()] == d && r.generation.Load() == d.generation && r.streams.Load() >= 0
+}
+
+func (s *netState) relayDirect(ctx context.Context, snap *netSnapshot, src *netDevice, r *netRegistration, in netRelayDirectRequest, hops int) (netDirectResult, int, string) {
+	var out netDirectResult
+	if hops <= 0 {
+		return out, 404, "relay hop limit"
+	}
+	learned := s.learned.Load()
+	current := func() bool {
+		if !s.directCurrent(snap, r, src) || s.snapshot.Load() != snap || s.learned.Load() != learned {
+			return false
+		}
+		next, _, _ := s.target(snap, src, in.Target)
+		return next == r
+	}
+	if !current() {
+		return out, 503, "relay route changed"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// Ordinary stream, including the regular QUIC open frame. Old relays
+	// reject POST on just this stream; an unknown frame kills the tunnel.
+	conn, err := r.Open(netExitContext{Context: ctx})
+	if err != nil {
+		return out, 502, "open relay stream failed"
+	}
+	var stream *netStream
+	if half, ok := conn.(*netHalfStream); ok {
+		stream = &half.netStream
+	} else {
+		stream = conn.(*netStream)
+	}
+	// Parse all statuses ourselves, not the CONNECT-only 200 check.
+	stream.handedOff = true
+	deadline, _ := ctx.Deadline()
+	_ = stream.SetDeadline(deadline)
+	if _, raw := stream.Conn.(*netQuicStreamConn); raw {
+		// Finish the regular open frame even on cancellation. QUIC Close
+		// must not race Write; interrupt I/O with a deadline first.
+		defer stream.Close()
+	} else {
+		defer stream.abort() // yamux FIN can block.
+	}
+	defer context.AfterFunc(ctx, func() { _ = stream.SetDeadline(time.Now()) })()
+	if ctx.Err() != nil || !current() {
+		return out, 503, "relay route changed or request canceled"
+	}
+	body, err := json.Marshal(in)
+	if err != nil || len(body) > netDirectMaxSize {
+		return out, 502, "invalid relay request"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+r.md.Address+netRelayDirectPath, bytes.NewReader(body))
+	if err != nil {
+		return out, 502, "invalid relay address"
+	}
+	req.Header.Set("X-Liner-Hops", strconv.Itoa(hops))
+	req.Header.Set("Content-Type", "application/json")
+	if err = req.Write(stream); err != nil {
+		return out, 502, "write relay request failed"
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(stream, 16<<10)), req)
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return out, 502, "relay response timeout"
+	}
+	if err != nil || ctx.Err() != nil {
+		return out, 502, "read relay response failed or canceled"
+	}
+	// One request per stream. Closing the stream instead of draining an
+	// untrusted body also bounds malformed or unsupported replies.
+	if !current() {
+		return out, 503, "relay route changed"
+	}
+	switch resp.StatusCode {
+	case 400:
+		return out, 404, "relay direct not supported"
+	case 401, 403, 404:
+		return out, 404, "relay direct denied"
+	case 503:
+		return out, 503, "relay unavailable"
+	case 200:
+	default:
+		return out, 502, "relay direct failed"
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, netDirectMaxSize+1))
+	if err != nil || len(data) > netDirectMaxSize || decodeConsole(bytes.NewReader(data), &out) != nil ||
+		!out.validCandidates() || out.ExpiresIn <= 0 || out.ExpiresIn > netDirectTTL {
+		return out, 502, "invalid relay response"
+	}
+	if ctx.Err() != nil {
+		return out, 502, "relay request canceled"
+	}
+	if !current() {
+		return out, 503, "relay route changed"
+	}
+	return out, 200, ""
+}
+
+func (h *NetRelayHandler) direct(ctx context.Context, upstream net.Conn, reader *bufio.Reader, req *http.Request) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	_ = upstream.SetDeadline(deadline)
+	var in netRelayDirectRequest
+	var out netDirectResult
+	var next string
+	reply := func(status int, reason string) {
+		var data []byte
+		if status == 200 {
+			data, _ = json.Marshal(out)
+		}
+		_, err := fmt.Fprintf(upstream, "HTTP/1.1 %d %s\r\nContent-Length: %d\r\n\r\n%s", status, http.StatusText(status), len(data), data)
+		if err != nil {
+			reason = "relay response failed"
+		}
+		log.Info().Str("parent", h.parent).Str("relay_device", in.Name).Str("target", in.Target).Str("next_hop", next).Int("status", status).Str("reason", reason).Msg("net relay direct")
+	}
+	if req.Proto != "HTTP/1.1" || req.ContentLength <= 0 || req.ContentLength > netDirectMaxSize || len(req.TransferEncoding) != 0 ||
+		decodeConsole(req.Body, &in) != nil || !validNetDeviceName(in.Name) || !in.validCandidates() {
+		in = netRelayDirectRequest{}
+		reply(400, "invalid relay request")
+		return
+	}
+	target, ok := normalizeNetName(in.Target)
+	if !ok || target != in.Target {
+		in.Target = ""
+		reply(404, "expected service name")
+		return
+	}
+	s := h.State
+	if !s.console.directEnabled() {
+		reply(404, "direct disabled")
+		return
+	}
+	values := req.Header.Values("X-Liner-Hops")
+	if len(values) != 1 || len(values[0]) != 1 || values[0][0] < '1' || values[0][0] > '8' {
+		reply(404, "relay hop limit")
+		return
+	}
+	snap, src := s.snapshot.Load(), s.export.Load()
+	r, next, status, reason := s.directTarget(snap, src, target)
+	if r == nil {
+		reply(status, reason)
+		return
+	}
+	// Content-Length ends the body. The parent keeps its write side open
+	// until the response; FIN/reset means cancel, including on yamux.
+	go func() { _, _ = reader.ReadByte(); cancel() }()
+	if r.relay {
+		out, status, reason = s.relayDirect(ctx, snap, src, r, in, int(values[0][0]-'1'))
+	} else {
+		out, status, reason = s.grantDirect(ctx, snap, r, src, netDirectGrant{Name: in.Name, Parent: h.parent, netDirectPeer: in.netDirectPeer})
+	}
+	reply(status, reason)
+}
+
+func (s *netState) grantDirect(ctx context.Context, snap *netSnapshot, r *netRegistration, src *netDevice, grant netDirectGrant) (netDirectResult, int, string) {
+	var out netDirectResult
+	current := func() bool { return s.directCurrent(snap, r, src) }
 	if !current() {
 		return out, 503, "authorization changed"
 	}
@@ -2430,13 +2646,14 @@ func (s *netState) grantDirect(ctx context.Context, snap *netSnapshot, r *netReg
 	_ = c.SetDeadline(deadline)
 	stop := context.AfterFunc(ctx, c.abort)
 	defer stop()
-	if !current() {
-		return out, 503, "authorization changed"
+	if ctx.Err() != nil || !current() {
+		return out, 503, "authorization changed or request canceled"
 	}
 	if _, err := c.Write(s2b(HTTP3TunnelDirectFrame)); err != nil {
 		return out, 502, "write control frame failed"
 	}
-	if json.NewEncoder(c).Encode(netDirectGrant{src.name, peer, netDirectTTL}) != nil || c.CloseWrite() != nil {
+	grant.ExpiresIn = netDirectTTL
+	if json.NewEncoder(c).Encode(grant) != nil || c.CloseWrite() != nil {
 		return out, 502, "write direct grant failed"
 	}
 	data, err := io.ReadAll(io.LimitReader(c, netDirectMaxSize+1))
@@ -2603,6 +2820,7 @@ const (
 	netInvalidAddress = "invalid address"
 	netInvalidTarget  = "invalid target"
 	netOffline        = "offline"
+	netUnknownName    = "unknown name"
 )
 
 func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netRegistration, netExitTarget, string) {
@@ -2618,7 +2836,7 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 			learned := s.learned.Load()
 			route, ok := (*learned)[name]
 			if !ok {
-				return nil, exit, "unknown name"
+				return nil, exit, netUnknownName
 			}
 			if !src.allowsName(name, "") {
 				return nil, exit, "outside allow_names"
@@ -2822,7 +3040,7 @@ func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 	var w io.Writer
 	rc := http.NewResponseController(rw)
 	if req.ProtoAtLeast(2, 0) {
-		if req.ProtoMajor == 3 && r.direct {
+		if req.ProtoMajor == 3 && (r.direct || r.relay && h.State.console.directEnabled()) {
 			rw.Header().Set("X-Liner-Direct", "1")
 		}
 		rw.WriteHeader(http.StatusOK)
@@ -2878,7 +3096,8 @@ func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 // Only a registered upstream session can supply these streams. Its authority
 // is the current export policy, never the peer's headers or a selected exit.
 type NetRelayHandler struct {
-	State *netState
+	State  *netState
+	parent string // From this tunnel dialer, not a request header.
 }
 
 func (h *NetRelayHandler) handle(ctx context.Context, upstream net.Conn) {
@@ -2894,6 +3113,10 @@ func (h *NetRelayHandler) handle(ctx context.Context, upstream net.Conn) {
 
 	reader := bufio.NewReader(io.LimitReader(upstream, 16<<10))
 	req, err := http.ReadRequest(reader)
+	if err == nil && req.Method == http.MethodPost && req.RequestURI == netRelayDirectPath {
+		h.direct(setup, upstream, reader, req)
+		return
+	}
 	if err != nil || req.Method != http.MethodConnect || req.Proto != "HTTP/1.1" || req.ContentLength != 0 || len(req.TransferEncoding) != 0 {
 		io.WriteString(upstream, "HTTP/1.1 400 Bad Request\r\n\r\n")
 		return

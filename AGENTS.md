@@ -217,6 +217,12 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
 - Mesh handlers take the peer IP from `ri.RemoteAddr.Addr()`, never `RealIP`.
 - Keep direct grants off the entry. Reauthorize each renewal. Only the
   entry-observed peer can supply a public IPv4 candidate.
+- Send relay direct requests as HTTP/1.1 POST on ordinary tunnel streams.
+  Unknown QUIC open frames tear down older relay sessions. Leave the request
+  side open after Content-Length: FIN cancels downstream work.
+- A missing learned route with an authorized owner is not a revocation:
+  restart and export withdrawal look identical. Retry until grant expiry.
+  A changed peer fingerprint, unlike a missing route, ends the old grant.
 - Bind each direct connection to one service port. Grant expiry closes
   even active streams. Fall back only before the confirmation byte.
 - Check candidate routes on both peers. Never probe or dial through a

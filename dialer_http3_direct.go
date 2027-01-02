@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"slices"
 	"sync"
 	"time"
 
@@ -213,15 +212,7 @@ func (d *HTTP3Dialer) requestDirect(ctx context.Context, c *http3ClientConn, s *
 		return out, errors.New("http3dialer: invalid direct response")
 	}
 	out.ExpiresIn = min(out.ExpiresIn, netDirectTTL)
-	// The first endpoint was observed by the entry, not claimed by the node.
-	peer := netDirectPeer{out.Fingerprint, out.Addrs[1:]}
-	observed, err := netip.ParseAddrPort(out.Addrs[0])
-	ip := observed.Addr()
-	if !peer.valid() || err != nil || observed.Port() == 0 || ip.Zone() != "" || ip.Is4In6() || !ip.IsGlobalUnicast() && !ip.IsLoopback() {
-		return out, errors.New("http3dialer: invalid direct peer")
-	}
-	peer.candidates(observed)
-	if !slices.Equal(peer.Addrs, out.Addrs) {
+	if !out.validCandidates() {
 		return out, errors.New("http3dialer: invalid direct candidates")
 	}
 	return out, nil
@@ -386,7 +377,8 @@ func (d *HTTP3Dialer) renewDirect(s *http3Direct, cfg *tls.Config, fp string, ti
 			return
 		}
 		if err == nil && fp != out.Fingerprint {
-			err = errors.New("http3dialer: direct fingerprint changed")
+			d.failDirect(s, errors.New("http3dialer: direct fingerprint changed"))
+			return
 		}
 	} else {
 		err = errors.New("http3dialer: entry unavailable")

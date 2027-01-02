@@ -452,6 +452,7 @@ func TestTunnelDirectDialFallback(t *testing.T) {
 	a.dial(t, accessTarget).Close()
 	a.wait(t, accessTarget, connected)
 	c := a.dial(t, accessTarget)
+	defer c.Close()
 	if _, ok := c.(*http3Stream); !ok || a.connects.Load() != 2 || calls.Load() != 3 {
 		t.Fatalf("expected one fallback: %T, CONNECTs %d, dials %d", c, a.connects.Load(), calls.Load())
 	}
@@ -559,7 +560,7 @@ func TestTunnelDirectTimers(t *testing.T) {
 		in := netDirectGrant{Name: "desk", ExpiresIn: 90, netDirectPeer: netDirectPeer{Fingerprint: directTestFP}}
 		add := func() *tunnelDirectGrant {
 			t.Helper()
-			g, err := h.authorizeDirect(t.Context(), in)
+			g, err := h.authorizeDirect(t.Context(), in, time.Now())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -571,9 +572,14 @@ func TestTunnelDirectTimers(t *testing.T) {
 			defer h.directMu.Unlock()
 			return h.directGrants[directTestFP]
 		}
-		g := add()
+		received := time.Now()
+		time.Sleep(2 * time.Second)
+		g, err := h.authorizeDirect(t.Context(), in, received)
+		if err != nil || g.expires != received.Add(90*time.Second) {
+			t.Fatal("setup extended grant", err)
+		}
 		timer := g.timer
-		time.Sleep(89 * time.Second)
+		time.Sleep(87 * time.Second)
 		if add() != g || g.timer != timer {
 			t.Fatal("renewal replaced timer")
 		}
@@ -598,7 +604,7 @@ func TestTunnelDirectTimers(t *testing.T) {
 			t.Fatal("stale callback damaged replacement")
 		}
 		in.Name = "other"
-		if _, err := h.authorizeDirect(t.Context(), in); err == nil || next.name != "desk" {
+		if _, err := h.authorizeDirect(t.Context(), in, time.Now()); err == nil || next.name != "desk" {
 			t.Fatal("renamed client on renewal")
 		}
 		for i := range 1023 {
@@ -606,7 +612,7 @@ func TestTunnelDirectTimers(t *testing.T) {
 			add()
 		}
 		in.Fingerprint = directNodeFP
-		if _, err := h.authorizeDirect(t.Context(), in); err == nil || count() != 1024 {
+		if _, err := h.authorizeDirect(t.Context(), in, time.Now()); err == nil || count() != 1024 {
 			t.Fatal("grant limit not enforced")
 		}
 		time.Sleep(90 * time.Second)
@@ -757,7 +763,7 @@ tunnel: [{dialer: edge, remote_listen: ['.liner:22'], proxy_pass: '%s'}]
 	client := must(GenerateTLSConfig())
 	snap := s.snapshot.Load()
 	peer := netDirectPeer{Fingerprint: directFingerprint(client.Certificates[0].Certificate[0]), Addrs: []string{"127.0.0.1:12345"}}
-	result, status, reason := s.grantDirect(ctx, snap, r, snap.byAddr[snap.byName["desk"]], peer)
+	result, status, reason := s.grantDirect(ctx, snap, r, snap.byAddr[snap.byName["desk"]], netDirectGrant{Name: "desk", netDirectPeer: peer})
 	if status != 200 || result.ExpiresIn != 90 || result.Addrs[0] != r.qconn.RemoteAddr().String() {
 		t.Fatalf("D2 grant: %+v %d %s", result, status, reason)
 	}
@@ -791,7 +797,7 @@ tunnel: [{dialer: edge, remote_listen: ['.liner:22'], proxy_pass: '%s'}]
 		peer.Addrs = []string{probe.LocalAddr().String()}
 		break
 	}
-	if _, status, reason := s.grantDirect(ctx, snap, r, snap.byAddr[snap.byName["desk"]], peer); status != 200 {
+	if _, status, reason := s.grantDirect(ctx, snap, r, snap.byAddr[snap.byName["desk"]], netDirectGrant{Name: "desk", netDirectPeer: peer}); status != 200 {
 		t.Fatal(status, reason)
 	}
 	if probe != nil {
@@ -887,7 +893,7 @@ func TestTunnelDirectShutdownLimit(t *testing.T) {
 		if d := time.Since(start); d != 500*time.Millisecond {
 			t.Fatal("wrong direct shutdown limit", d)
 		}
-		if _, err := h.authorizeDirect(t.Context(), netDirectGrant{ExpiresIn: 90}); !errors.Is(err, net.ErrClosed) {
+		if _, err := h.authorizeDirect(t.Context(), netDirectGrant{ExpiresIn: 90}, time.Now()); !errors.Is(err, net.ErrClosed) {
 			t.Fatal("accepted grant during shutdown")
 		}
 	})

@@ -25,9 +25,17 @@ import (
 // of the tunnel. Only directMu protects the grant and its connections.
 type tunnelDirectGrant struct {
 	name    string
+	parent  string
 	expires time.Time
 	timer   *time.Timer
 	conns   map[*quic.Conn]struct{}
+}
+
+func (g *tunnelDirectGrant) logPeer(e *log.Entry) *log.Entry {
+	if g.parent != "" {
+		return e.Str("relay_device", g.name).Str("parent", g.parent)
+	}
+	return e.Str("device", g.name)
 }
 
 func directFingerprint(der []byte) string {
@@ -76,7 +84,7 @@ func (h *TunnelHandler) directConfig() (*tls.Config, error) {
 	return cfg, nil
 }
 
-func (h *TunnelHandler) authorizeDirect(ctx context.Context, in netDirectGrant) (*tunnelDirectGrant, error) {
+func (h *TunnelHandler) authorizeDirect(ctx context.Context, in netDirectGrant, received time.Time) (*tunnelDirectGrant, error) {
 	h.directMu.Lock()
 	defer h.directMu.Unlock()
 	if h.directStopping.Load() {
@@ -89,7 +97,10 @@ func (h *TunnelHandler) authorizeDirect(ctx context.Context, in netDirectGrant) 
 		h.directGrants = make(map[string]*tunnelDirectGrant)
 	}
 	now := time.Now()
-	until := now.Add(time.Duration(min(in.ExpiresIn, netDirectTTL)) * time.Second)
+	until := received.Add(time.Duration(min(in.ExpiresIn, netDirectTTL)) * time.Second)
+	if !now.Before(until) {
+		return nil, context.DeadlineExceeded
+	}
 	fp := in.Fingerprint
 	if g := h.directGrants[fp]; g != nil && now.Before(g.expires) {
 		if g.name != in.Name {
@@ -110,7 +121,7 @@ func (h *TunnelHandler) authorizeDirect(ctx context.Context, in netDirectGrant) 
 	if len(h.directGrants) >= 1024 {
 		return nil, errors.New("direct grant limit reached")
 	}
-	g := &tunnelDirectGrant{name: in.Name, expires: until, conns: make(map[*quic.Conn]struct{})}
+	g := &tunnelDirectGrant{name: in.Name, parent: in.Parent, expires: until, conns: make(map[*quic.Conn]struct{})}
 	h.directGrants[fp] = g
 	g.timer = time.AfterFunc(time.Until(until), func() {
 		h.directMu.Lock()
@@ -214,13 +225,13 @@ func (ln *QuicTunnelListener) listenDirect(cfg *tls.Config) error {
 			h.directMu.Unlock()
 			// The transport must outlive CONNECTION_CLOSE, not the copies to proxy_pass.
 			ln.work.Add(1)
-			log.Info().Str("device", g.name).Uint16("port", h.netPort).NetIPAddrPort("remote_addr", AddrPortFromNetAddr(conn.RemoteAddr())).Msg("tunnel direct connected")
+			g.logPeer(log.Info()).Uint16("port", h.netPort).NetIPAddrPort("remote_addr", AddrPortFromNetAddr(conn.RemoteAddr())).Msg("tunnel direct connected")
 			context.AfterFunc(conn.Context(), func() {
 				defer ln.work.Done()
 				h.directMu.Lock()
 				delete(g.conns, conn)
 				h.directMu.Unlock()
-				log.Info().Str("device", g.name).Uint16("port", h.netPort).NetIPAddrPort("remote_addr", AddrPortFromNetAddr(conn.RemoteAddr())).Type("reason", context.Cause(conn.Context())).Msg("tunnel direct disconnected")
+				g.logPeer(log.Info()).Uint16("port", h.netPort).NetIPAddrPort("remote_addr", AddrPortFromNetAddr(conn.RemoteAddr())).Type("reason", context.Cause(conn.Context())).Msg("tunnel direct disconnected")
 			})
 			go h.serveDirect(conn, g, ln.idle)
 		}
@@ -240,7 +251,7 @@ func (h *TunnelHandler) serveDirect(conn *quic.Conn, g *tunnelDirectGrant, idle 
 			var b [4]byte
 			if _, err := io.ReadFull(stream, b[:]); err != nil || string(b[:]) != HTTP3TunnelOpenFrame {
 				c.reset(net.ErrClosed)
-				log.Warn().Str("device", g.name).Msg("invalid or incomplete direct open frame")
+				g.logPeer(log.Warn()).Msg("invalid or incomplete direct open frame")
 				return
 			}
 			h.directMu.Lock()
@@ -248,7 +259,7 @@ func (h *TunnelHandler) serveDirect(conn *quic.Conn, g *tunnelDirectGrant, idle 
 			h.directMu.Unlock()
 			if !valid {
 				c.reset(net.ErrClosed)
-				log.Warn().Str("device", g.name).Msg("expired direct stream grant")
+				g.logPeer(log.Warn()).Msg("expired direct stream grant")
 				return
 			}
 			_ = stream.SetReadDeadline(time.Time{})
@@ -380,22 +391,14 @@ func (ln *QuicTunnelListener) grantDirect(stream *quic.Stream) {
 		invalid("control read failed or timed out")
 		return
 	}
+	received := time.Now()
 	var in netDirectGrant
 	if len(data) > netDirectMaxSize || decodeConsole(bytes.NewReader(data), &in) != nil ||
 		!validNetDeviceName(in.Name) || in.ExpiresIn <= 0 || len(in.Addrs) == 0 {
 		invalid("invalid direct grant")
 		return
 	}
-	// D2 prepends the observed endpoint to at most eight self-reported ones.
-	peer := netDirectPeer{Fingerprint: in.Fingerprint, Addrs: in.Addrs[1:]}
-	observed, err := netip.ParseAddrPort(in.Addrs[0])
-	ip := observed.Addr()
-	if !peer.valid() || err != nil || observed.Port() == 0 || ip.Zone() != "" || ip.Is4In6() || !ip.IsGlobalUnicast() && !ip.IsLoopback() {
-		invalid("invalid direct peer")
-		return
-	}
-	peer.candidates(observed)
-	if !slices.Equal(peer.Addrs, in.Addrs) {
+	if !in.validCandidates() {
 		invalid("invalid direct candidates")
 		return
 	}
@@ -415,7 +418,13 @@ func (ln *QuicTunnelListener) grantDirect(stream *quic.Stream) {
 	}
 	port := AddrPortFromNetAddr(ln.Addr()).Port()
 	out := netDirectPeer{Fingerprint: directFingerprint(cfg.Certificates[0].Certificate[0]), Addrs: directAddresses(port)}
-	g, err := h.authorizeDirect(ln.ctx, in)
+	// STOP_SENDING cancels the control stream even if its request FIN
+	// arrived before the parent canceled. Setup time is part of the TTL.
+	if ln.ctx.Err() != nil {
+		fail("tunnel closed")
+		return
+	}
+	g, err := h.authorizeDirect(stream.Context(), in, received)
 	if err != nil {
 		fail(err.Error())
 		return
@@ -564,7 +573,7 @@ func (ln *QuicTunnelListener) punchDirect(g *tunnelDirectGrant, addrs []string) 
 			ap, _ := netip.ParseAddrPort(addr)
 			if !directRoute(ap) {
 				if round == 0 {
-					log.Debug().Str("device", g.name).Msg("no safe direct route")
+					g.logPeer(log.Debug()).Msg("no safe direct route")
 				}
 				continue
 			}
@@ -572,7 +581,7 @@ func (ln *QuicTunnelListener) punchDirect(g *tunnelDirectGrant, addrs []string) 
 				return
 			}
 			if _, err := ln.transport.WriteTo([]byte{0}, net.UDPAddrFromAddrPort(ap)); err != nil {
-				log.Warn().Str("device", g.name).Type("reason", err).Msg("direct probe failed")
+				g.logPeer(log.Warn()).Type("reason", err).Msg("direct probe failed")
 			}
 		}
 	}
