@@ -36,7 +36,7 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 		return nil, fmt.Errorf("no user info in dialer %s: %s", dialerName, redactURL(dialerURL))
 	}
 
-	quicConn, err := h.h3dail(ctx, u)
+	quicConn, tr, err := h.h3dail(ctx, u)
 	if err != nil {
 		return nil, err
 	}
@@ -44,6 +44,7 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 	defer func() {
 		if closeConn {
 			_ = quicConn.CloseWithError(0, "")
+			closeHTTP3Transport(tr)
 		}
 	}()
 
@@ -152,11 +153,12 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 
 	ctx, stop := context.WithCancel(ctx)
 	ln := &QuicTunnelListener{
-		conn:   quicConn,
-		body:   resp.Body,
-		cancel: reqCancel,
-		ctx:    ctx,
-		stop:   stop,
+		conn:      quicConn,
+		transport: tr,
+		body:      resp.Body,
+		cancel:    reqCancel,
+		ctx:       ctx,
+		stop:      stop,
 		idle: time.Duration(cmp.Or(
 			h.Config.IdleTimeout,
 			first(strconv.ParseInt(resp.Header.Get("x-tunnel-idletimeout"), 10, 64)),
@@ -173,14 +175,15 @@ func (h *TunnelHandler) h3tunnel(ctx context.Context, dialerName, dialerURL stri
 	}, nil
 }
 
-func (h *TunnelHandler) h3dail(ctx context.Context, u *url.URL) (*quic.Conn, error) {
+func (h *TunnelHandler) h3dail(ctx context.Context, u *url.URL) (*quic.Conn, *quic.Transport, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	const concurrency = 4
 	type connerr struct {
-		conn *quic.Conn
-		err  error
+		conn      *quic.Conn
+		transport *quic.Transport
+		err       error
 	}
 
 	host := cmp.Or(u.Query().Get("resolve"), u.Hostname())
@@ -188,7 +191,7 @@ func (h *TunnelHandler) h3dail(ctx context.Context, u *url.URL) (*quic.Conn, err
 		var err error
 		host, err = h.meshPin.host()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	hostport := net.JoinHostPort(host, cmp.Or(u.Port(), "443"))
@@ -196,28 +199,31 @@ func (h *TunnelHandler) h3dail(ctx context.Context, u *url.URL) (*quic.Conn, err
 	conns := make([]*connerr, 0, concurrency)
 	for range concurrency {
 		go func() {
-			conn, err := quic.DialAddr(ctx,
-				hostport,
-				&tls.Config{
-					NextProtos:         []string{"h3"},
-					InsecureSkipVerify: u.Query().Get("insecure") == "true",
-					ServerName:         u.Hostname(),
-				},
-				&quic.Config{
-					DisablePathMTUDiscovery:        false,
-					EnableDatagrams:                true,
-					KeepAlivePeriod:                15 * time.Second,
-					MaxIdleTimeout:                 46 * time.Second,
-					MaxIncomingUniStreams:          128,
-					MaxIncomingStreams:             1024,
-					InitialStreamReceiveWindow:     2 * 1024 * 1024,
-					MaxStreamReceiveWindow:         12 * 1024 * 1024,
-					InitialConnectionReceiveWindow: 8 * 1024 * 1024,
-					MaxConnectionReceiveWindow:     256 * 1024 * 1024,
-					Tracer:                         http3qlog.RedactHeaders(qlog.DefaultConnectionTracer, redactHeader),
-					BBROptions:                     quic.BBROptions{FlexibleAppLimited: true},
-				},
-			)
+			var conn *quic.Conn
+			tr, addr, err := openHTTP3Transport(hostport)
+			if err == nil {
+				conn, err = tr.Dial(ctx, addr,
+					&tls.Config{
+						NextProtos:         []string{"h3"},
+						InsecureSkipVerify: u.Query().Get("insecure") == "true",
+						ServerName:         cmp.Or(u.Hostname(), host),
+					},
+					&quic.Config{
+						DisablePathMTUDiscovery:        false,
+						EnableDatagrams:                true,
+						KeepAlivePeriod:                15 * time.Second,
+						MaxIdleTimeout:                 46 * time.Second,
+						MaxIncomingUniStreams:          128,
+						MaxIncomingStreams:             1024,
+						InitialStreamReceiveWindow:     2 * 1024 * 1024,
+						MaxStreamReceiveWindow:         12 * 1024 * 1024,
+						InitialConnectionReceiveWindow: 8 * 1024 * 1024,
+						MaxConnectionReceiveWindow:     256 * 1024 * 1024,
+						Tracer:                         http3qlog.RedactHeaders(qlog.DefaultConnectionTracer, redactHeader),
+						BBROptions:                     quic.BBROptions{FlexibleAppLimited: true},
+					},
+				)
+			}
 			if err != nil {
 				err = h.netSetupError("QUIC dial", u.Host, err)
 				log.Info().Err(err).Str("hostport", hostport).Msg("dial quic conn error")
@@ -240,7 +246,11 @@ func (h *TunnelHandler) h3dail(ctx context.Context, u *url.URL) (*quic.Conn, err
 					log.Info().Err(err).Str("hostport", hostport).Msg("dial quic conn handshake error")
 				}
 			}
-			connc <- &connerr{conn, err}
+			if err != nil && tr != nil {
+				closeHTTP3Transport(tr)
+				tr = nil
+			}
+			connc <- &connerr{conn, tr, err}
 		}()
 	}
 	for range concurrency {
@@ -261,6 +271,7 @@ func (h *TunnelHandler) h3dail(ctx context.Context, u *url.URL) (*quic.Conn, err
 						c := <-connc
 						if c.conn != nil {
 							c.conn.CloseWithError(0, "")
+							closeHTTP3Transport(c.transport)
 						}
 					}
 				}(concurrency - len(conns))
@@ -286,24 +297,26 @@ scoring:
 	for _, c := range conns[1:] {
 		if c.conn != nil {
 			c.conn.CloseWithError(0, "")
+			closeHTTP3Transport(c.transport)
 		}
 	}
 	if c := conns[0].conn; c != nil {
 		log.Info().NetAddr("remote_addr", c.RemoteAddr()).NetAddr("local_addr", c.LocalAddr()).Dur("conn_rtt", c.ConnectionStats().SmoothedRTT).Msg("dial and pick quic conn ok")
 	}
-	return conns[0].conn, conns[0].err
+	return conns[0].conn, conns[0].transport, conns[0].err
 }
 
 var _ net.Listener = (*QuicTunnelListener)(nil)
 
 type QuicTunnelListener struct {
-	conn   *quic.Conn
-	body   io.ReadCloser
-	cancel context.CancelFunc
-	ctx    context.Context
-	stop   context.CancelFunc
-	once   sync.Once
-	idle   time.Duration
+	conn      *quic.Conn
+	transport *quic.Transport
+	body      io.ReadCloser
+	cancel    context.CancelFunc
+	ctx       context.Context
+	stop      context.CancelFunc
+	once      sync.Once
+	idle      time.Duration
 }
 
 // drain drains the HTTP/3 reverse tunnel control body and closes the listener when it ends.
@@ -355,7 +368,10 @@ func (ln *QuicTunnelListener) Close() error {
 		if ln.body != nil {
 			_ = ln.body.Close()
 		}
-		err = ln.conn.CloseWithError(0, "")
+		if ln.conn.Context().Err() == nil {
+			err = ln.conn.CloseWithError(0, "")
+		}
+		closeHTTP3Transport(ln.transport)
 	})
 	return err
 }

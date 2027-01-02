@@ -47,14 +47,15 @@ type HTTP3Dialer struct {
 const maxHTTP3DialRetries = 2
 
 type http3ClientConn struct {
-	client *http3.ClientConn
-	conn   *quic.Conn
-	ip     *netip.Addr
-	refs   atomic.Int64 // For pinned connections, one per cache entry and established stream.
+	client    *http3.ClientConn
+	conn      *quic.Conn
+	transport *quic.Transport
+	ip        *netip.Addr
+	refs      atomic.Int64 // For pinned connections, one per cache entry and established stream.
 }
 
 func (c *http3ClientConn) release() {
-	if c.ip != nil && c.refs.Add(-1) == 0 {
+	if c.ip != nil && c.refs.Add(-1) == 0 && c.conn.Context().Err() == nil {
 		_ = c.conn.CloseWithError(0, "")
 	}
 }
@@ -135,7 +136,7 @@ func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Co
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			d.discardHTTP3ClientConn(c.conn)
+			d.forgetHTTP3ClientConn(c)
 			lastErr = err
 			if d.Logger != nil {
 				d.Logger.Warn("http3 tcp dial retry after error", "attempt", i+1, "error", err)
@@ -229,7 +230,7 @@ func (d *HTTP3Dialer) dialUDP(ctx context.Context, network, addr string) (net.Co
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-qconn.Context().Done():
-			d.closeHTTP3ClientConn(qconn)
+			d.forgetHTTP3ClientConn(c)
 			lastErr = cmp.Or(context.Cause(qconn.Context()), qconn.Context().Err(), context.Canceled)
 			if d.Logger != nil {
 				d.Logger.Debug("http3 udp dial retry after stale quic conn", "error", lastErr)
@@ -252,7 +253,7 @@ func (d *HTTP3Dialer) dialUDP(ctx context.Context, network, addr string) (net.Co
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			d.discardHTTP3ClientConn(qconn)
+			d.forgetHTTP3ClientConn(c)
 			lastErr = err
 			if d.Logger != nil {
 				d.Logger.Debug("http3 udp dial retry after error", "error", err)
@@ -377,7 +378,7 @@ func (d *HTTP3Dialer) cachedClientConn() (*http3ClientConn, *netip.Addr, error) 
 	}
 	if c != nil && (c.ip != ip || c.conn.Context().Err() != nil) {
 		if c.ip != nil {
-			d.forgetHTTP3ClientConn(c.conn)
+			d.forgetHTTP3ClientConn(c)
 		}
 		c = nil
 	}
@@ -404,31 +405,53 @@ func (d *HTTP3Dialer) dialClientConn(ctx context.Context) (*http3ClientConn, err
 		// One snapshot supplies both the destination and the cache generation.
 		host = ip.String()
 	}
-	qconn, err := d.dialQUICConn(ctx, host)
+	qconn, tr, err := d.dialQUICConn(ctx, host)
 	if err != nil {
 		return nil, err
 	}
+	// The peer can close a connection even after it has left the cache.
+	context.AfterFunc(qconn.Context(), func() { closeHTTP3Transport(tr) })
 	cc := (&http3.Transport{
 		DisableCompression: false,
 		EnableDatagrams:    true,
 	}).NewClientConn(qconn)
-	c = &http3ClientConn{client: cc, conn: qconn, ip: ip}
+	c = &http3ClientConn{client: cc, conn: qconn, transport: tr, ip: ip}
 	if ip != nil {
 		c.refs.Store(1)
 	}
 	d.conn.Store(c)
 	if ip != nil && d.meshPin.ip.Load() != ip {
-		d.forgetHTTP3ClientConn(qconn)
+		d.forgetHTTP3ClientConn(c)
 		return nil, errors.New("http3dialer: mesh pin changed")
 	}
 	return c, nil
 }
 
-func (d *HTTP3Dialer) dialQUICConn(ctx context.Context, host string) (*quic.Conn, error) {
+func openHTTP3Transport(hostport string) (*quic.Transport, *net.UDPAddr, error) {
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		return nil, nil, err
+	}
+	addr, err := net.ResolveUDPAddr("udp", hostport)
+	if err != nil {
+		_ = pc.Close()
+		return nil, nil, err
+	}
+	// Keep the default nonzero connection ID so multiple connections can share this socket.
+	return &quic.Transport{Conn: pc}, addr, nil
+}
+
+func closeHTTP3Transport(tr *quic.Transport) {
+	_ = tr.Close()
+	_ = tr.Conn.Close()
+}
+
+func (d *HTTP3Dialer) dialQUICConn(ctx context.Context, host string) (*quic.Conn, *quic.Transport, error) {
 	const concurrency = 2
 	type connerr struct {
-		conn *quic.Conn
-		err  error
+		conn      *quic.Conn
+		transport *quic.Transport
+		err       error
 	}
 
 	hostport := net.JoinHostPort(host, cmp.Or(d.Port, "443"))
@@ -440,26 +463,29 @@ func (d *HTTP3Dialer) dialQUICConn(ctx context.Context, host string) (*quic.Conn
 	conns := make([]*connerr, 0, concurrency)
 	for range concurrency {
 		go func() {
-			conn, err := quic.DialAddr(ctx,
-				hostport,
-				&tls.Config{
-					NextProtos:         []string{"h3"},
-					InsecureSkipVerify: d.Insecure,
-					ServerName:         d.Host,
-					ClientSessionCache: tlsCache,
-				},
-				&quic.Config{
-					DisablePathMTUDiscovery:    false,
-					EnableDatagrams:            true,
-					KeepAlivePeriod:            15 * time.Second,
-					MaxIdleTimeout:             46 * time.Second,
-					MaxIncomingUniStreams:      200,
-					MaxIncomingStreams:         200,
-					MaxStreamReceiveWindow:     12 * 1024 * 1024,
-					MaxConnectionReceiveWindow: 100 * 1024 * 1024,
-					BBROptions:                 quic.BBROptions{FlexibleAppLimited: true},
-				},
-			)
+			var conn *quic.Conn
+			tr, addr, err := openHTTP3Transport(hostport)
+			if err == nil {
+				conn, err = tr.Dial(ctx, addr,
+					&tls.Config{
+						NextProtos:         []string{"h3"},
+						InsecureSkipVerify: d.Insecure,
+						ServerName:         cmp.Or(d.Host, host),
+						ClientSessionCache: tlsCache,
+					},
+					&quic.Config{
+						DisablePathMTUDiscovery:    false,
+						EnableDatagrams:            true,
+						KeepAlivePeriod:            15 * time.Second,
+						MaxIdleTimeout:             46 * time.Second,
+						MaxIncomingUniStreams:      200,
+						MaxIncomingStreams:         200,
+						MaxStreamReceiveWindow:     12 * 1024 * 1024,
+						MaxConnectionReceiveWindow: 100 * 1024 * 1024,
+						BBROptions:                 quic.BBROptions{FlexibleAppLimited: true},
+					},
+				)
+			}
 			if err != nil {
 				if d.Logger != nil {
 					d.Logger.Debug("dial quic conn error", "hostport", hostport, "error", err)
@@ -488,7 +514,11 @@ func (d *HTTP3Dialer) dialQUICConn(ctx context.Context, host string) (*quic.Conn
 					}
 				}
 			}
-			connc <- &connerr{conn, err}
+			if err != nil && tr != nil {
+				closeHTTP3Transport(tr)
+				tr = nil
+			}
+			connc <- &connerr{conn, tr, err}
 		}()
 	}
 	for range concurrency {
@@ -509,6 +539,7 @@ func (d *HTTP3Dialer) dialQUICConn(ctx context.Context, host string) (*quic.Conn
 						c := <-connc
 						if c.conn != nil {
 							_ = c.conn.CloseWithError(0, "")
+							closeHTTP3Transport(c.transport)
 						}
 					}
 				}(concurrency - len(conns))
@@ -534,48 +565,35 @@ scoring:
 	for _, c := range conns[1:] {
 		if c.conn != nil {
 			_ = c.conn.CloseWithError(0, "")
+			closeHTTP3Transport(c.transport)
 		}
 	}
 	if c := conns[0].conn; c != nil && d.Logger != nil {
 		d.Logger.Debug("dial and pick quic conn ok", "remote_addr", c.RemoteAddr(), "local_addr", c.LocalAddr(), "conn_rtt", c.ConnectionStats().SmoothedRTT)
 	}
-	return conns[0].conn, conns[0].err
+	return conns[0].conn, conns[0].transport, conns[0].err
 }
 
 // CloseIdleConnections drops the cached connection after a local address
 // change. Pinned connections drain existing streams before closing.
 func (d *HTTP3Dialer) CloseIdleConnections() {
 	if c := d.conn.Load(); c != nil {
-		d.closeHTTP3ClientConn(c.conn)
+		d.closeHTTP3ClientConn(c)
 	}
 }
 
-func (d *HTTP3Dialer) forgetHTTP3ClientConn(conn *quic.Conn) {
-	for {
-		c := d.conn.Load()
-		if c == nil || c.conn != conn {
-			return
-		}
-		if d.conn.CompareAndSwap(c, nil) {
-			c.release()
-			return
-		}
+func (d *HTTP3Dialer) closeHTTP3ClientConn(c *http3ClientConn) {
+	d.forgetHTTP3ClientConn(c)
+	// Eviction may have raced us; only pinned connections drain by reference.
+	if c.ip == nil && c.conn.Context().Err() == nil {
+		_ = c.conn.CloseWithError(0, "")
 	}
 }
 
-func (d *HTTP3Dialer) closeHTTP3ClientConn(conn *quic.Conn) {
-	d.forgetHTTP3ClientConn(conn)
-	if d.meshPin == nil {
-		_ = conn.CloseWithError(0, "")
+func (d *HTTP3Dialer) forgetHTTP3ClientConn(c *http3ClientConn) {
+	if d.conn.CompareAndSwap(c, nil) {
+		c.release()
 	}
-}
-
-func (d *HTTP3Dialer) discardHTTP3ClientConn(conn *quic.Conn) {
-	if conn.Context().Err() != nil {
-		d.closeHTTP3ClientConn(conn)
-		return
-	}
-	d.forgetHTTP3ClientConn(conn)
 }
 
 type http3Stream struct {
