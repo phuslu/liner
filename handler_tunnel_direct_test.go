@@ -952,14 +952,16 @@ func TestTunnelDirectMemoryIdle(t *testing.T) {
 			}
 
 			c.SetDeadline(time.Now().Add(time.Minute))
+			var afterWrite int64
 			if test == "same second" {
 				// Leave room before the next second so Read skips the idle refresh.
-				if now := time.Now(); now.Nanosecond() > 900_000_000 {
+				if now := time.Now(); now.Nanosecond() > 500_000_000 {
 					time.Sleep(time.Until(now.Truncate(time.Second).Add(time.Second)))
 				}
 				if _, err := c.Write([]byte("x")); err != nil {
 					t.Fatal(err)
 				}
+				afterWrite = c.deadline.Load()
 			}
 			start := time.Now()
 			if test == "same second" {
@@ -993,8 +995,8 @@ func TestTunnelDirectMemoryIdle(t *testing.T) {
 				if !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) < idle {
 					t.Fatal("wrong idle timeout", err, time.Since(start))
 				}
-				if test == "same second" && c.deadline.Load() != start.Unix() {
-					t.Fatal("read crossed a second boundary")
+				if test == "same second" && c.deadline.Load() != afterWrite {
+					t.Fatal("read refreshed the idle deadline")
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("blocked I/O did not regain its idle deadline")

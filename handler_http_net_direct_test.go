@@ -35,11 +35,8 @@ func directRequest(body string) *http.Request {
 	return r
 }
 
-func TestConsoleDirect(t *testing.T) {
-	cfg := newNetConfig(t)
-	c := cfg.Https[0].Web[0].Console
-	writeNetFile(t, c.DeviceTable, netTestRows())
-	h := testConsole(t, cfg)
+func directHiddenCheck(t *testing.T, h *HTTPWebConsoleHandler) func(*http.Request) {
+	t.Helper()
 	missing := directRequest(directTestBody)
 	missing.URL.Path = "/console/api/missing"
 	missing.RequestURI = missing.URL.Path
@@ -47,13 +44,22 @@ func TestConsoleDirect(t *testing.T) {
 	if hidden.Code != 404 || hidden.Result().Header.Get("Cache-Control") != "no-store" {
 		t.Fatal("unexpected default console response")
 	}
-	checkHidden := func(req *http.Request) {
+	return func(req *http.Request) {
 		t.Helper()
 		w := serveConsole(h, req)
 		if w.Code != 404 || !reflect.DeepEqual(w.Result().Header, hidden.Result().Header) || !bytes.Equal(w.Body.Bytes(), hidden.Body.Bytes()) {
 			t.Fatalf("distinguishable failure: %d %v %q", w.Code, w.Result().Header, w.Body.String())
 		}
 	}
+}
+
+func TestConsoleDirect(t *testing.T) {
+	cfg := newNetConfig(t)
+	c := cfg.Https[0].Web[0].Console
+	c.Groups["home"] = HTTPConsoleGroup{Subnet: "240.1.0.0/24", LAN: "10.201.0.0/24"}
+	writeNetFile(t, c.DeviceTable, netTestRows())
+	h := testConsole(t, cfg)
+	checkHidden := directHiddenCheck(t, h)
 	var logs bytes.Buffer
 	prev := log.DefaultLogger
 	log.DefaultLogger = log.Logger{Level: log.InfoLevel, Writer: log.IOWriter{Writer: &logs}}
@@ -101,21 +107,63 @@ func TestConsoleDirect(t *testing.T) {
 	for _, target := range []string{"bad", "nas.liner:0", "nas.liner:65536"} {
 		consoleCheck(t, h, directRequest(strings.Replace(directTestBody, "nas.liner:22", target, 1)), 400)
 	}
-	for _, target := range []string{"unknown.liner:22", "nas.liner:22", "nas.liner:1234", "240.1.0.19:22"} {
+	for _, target := range []string{"unknown.liner:22", "nas.liner:1234", "240.1.0.19:22", "10.201.0.10:23", "desk.liner:22"} {
 		checkHidden(directRequest(strings.Replace(directTestBody, "nas.liner:22", target, 1)))
 	}
+	for _, target := range []string{"NAS.LINER.:022", "240.1.0.10:22", "10.201.0.10:22"} {
+		body := strings.Replace(directTestBody, "nas.liner:22", target, 1)
+		if got := consoleCheck(t, h, directRequest(body), 503); strings.Contains(got, "offline") || strings.Contains(got, target) {
+			t.Fatal("disclosed offline details", got)
+		}
+		if w := relayForwardRequest(&NetForwardHandler{State: h.State}, target); w.Code != 404 {
+			t.Fatal("offline CONNECT changed", w.Code)
+		}
+	}
+	netTestPublish(t, h.State, strings.Replace(netTestRows(), ",,*\n", ",,box\n", 1))
+	checkHidden(directRequest(directTestBody)) // Granted port, but outside allow_names.
+	netTestPublish(t, h.State, netTestRows())
 	req = directRequest(directTestBody)
 	req.SetBasicAuth("box.liner", netTestToken)
 	checkHidden(req)
-	checkHidden(directRequest(directTestBody + strings.Repeat(" ", 4096-len(directTestBody))))
+	consoleCheck(t, h, directRequest(directTestBody+strings.Repeat(" ", 4096-len(directTestBody))), 503)
 	snap := h.State.snapshot.Load()
 	netTestOnline(t, h.State, snap.byAddr[snap.byName["nas"]], 22)
 	checkHidden(directRequest(directTestBody))
-	for _, reason := range []string{"offline", "allow_proxy disabled", "direct not supported"} {
+	for _, reason := range []string{"offline", "outside allow_names", "allow_proxy disabled", "direct not supported"} {
 		if !strings.Contains(logs.String(), `"reason":"`+reason+`"`) {
 			t.Errorf("missing log reason %q", reason)
 		}
 	}
+}
+
+func TestConsoleDirectOfflineSpecial(t *testing.T) {
+	h := relayForwardConsole(t)
+	h.Config.Direct = true
+	s := h.State
+	checkHidden := directHiddenCheck(t, h)
+	forward := &NetForwardHandler{State: s}
+	check := func(host string, connect int) {
+		t.Helper()
+		body := strings.Replace(directTestBody, "nas.liner:22", host, 1)
+		checkHidden(directRequest(body))
+		if w := relayForwardRequest(forward, host); w.Code != connect {
+			t.Fatalf("CONNECT %s: got %d, want %d", host, w.Code, connect)
+		}
+	}
+	check("example.org:443", 404) // Selected exit offline.
+	testOnlineRelay(t, s, "nas", testRelaySession)
+	consoleCheck(t, h, advertiseRequest("nas", advertiseBody(1, testDBRoute)), 204)
+	learned := s.learned.Load()
+	s.mu.Lock()
+	s.relays.Delete("nas")
+	s.mu.Unlock()
+	check(relayForwardHost, 502) // Registration disappeared before binding.
+	// Simulate a newer device snapshot with no grant for the learned route.
+	netTestPublish(t, s, netTestRows())
+	s.mu.Lock()
+	s.learned.Store(learned)
+	s.mu.Unlock()
+	check(relayForwardHost, 502)
 }
 
 func TestNetDirectIPv6(t *testing.T) {
@@ -174,14 +222,14 @@ func TestConsoleDirectLimit(t *testing.T) {
 			}
 		}
 		for range 80 {
-			consoleCheck(t, h, directRequest(directTestBody), 404)
+			consoleCheck(t, h, directRequest(directTestBody), 503)
 		}
 		consoleCheck(t, h, directRequest(directTestBody), 429)
 		req := directRequest(directTestBody)
 		req.SetBasicAuth("nas.liner", netTestToken)
-		consoleCheck(t, h, req, 404)
+		consoleCheck(t, h, req, 503)
 		time.Sleep(30 * time.Second)
-		consoleCheck(t, h, directRequest(directTestBody), 404)
+		consoleCheck(t, h, directRequest(directTestBody), 503)
 	})
 }
 
@@ -447,7 +495,7 @@ func TestNetDirectAuthorization(t *testing.T) {
 				}
 			}
 			if change == "withdraw" || change == "replace" {
-				if _, status, _ := s.grantDirect(ctx, snap, r, d, netDirectPeer{}); status != 404 {
+				if _, status, _ := s.grantDirect(ctx, snap, r, d, netDirectPeer{}); status != 503 {
 					t.Fatal("opened after detachment")
 				}
 				select {
@@ -462,7 +510,9 @@ func TestNetDirectAuthorization(t *testing.T) {
 				directCheck(t, result, 200)
 				return
 			}
-			directCheck(t, result, 404)
+			if body := directCheck(t, result, 503); strings.Contains(body, "authorization changed") || strings.Contains(body, "detached") {
+				t.Fatal("disclosed grant change", body)
+			}
 			if n := r.streams.Load(); n != 0 && n != math.MinInt64 {
 				t.Fatalf("stream count %d", n)
 			}

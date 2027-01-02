@@ -353,9 +353,14 @@ func checkHTTP3TunnelPorts(t *testing.T, attempts int) {
 					t.Fatal(err)
 				}
 				for _, addr := range event.Data.Local {
-					port = addr.Port
+					if addr.Port != 0 {
+						port = addr.Port
+						break
+					}
 				}
-				break
+				if port != 0 {
+					break
+				}
 			}
 			if port == 0 {
 				t.Fatalf("missing local port in %s", file)
@@ -377,17 +382,19 @@ func TestHTTP3TransportLifetime(t *testing.T) {
 		}
 		for _, mode := range modes {
 			t.Run(name+"/"+mode, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-				defer cancel()
 				// Isolate the synchronous log barrier from other users of the global logger.
 				if name == "tunnel" && mode == "late" && os.Getenv("LINER_TEST_LATE_TUNNEL") != "1" {
-					cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHTTP3TransportLifetime$/^tunnel$/^late$")
+					ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+					defer cancel()
+					cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.run=^TestHTTP3TransportLifetime$/^tunnel$/^late$")
 					cmd.Env = append(os.Environ(), "LINER_TEST_LATE_TUNNEL=1", "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
-					if out, err := cmd.CombinedOutput(); err != nil {
+					if out, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("--- PASS: TestHTTP3TransportLifetime/tunnel/late (")) {
 						t.Fatalf("late tunnel dial: %v\n%s", err, out)
 					}
 					return
 				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
 				pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 				if err != nil {
 					t.Fatal(err)

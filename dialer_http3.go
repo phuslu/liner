@@ -42,6 +42,11 @@ type HTTP3Dialer struct {
 	meshPin *tunMeshPin
 	mu      sync.Mutex
 	conn    atomic.Pointer[http3ClientConn]
+
+	directMu  sync.Mutex
+	direct    map[string]*http3Direct
+	directPin *netip.Addr
+	directTLS *tls.Config
 }
 
 const maxHTTP3DialRetries = 2
@@ -52,6 +57,8 @@ type http3ClientConn struct {
 	transport *quic.Transport
 	ip        *netip.Addr
 	refs      atomic.Int64 // For pinned connections, one per cache entry and established stream.
+
+	transportRefs atomic.Int64 // Entry connection plus direct dials and their winning connections.
 }
 
 func (c *http3ClientConn) release() {
@@ -72,6 +79,10 @@ func (d *HTTP3Dialer) DialContext(ctx context.Context, network, addr string) (ne
 }
 
 func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Conn, error) {
+	if conn, err := d.dialDirect(ctx, addr); conn != nil || err != nil {
+		return conn, err
+	}
+
 	req := &http.Request{
 		ProtoMajor: 3,
 		Method:     http.MethodConnect,
@@ -158,6 +169,9 @@ func (d *HTTP3Dialer) dialTCP(ctx context.Context, network, addr string) (net.Co
 			return nil, err
 		}
 
+		if hint := resp.Header.Values("X-Liner-Direct"); resp.StatusCode == http.StatusOK && len(hint) == 1 && hint[0] == "1" {
+			d.startDirect(c, addr)
+		}
 		return &http3Stream{
 			body:   resp.Body,
 			stream: stream,
@@ -409,13 +423,13 @@ func (d *HTTP3Dialer) dialClientConn(ctx context.Context) (*http3ClientConn, err
 	if err != nil {
 		return nil, err
 	}
-	// The peer can close a connection even after it has left the cache.
-	context.AfterFunc(qconn.Context(), func() { closeHTTP3Transport(tr) })
 	cc := (&http3.Transport{
 		DisableCompression: false,
 		EnableDatagrams:    true,
 	}).NewClientConn(qconn)
 	c = &http3ClientConn{client: cc, conn: qconn, transport: tr, ip: ip}
+	c.transportRefs.Store(1)
+	context.AfterFunc(qconn.Context(), c.releaseTransport)
 	if ip != nil {
 		c.refs.Store(1)
 	}
@@ -580,6 +594,9 @@ func (d *HTTP3Dialer) CloseIdleConnections() {
 	if c := d.conn.Load(); c != nil {
 		d.closeHTTP3ClientConn(c)
 	}
+	d.directMu.Lock()
+	d.drainDirect()
+	d.directMu.Unlock()
 }
 
 func (d *HTTP3Dialer) closeHTTP3ClientConn(c *http3ClientConn) {

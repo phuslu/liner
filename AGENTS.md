@@ -148,8 +148,8 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   routing loop.
 - Only `LocalDialer` enforces `global.forbid_local_addr` and the configured
   DNS resolver. New outbound paths must go through `LocalDialer`. Known gaps
-  today: the HTTP/3 dialer, the tunnel HTTP/3 dial, and DoH/DoH3 transports
-  dial directly.
+  today: the HTTP/3 dialer, the tunnel HTTP/3 dial, direct mesh QUIC and
+  DoH/DoH3 transports dial directly.
 - Carry context values (extra headers, IPv6 flags, memory dialers/listeners)
   consistently through new dialers. Not every dialer composes the same way
   (HTTP/3 dials QUIC directly).
@@ -215,6 +215,12 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
 - A tunnel's `NetRelayHandler` trusts that specific parent session. Never
   accept relayed streams through a shared `MemoryListener`.
 - Mesh handlers take the peer IP from `ri.RemoteAddr.Addr()`, never `RealIP`.
+- Keep direct grants off the entry. Reauthorize each renewal. Only the
+  entry-observed peer can supply a public IPv4 candidate.
+- Bind each direct connection to one service port. Grant expiry closes
+  even active streams. Fall back only before the confirmation byte.
+- Check candidate routes on both peers. Never probe or dial through a
+  point-to-point tunnel interface.
 - An optional group `lan` maps IPv4 host bits to the group's internal subnet
   at the entry. Keep the mapping out of the device table. A LAN match stays
   on the service path, including unknown addresses and unpublished ports.

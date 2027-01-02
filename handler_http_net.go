@@ -2408,10 +2408,10 @@ func (s *netState) grantDirect(ctx context.Context, snap *netSnapshot, r *netReg
 		return now.byAddr[src.address] == src && now.byAddr[r.listen.Addr()] == snap.byAddr[r.listen.Addr()] && r.streams.Load() >= 0
 	}
 	if !current() {
-		return out, 404, "authorization changed"
+		return out, 503, "authorization changed"
 	}
 	if !r.acquire() {
-		return out, 404, "registration detached"
+		return out, 503, "registration detached"
 	}
 	defer r.release()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -2427,7 +2427,7 @@ func (s *netState) grantDirect(ctx context.Context, snap *netSnapshot, r *netReg
 	stop := context.AfterFunc(ctx, c.abort)
 	defer stop()
 	if !current() {
-		return out, 404, "authorization changed"
+		return out, 503, "authorization changed"
 	}
 	if _, err := c.Write(s2b(HTTP3TunnelDirectFrame)); err != nil {
 		return out, 502, "write control frame failed"
@@ -2450,7 +2450,7 @@ func (s *netState) grantDirect(ctx context.Context, snap *netSnapshot, r *netReg
 	}
 	out.candidates(AddrPortFromNetAddr(r.qconn.RemoteAddr()))
 	if !current() {
-		return out, 404, "authorization changed"
+		return out, 503, "authorization changed"
 	}
 	out.ExpiresIn = netDirectTTL
 	return out, 200, ""
@@ -2598,6 +2598,7 @@ type netExitTarget struct {
 const (
 	netInvalidAddress = "invalid address"
 	netInvalidTarget  = "invalid target"
+	netOffline        = "offline"
 )
 
 func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netRegistration, netExitTarget, string) {
@@ -2623,11 +2624,11 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 			// Never bind a previous owner's route under the new grant.
 			via := snap.byAddr[snap.byName[route.nextHop]]
 			if via == nil || cmp.Or(snap.relayOwners[name], snap.relayOwners["*"]) != route.nextHop {
-				return nil, exit, "offline"
+				return nil, exit, netOffline
 			}
 			r, _ := s.relays.Load(route.nextHop)
 			if r == nil || r != route.registration || r.generation.Load() != via.generation || s.learned.Load() != learned {
-				return nil, exit, "offline"
+				return nil, exit, netOffline
 			}
 			return r, exit, ""
 		}
@@ -2708,7 +2709,15 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 		r, _ = s.services.Load(key)
 	}
 	if r == nil || r.name != dst.name || r.generation.Load() != dst.generation {
-		return nil, exit, "offline"
+		// A missing registration alone doesn't mean the service port is granted.
+		if exit.device == "" {
+			_, port, _ := net.SplitHostPort(host)
+			n, err := strconv.ParseUint(port, 10, 16)
+			if err != nil || !dst.allowTunnel || !slices.Contains(dst.ports, uint16(n)) {
+				return nil, exit, "service not granted"
+			}
+		}
+		return nil, exit, netOffline
 	}
 	if target.IsValid() {
 		// Translate only on the authorized exit. Never route the restored IP again.

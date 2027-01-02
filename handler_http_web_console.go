@@ -572,13 +572,18 @@ func (h *HTTPWebConsoleHandler) direct(w http.ResponseWriter, req *http.Request)
 		fail(400, 0, "invalid request")
 		return
 	}
-	r, _, reason := h.State.target(snap, d, in.Target)
+	r, exit, reason := h.State.target(snap, d, in.Target)
 	if reason == netInvalidTarget || reason == netInvalidAddress {
 		fail(400, 0, reason)
 		return
 	}
 	target = in.Target
 	if r == nil {
+		// Exits and relays never support direct connections, even when online.
+		if reason == netOffline && exit.target == "" {
+			fail(503, 0, reason)
+			return
+		}
 		fail(404, 0, reason)
 		return
 	}
