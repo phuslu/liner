@@ -263,6 +263,11 @@ listener accepts -> handler authenticates, classifies, routes, logs, copies -> d
   These lookups use the calling handler's policy and skip mesh `allow_names`.
   Keep both legacy tunnel handlers on the raw table for registration and
   collision checks. Existing pooled connections can outlive exposure changes.
+- `global.hosts` names and mesh device names resolve only in
+  `MemoryDialers.lookup`, at the local dial and at a proxy's own address.
+  Never look up a CONNECT target there, and keep `Load` an exact-key lookup.
+  A known but unreachable name fails; an unknown one passes to the next hop,
+  and `DnsResolver` stops it before DNS. Registration reads `hosts` only.
 - Keep exit registrations out of the service table. An approved route owns
   its entire prefix even while offline. Never retry a failed route through
   a selected full exit. Check the exit device against `allow_names` in both cases.

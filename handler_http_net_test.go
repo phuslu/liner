@@ -672,7 +672,10 @@ func TestNetExpose(t *testing.T) {
 	if _, ok := raw.Load(key); ok || raw.Size() != 0 {
 		t.Fatal("mesh registration occupied the legacy tunnel address")
 	}
-	for _, addr := range []string{"nas.liner:22", "240.1.0.10:80", "240.1.0.10:022", "240.1.0.11:22"} {
+	if got, err := view.lookup("nas.liner:22"); err != nil || got != r.md {
+		t.Fatal("missing exposed device by name", err)
+	}
+	for _, addr := range []string{"240.1.0.10:80", "240.1.0.10:022", "240.1.0.11:22"} {
 		if _, ok := view.Load(addr); ok {
 			t.Errorf("exposed %s without an exact online service", addr)
 		}
@@ -709,6 +712,9 @@ func TestNetExpose(t *testing.T) {
 	}
 	snap = restarted.snapshot.Load()
 	netTestOnline(t, restarted, snap.byAddr[nas.address], 22)
+	if got, err := off.lookup("nas.liner:22"); got != nil || err == nil {
+		t.Fatal("device name remained exposed after restart")
+	}
 	if _, ok := off.Load(key); ok || off != raw {
 		t.Fatal("service remained exposed after restart")
 	}
@@ -731,6 +737,9 @@ func TestNetExposeMove(t *testing.T) {
 	}
 	raw.Delete(key)
 	moved := netTestOnline(t, s, next.byAddr[next.byName["nas"]], 22)
+	if got, err := view.lookup("nas.liner:22"); got != nil || err == nil {
+		t.Fatal("device name visible after move to unexposed group")
+	}
 	for _, addr := range []string{key, moved.md.Address} {
 		if _, ok := view.Load(addr); ok {
 			t.Fatalf("service visible after move: %s", addr)
@@ -763,13 +772,15 @@ func TestNetExposeForward(t *testing.T) {
 		if err := h.Load(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		ctx := context.WithValue(t.Context(), HTTPRequestInfoContextKey, &HTTPRequestInfo{})
-		req := httptest.NewRequestWithContext(ctx, "CONNECT", r.md.Address, nil)
-		req.ProtoMajor = 2
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, req)
-		if policy == "proxy_pass" && w.Code != 404 || policy == "bypass_auth" && (w.Code != 200 || w.Body.String() != "SSH banner") {
-			t.Fatalf("policy %q: %d %q", policy, w.Code, w.Body.String())
+		for _, target := range []string{r.md.Address, "nas.liner:22"} {
+			ctx := context.WithValue(t.Context(), HTTPRequestInfoContextKey, &HTTPRequestInfo{})
+			req := httptest.NewRequestWithContext(ctx, "CONNECT", target, nil)
+			req.ProtoMajor = 2
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if policy == "proxy_pass" && w.Code != 404 || policy == "bypass_auth" && (w.Code != 200 || w.Body.String() != "SSH banner") {
+				t.Fatalf("%s policy %q: %d %q", target, policy, w.Code, w.Body.String())
+			}
 		}
 	}
 }

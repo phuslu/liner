@@ -669,10 +669,12 @@ func (h *SshHandler) handleDirectTCPIP(ctx context.Context, newChannel ssh.NewCh
 
 	var rconn net.Conn
 	var err error
-	if IsMemoryAddress(targetAddr) && h.MemoryDialers != nil {
-		if md, ok := h.MemoryDialers.Load(targetAddr); ok && md != nil {
-			rconn, err = md.DialContext(ctx, "tcp", targetAddr)
-		} else {
+	if h.MemoryDialers != nil && (IsMemoryAddress(targetAddr) || h.MemoryDialers.localNames && isLinerHost(payload.HostToConnect)) {
+		var md *MemoryDialer
+		md, err = h.MemoryDialers.lookup(targetAddr)
+		if md != nil {
+			rconn, err = md.DialContext(ctx, "tcp", md.Address)
+		} else if err == nil {
 			err = net.InvalidAddrError("memory address is not exists: " + targetAddr)
 		}
 	} else if h.LocalDialer != nil {

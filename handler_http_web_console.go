@@ -1252,7 +1252,7 @@ func (h *HTTPWebConsoleHandler) approved(snap *netSnapshot, d *netDevice, tun bo
 }
 
 func (h *HTTPWebConsoleHandler) allocateNew(snap *netSnapshot, d *netDevice, requested string, key *consoleKey) int {
-	if _, exists := snap.byName[d.name]; exists {
+	if _, exists := snap.byName[d.name]; exists || h.State.hosts[d.name] != "" {
 		return 409
 	}
 	if consoleRouteConflict(snap, d) {
@@ -1398,7 +1398,7 @@ func (h *HTTPWebConsoleHandler) createKey(in consoleKeyRequest, user string, now
 		return nil, 409
 	}
 	snap := h.State.snapshot.Load()
-	if _, exists := snap.byName[in.Name]; exists {
+	if _, exists := snap.byName[in.Name]; exists || h.State.hosts[in.Name] != "" {
 		return nil, 409
 	}
 	for _, k := range h.keys {

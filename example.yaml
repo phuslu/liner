@@ -1,4 +1,10 @@
 global:
+  # Optional manual tunnels on the entry. Keep names and 240/8 addresses
+  # unique and outside mesh reservations and subnets. Add 240.10.0.7 to
+  # tunnel.allow_listens below, then use remote_listen: ['backup:22'] on
+  # the HTTP tunnel node. Connect to backup.liner:22 through this entry.
+  # hosts:
+  #   backup: 240.10.0.7
   log_level: info
   log_backups: 2
   log_maxsize: 1073741824

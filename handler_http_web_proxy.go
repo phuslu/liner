@@ -142,10 +142,10 @@ func (h *HTTPWebProxyHandler) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 	switch proxypass.Scheme {
 	case "tcp", "tcp4", "tcp6":
 		var conn net.Conn
-		var err error
-		if md, ok := h.MemoryDialers.Load(proxypass.Host); ok {
-			conn, err = md.DialContext(req.Context(), proxypass.Scheme, proxypass.Host)
-		} else {
+		md, err := h.MemoryDialers.lookup(proxypass.Host)
+		if md != nil {
+			conn, err = md.DialContext(req.Context(), proxypass.Scheme, md.Address)
+		} else if err == nil {
 			conn, err = h.Transport.DialContext(req.Context(), proxypass.Scheme, proxypass.Host)
 		}
 		if err != nil {
@@ -377,6 +377,10 @@ func (h *HTTPWebProxyHandler) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 	var tr http.RoundTripper
 	switch proxypass.Scheme {
 	case "http3":
+		if h.MemoryDialers != nil && h.MemoryDialers.localNames && isLinerHost(proxypass.Hostname()) {
+			http.Error(rw, "http3 does not support local names", http.StatusBadGateway)
+			return
+		}
 		tr = h.transport3
 		req.URL.Scheme = "https"
 		req.URL.Host = proxypass.Host

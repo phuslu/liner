@@ -197,6 +197,32 @@ func (c *HTTPConsoleConfig) directEnabled() bool {
 	return c != nil && c.Enabled && (c.Direct == nil || *c.Direct)
 }
 
+func checkHosts(hosts map[string]string, groups map[string]netGroup, devices *netSnapshot) error {
+	seen := make(map[netip.Addr]bool, len(hosts))
+	for name, value := range hosts {
+		if !validNetDeviceName(name) || name == "240" {
+			return fmt.Errorf("invalid global.hosts name %q", name)
+		}
+		ip, err := netip.ParseAddr(value)
+		if err != nil || !IsMemoryAddress(ip) {
+			return fmt.Errorf("invalid global.hosts address for %s: expected 240.0.0.0/8", name)
+		}
+		if seen[ip] {
+			return fmt.Errorf("duplicate global.hosts address %s", ip)
+		}
+		seen[ip] = true
+		for group, g := range groups {
+			if g.subnet.Contains(ip) || g.reserved[name].IsValid() {
+				return fmt.Errorf("global.hosts entry %s conflicts with group %s", name, group)
+			}
+		}
+		if devices != nil && devices.byName[name].IsValid() {
+			return fmt.Errorf("global.hosts name %s conflicts with device_table", name)
+		}
+	}
+	return nil
+}
+
 func CheckNet(config *Config) error {
 	for _, server := range config.Http {
 		for _, web := range server.Web {
@@ -244,7 +270,7 @@ func CheckNet(config *Config) error {
 		}
 	}
 	if server == nil {
-		return nil
+		return checkHosts(config.Global.Hosts, nil, nil)
 	}
 	c, err := checkNetServer(config, server)
 	if err != nil {
@@ -301,8 +327,9 @@ func CheckNet(config *Config) error {
 	if di != nil && ai != nil && os.SameFile(di, ai) {
 		return errors.New("device_table and admin_table must be different files")
 	}
+	var snap *netSnapshot
 	if df != nil {
-		if _, err := parseNetDevices(df, groups); err != nil {
+		if snap, err = parseNetDevices(df, groups); err != nil {
 			return fmt.Errorf("device_table: %w", err)
 		}
 	}
@@ -311,7 +338,7 @@ func CheckNet(config *Config) error {
 			return fmt.Errorf("admin_table: %w", err)
 		}
 	}
-	return nil
+	return checkHosts(config.Global.Hosts, groups, snap)
 }
 
 func checkNetServer(config *Config, server *HTTPConfig) (*HTTPConsoleConfig, error) {
@@ -974,6 +1001,7 @@ type netState struct {
 	serverName            string
 	console               *HTTPConsoleConfig
 	export                atomic.Pointer[netDevice] // Name policy only; an upstream has no local group or exit.
+	hosts                 map[string]string
 	groups                map[string]netGroup
 	admins                map[string]netAdmin
 	deviceFile, adminFile os.FileInfo
@@ -1039,8 +1067,13 @@ func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, err
 			break
 		}
 	}
+	if raw != nil {
+		raw.mesh = nil
+		raw.hosts = config.Global.Hosts
+		raw.localNames = c != nil || len(raw.hosts) != 0
+	}
 	if c == nil {
-		return nil, raw, nil
+		return nil, raw, checkHosts(config.Global.Hosts, nil, nil)
 	}
 	groups, err := parseNetGroups(config, c)
 	if err != nil {
@@ -1063,12 +1096,16 @@ func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, err
 	if err != nil {
 		return nil, nil, fmt.Errorf("device_table: %w", err)
 	}
+	if err := checkHosts(config.Global.Hosts, groups, devices); err != nil {
+		return nil, nil, err
+	}
 	admins, err := parseNetAdmins(af)
 	if err != nil {
 		return nil, nil, fmt.Errorf("admin_table: %w", err)
 	}
 	s := &netState{
 		serverName:  serverName,
+		hosts:       config.Global.Hosts,
 		console:     c,
 		groups:      groups,
 		admins:      admins,
@@ -1103,18 +1140,26 @@ func LoadNet(config *Config, raw *MemoryDialers) (*netState, *MemoryDialers, err
 		log.Warn().Str("group", name).Str("subnet", g.subnet.String()).
 			Msg("expose grants process-wide access to mesh services through existing handlers. These paths bypass allow_names and use their own access rules")
 		if view == raw {
-			view = &MemoryDialers{Fallback: s.exposedService}
+			view = &MemoryDialers{Fallback: s.exposedService, hosts: s.hosts, localNames: true}
 			if raw != nil {
 				view.Map = raw.Map
 			}
 		}
 	}
+	if view != nil {
+		// Even without expose, local devices must not fall through to a proxy.
+		view.mesh = s
+	}
 	return s, view, nil
 }
 
 func (s *netState) exposedService(key string) (*MemoryDialer, bool) {
+	return s.exposedServiceFor(key, "")
+}
+
+func (s *netState) exposedServiceFor(key, name string) (*MemoryDialer, bool) {
 	r, ok := s.services.Load(key)
-	if !ok {
+	if !ok || name != "" && r.name != name {
 		return nil, false
 	}
 	d := s.snapshot.Load().byAddr[r.listen.Addr()]

@@ -867,6 +867,23 @@ func (h *TunHandler) logMeshConflicts() {
 	}
 }
 
+// Bypass hosts given as names are resolved after the literal ones are
+// collected. Names of the dns servers go through the system resolver, the
+// way the DoH transports dial them; the others go through the tun resolver.
+type bypassName struct {
+	host   string
+	system bool
+}
+
+func appendBypassName(names []bypassName, resolver *DnsResolver, host string, system bool) []bypassName {
+	// Local tunnel names have no physical route and must not enter DNS retries.
+	name := bypassName{host, system}
+	if resolver.localName(host) || slices.Contains(names, name) {
+		return names
+	}
+	return append(names, name)
+}
+
 func (h *TunHandler) Load(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1009,12 +1026,9 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		routePrefixes = append(routePrefixes, prefix)
 	}
 
-	// Bypass hosts given as names are resolved after the literal ones are
-	// collected. Names of the dns servers go through the system resolver, the
-	// way the DoH transports dial them; the others go through the tun resolver.
-	type bypassName struct {
-		host   string
-		system bool
+	resolver := h.DnsResolver
+	if resolver == nil && h.LocalDialer != nil {
+		resolver = h.LocalDialer.DnsResolver
 	}
 	var bypassNames []bypassName
 	addBypassPrefix := func(value string, system bool) error {
@@ -1039,9 +1053,7 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		} else {
 			ip, err := netip.ParseAddr(value)
 			if err != nil {
-				if name := (bypassName{value, system}); !slices.Contains(bypassNames, name) {
-					bypassNames = append(bypassNames, name)
-				}
+				bypassNames = appendBypassName(bypassNames, resolver, value, system)
 				return nil
 			}
 			ip = ip.Unmap()
@@ -1181,10 +1193,6 @@ func (h *TunHandler) Load(ctx context.Context) error {
 		}
 		cleanup, configured = c, len(bypassPrefixes)
 		return nil
-	}
-	resolver := h.DnsResolver
-	if resolver == nil && h.LocalDialer != nil {
-		resolver = h.LocalDialer.DnsResolver
 	}
 	// Upstream hosts need IPv6 bypass routes only when the tun forwards IPv6,
 	// and only darwin installs them; elsewhere IPv4 is enough, as before.

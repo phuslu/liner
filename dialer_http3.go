@@ -28,6 +28,7 @@ import (
 var _ Dialer = (*HTTP3Dialer)(nil)
 
 type HTTP3Dialer struct {
+	DnsResolver *DnsResolver
 	Username    string
 	Password    string
 	Host        string
@@ -451,7 +452,10 @@ func (zeroHTTP3ConnectionID) GenerateConnectionID() (quic.ConnectionID, error) {
 	return quic.ConnectionID{}, nil
 }
 
-func openHTTP3Transport(hostport string, mesh bool) (*quic.Transport, *net.UDPAddr, error) {
+func openHTTP3Transport(hostport string, mesh bool, resolver *DnsResolver) (*quic.Transport, *net.UDPAddr, error) {
+	if resolver.localAddress(hostport) {
+		return nil, nil, net.InvalidAddrError("http3 does not support local names: " + hostport)
+	}
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero})
 	if err != nil {
 		return nil, nil, err
@@ -491,7 +495,7 @@ func (d *HTTP3Dialer) dialQUICConn(ctx context.Context, host string) (*quic.Conn
 	for range concurrency {
 		go func() {
 			var conn *quic.Conn
-			tr, addr, err := openHTTP3Transport(hostport, strings.HasSuffix(d.Username, ".liner"))
+			tr, addr, err := openHTTP3Transport(hostport, strings.HasSuffix(d.Username, ".liner"), d.DnsResolver)
 			if err == nil {
 				conn, err = tr.Dial(ctx, addr,
 					&tls.Config{

@@ -208,7 +208,13 @@ func (h *HTTPTunnelHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 	// req.URL.Path format is /.well-known/reverse/tcp/{listen_host}/{listen_port}/
 	// see https://www.ietf.org/archive/id/draft-kazuho-httpbis-reverse-tunnel-00.html
 	parts := strings.Split(req.URL.Path, "/")
-	addrport, err := netip.ParseAddrPort(net.JoinHostPort(parts[len(parts)-3], parts[len(parts)-2]))
+	host := parts[len(parts)-3]
+	if h.MemoryDialers != nil {
+		if ip := h.MemoryDialers.hosts[host]; ip != "" {
+			host = ip
+		}
+	}
+	addrport, err := netip.ParseAddrPort(net.JoinHostPort(host, parts[len(parts)-2]))
 	if err != nil {
 		log.Error().Err(err).Context(ri.LogContext).Str("username", ri.AuthUserInfo.Username).Msg("tunnel parse tcp listener error")
 		http.Error(rw, err.Error(), http.StatusBadRequest)

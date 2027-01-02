@@ -27,6 +27,7 @@ import (
 )
 
 type DnsResolverPool struct {
+	localNames  bool
 	Logger      *log.Logger
 	Cache       *lru.TTLCache[DnsResolverCacheKey, []netip.Addr]
 	TLSCache    *TLSClientSessionCache
@@ -51,8 +52,9 @@ func (pool *DnsResolverPool) Get(addr string, ttl time.Duration) (*DnsResolver, 
 	}
 	racer, _ := pool.resolvers.LoadOrCompute(addr, func() (r dnsresolvererr, cancel bool) {
 		r.DnsResolver = &DnsResolver{
-			Logger: pool.Logger,
-			Cache:  pool.Cache,
+			localNames: pool.localNames,
+			Logger:     pool.Logger,
+			Cache:      pool.Cache,
 			Client: &fastdns.Client{
 				Addr:    addr,
 				Timeout: 5 * time.Second,
@@ -294,6 +296,7 @@ func (d *dnsResolvConfDialer) Put(conn net.Conn) {
 }
 
 type DnsResolver struct {
+	localNames    bool
 	Logger        *log.Logger
 	Cache         *lru.TTLCache[DnsResolverCacheKey, []netip.Addr]
 	CacheDuration time.Duration
@@ -303,7 +306,36 @@ type DnsResolver struct {
 
 var godebugnetdns = strings.Contains(os.Getenv("GODEBUG"), "netdns=")
 
+func isLinerHost(host string) bool {
+	host = strings.TrimSuffix(host, ".")
+	const suffix = ".liner"
+	return len(host) >= len(suffix) && strings.EqualFold(host[len(host)-len(suffix):], suffix)
+}
+
+func isLinerAddress(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	return err == nil && isLinerHost(host)
+}
+
+func (r *DnsResolver) localName(host string) bool {
+	return r != nil && r.localNames && isLinerHost(host)
+}
+
+func (r *DnsResolver) localAddress(address string) bool {
+	return r != nil && r.localNames && isLinerAddress(address)
+}
+
+func (r *DnsResolver) lookupHTTPS(ctx context.Context, host string) ([]fastdns.NetHTTPS, error) {
+	if r.localName(host) {
+		return nil, net.InvalidAddrError("local name has no DNS records: " + host)
+	}
+	return r.Client.LookupHTTPS(ctx, host)
+}
+
 func (r *DnsResolver) LookupNetIP(ctx context.Context, network, host string) (ips []netip.Addr, err error) {
+	if r.localName(host) {
+		return nil, net.InvalidAddrError("local name has no DNS records: " + host)
+	}
 	if r.Cache != nil {
 		if v, ok := r.Cache.Get(DnsResolverCacheKey{r.Client.Addr, host}); ok {
 			return v, nil

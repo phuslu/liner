@@ -82,19 +82,23 @@ func (d *LocalDialer) DialTLSContext(ctx context.Context, network, address strin
 }
 
 func (d *LocalDialer) dialContext(ctx context.Context, network, address string, tlsConfig *tls.Config) (net.Conn, error) {
-	if d.PublicOnly {
-		if network != "tcp" && network != "tcp4" && network != "tcp6" {
-			return nil, errors.ErrUnsupported
-		}
-		if ap, err := netip.ParseAddrPort(address); err == nil && IsMemoryAddress(ap.Addr().Unmap()) {
-			return nil, net.InvalidAddrError("reserved address is unreachable: " + address)
-		}
-	}
-
+	var md *MemoryDialer
 	switch network {
 	case "tcp", "tcp6", "tcp4":
-		break
+		var err error
+		md, err = lookupMemoryDialer(ctx, address)
+		if err != nil {
+			return nil, err
+		}
+		if d.PublicOnly {
+			if ap, err := netip.ParseAddrPort(address); err == nil && IsMemoryAddress(ap.Addr().Unmap()) {
+				return nil, net.InvalidAddrError("reserved address is unreachable: " + address)
+			}
+		}
 	case "udp", "udp6", "udp4":
+		if d.PublicOnly || d.DnsResolver.localAddress(address) {
+			return nil, errors.ErrUnsupported
+		}
 		dailer := &net.Dialer{}
 		if bindIP, _ := netip.ParseAddr(d.Interface); bindIP.IsValid() {
 			dailer.LocalAddr = net.UDPAddrFromAddrPort(netip.AddrPortFrom(bindIP.Unmap(), 0))
@@ -103,17 +107,20 @@ func (d *LocalDialer) dialContext(ctx context.Context, network, address string, 
 		}
 		return dailer.DialContext(ctx, network, address)
 	default:
+		if d.PublicOnly {
+			return nil, errors.ErrUnsupported
+		}
 		return (&net.Dialer{}).DialContext(ctx, network, address)
 	}
 
-	if md := MemoryDialerOf(ctx, network, address); md != nil {
+	if md != nil {
 		if d.PublicOnly {
 			return nil, net.InvalidAddrError("memory dialer is rejected: " + address)
 		}
 		if d.Logger != nil {
-			d.Logger.Info("local dialer dialing to memory dialer", "memory_dialer_address", md.Address)
+			d.Logger.Info("local dialer dialing to memory dialer", "memory_dialer_address", address)
 		}
-		return md.DialContext(ctx, network, address)
+		return md.DialContext(ctx, network, md.Address)
 	}
 
 	if m, ok := ctx.Value(DialerMemoryListenersContextKey).(*xsync.Map[string, *MemoryListener]); ok && m != nil {

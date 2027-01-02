@@ -71,11 +71,13 @@ func (d *HTTP2Dialer) init() {
 		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
 			hostport := net.JoinHostPort(cmp.Or(d.Resolve, d.Host), cmp.Or(d.Port, "443"))
 			dialer := d.Dialer
-			if md := MemoryDialerOf(ctx, network, hostport); md != nil {
+			if md, err := lookupMemoryDialer(ctx, hostport); err != nil {
+				return nil, err
+			} else if md != nil {
 				if d.Logger != nil {
-					d.Logger.Info("http2 dialer switch to memory dialer", "memory_dialer_address", md.Address)
+					d.Logger.Info("http2 dialer switch to memory dialer", "memory_dialer_address", hostport)
 				}
-				dialer = md
+				dialer, hostport = md, md.Address
 			}
 			if dialer == nil {
 				dialer = &net.Dialer{}

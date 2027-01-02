@@ -273,6 +273,8 @@ type SshConfig struct {
 
 type Config struct {
 	Global struct {
+		Hosts map[string]string `json:"hosts,omitempty" yaml:"hosts,omitempty"`
+
 		LogDir           string `json:"log_dir" yaml:"log_dir"`
 		LogLevel         string `json:"log_level" yaml:"log_level"`
 		LogBackups       int    `json:"log_backups" yaml:"log_backups"`
@@ -413,6 +415,12 @@ func NewConfig(filename string) (*Config, error) {
 
 	config := configs[0]
 	for _, c := range configs[1:] {
+		for name, addr := range c.Global.Hosts {
+			if config.Global.Hosts == nil {
+				config.Global.Hosts = make(map[string]string)
+			}
+			config.Global.Hosts[name] = addr
+		}
 		config.Cron = append(config.Cron, c.Cron...)
 		for key, value := range c.Dialer {
 			if config.Dialer == nil {

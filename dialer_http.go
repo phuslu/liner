@@ -96,7 +96,10 @@ func (d *HTTPDialer) DialContext(ctx context.Context, network, addr string) (net
 	hostport := net.JoinHostPort(cmp.Or(d.Resolve, d.Host), port)
 
 	dialer := d.Dialer
-	md := MemoryDialerOf(ctx, network, hostport)
+	md, err := lookupMemoryDialer(ctx, hostport)
+	if err != nil {
+		return nil, err
+	}
 	if d.meshPin != nil {
 		host, err := d.meshPin.host()
 		if err != nil {
@@ -108,8 +111,9 @@ func (d *HTTPDialer) DialContext(ctx context.Context, network, addr string) (net
 	}
 	if md != nil {
 		if d.Logger != nil {
-			d.Logger.Info("http dialer switch to memory dialer", "memory_dialer_address", md.Address)
+			d.Logger.Info("http dialer switch to memory dialer", "memory_dialer_address", hostport)
 		}
+		hostport = md.Address
 		if IsMemoryAddress(addr) {
 			// Target is a memory address, skip HTTP CONNECT
 			return md.DialContext(ctx, network, hostport)
@@ -134,7 +138,7 @@ func (d *HTTPDialer) DialContext(ctx context.Context, network, addr string) (net
 		}
 		tlsConfig := d.tlsConfig
 		if d.ECH {
-			https, err := d.DnsResolver.Client.LookupHTTPS(ctx, d.Host)
+			https, err := d.DnsResolver.lookupHTTPS(ctx, d.Host)
 			if err != nil {
 				return nil, fmt.Errorf("lookup https %v error: %w", d.Host, err)
 			}

@@ -166,18 +166,21 @@ func (d *SSHDialer) connect(ctx context.Context) (*ssh.Client, error) {
 	}
 	hostport := net.JoinHostPort(d.Host, cmp.Or(d.Port, "22"))
 	dialer := d.Dialer
-	if md := MemoryDialerOf(ctx, "tcp", hostport); md != nil {
+	address := hostport
+	if md, err := lookupMemoryDialer(ctx, hostport); err != nil {
+		return nil, err
+	} else if md != nil {
 		if d.Logger != nil {
-			d.Logger.Info("ssh dialer switch to memory dialer", "memory_dialer_address", md.Address)
+			d.Logger.Info("ssh dialer switch to memory dialer", "memory_dialer_address", hostport)
 		}
-		dialer = md
+		dialer, address = md, md.Address
 	}
 	if dialer == nil {
 		dialer = &net.Dialer{Timeout: config.Timeout}
 	}
 	dialctx, cancel := context.WithTimeout(ctx, config.Timeout)
 	defer cancel()
-	conn, err := dialer.DialContext(dialctx, "tcp", hostport)
+	conn, err := dialer.DialContext(dialctx, "tcp", address)
 	if err != nil {
 		return nil, err
 	}

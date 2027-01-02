@@ -209,7 +209,7 @@ func (h *TunnelHandler) h3dail(ctx context.Context, u *url.URL) (*quic.Conn, *qu
 	for range concurrency {
 		go func() {
 			var conn *quic.Conn
-			tr, addr, err := openHTTP3Transport(hostport, h.netPort != 0)
+			tr, addr, err := openHTTP3Transport(hostport, h.netPort != 0, h.DnsResolver)
 			if err == nil {
 				conn, err = tr.Dial(ctx, addr,
 					&tls.Config{

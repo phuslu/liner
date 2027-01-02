@@ -45,7 +45,7 @@ func (h *TunnelHandler) h1tunnel(ctx context.Context, dialerName, dialerURL stri
 		}
 	} else {
 		if u.Query().Get("ech") == "true" {
-			https, err := h.DnsResolver.Client.LookupHTTPS(ctx, host)
+			https, err := h.DnsResolver.lookupHTTPS(ctx, host)
 			if h.netPort != 0 && err != nil {
 				return nil, h.netSetupError("lookup HTTPS", host, err)
 			}

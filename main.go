@@ -346,8 +346,15 @@ func main() {
 	// global tls client session cache
 	tlsClientSessionCache := &TLSClientSessionCache{lru.NewLRUCache[string, *tls.ClientSessionState](cmp.Or(config.Global.TlsCacheSize, 4096))}
 
+	rawMemoryDialers := &MemoryDialers{Map: xsync.NewMap[string, *MemoryDialer]()}
+	network, memoryDialers, err := LoadNet(config, rawMemoryDialers)
+	if err != nil {
+		log.Fatal().Err(err).Msg("LoadNet() error")
+	}
+
 	// dns resolver pool
 	dnsResolverPool := &DnsResolverPool{
+		localNames:  memoryDialers.localNames,
 		Logger:      &log.DefaultLogger,
 		Cache:       lru.NewTTLCache[DnsResolverCacheKey, []netip.Addr](cmp.Or(config.Global.DnsCacheSize, 16*1024)),
 		TLSCache:    tlsClientSessionCache,
@@ -506,6 +513,7 @@ func main() {
 			}
 		case "http3", "http3+wss":
 			return &HTTP3Dialer{
+				DnsResolver: dnsResolver,
 				Username:    u.User.Username(),
 				Password:    first(u.User.Password()),
 				Host:        u.Hostname(),
@@ -670,12 +678,6 @@ func main() {
 		for _, listen := range httpConfig.Listen {
 			memoryListeners.Store(listen, nil)
 		}
-	}
-
-	rawMemoryDialers := &MemoryDialers{Map: xsync.NewMap[string, *MemoryDialer]()}
-	network, memoryDialers, err := LoadNet(config, rawMemoryDialers)
-	if err != nil {
-		log.Fatal().Err(err).Msg("LoadNet() error")
 	}
 
 	// tls inspector
