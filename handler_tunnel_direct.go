@@ -11,7 +11,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
@@ -215,13 +214,13 @@ func (ln *QuicTunnelListener) listenDirect(cfg *tls.Config) error {
 			h.directMu.Unlock()
 			// The transport must outlive CONNECTION_CLOSE, not the copies to proxy_pass.
 			ln.work.Add(1)
-			log.Info().Str("device", g.name).Uint16("port", h.netPort).Msg("tunnel direct connected")
+			log.Info().Str("device", g.name).Uint16("port", h.netPort).NetIPAddrPort("remote_addr", AddrPortFromNetAddr(conn.RemoteAddr())).Msg("tunnel direct connected")
 			context.AfterFunc(conn.Context(), func() {
 				defer ln.work.Done()
 				h.directMu.Lock()
 				delete(g.conns, conn)
 				h.directMu.Unlock()
-				log.Info().Str("device", g.name).Uint16("port", h.netPort).Type("reason", context.Cause(conn.Context())).Msg("tunnel direct disconnected")
+				log.Info().Str("device", g.name).Uint16("port", h.netPort).NetIPAddrPort("remote_addr", AddrPortFromNetAddr(conn.RemoteAddr())).Type("reason", context.Cause(conn.Context())).Msg("tunnel direct disconnected")
 			})
 			go h.serveDirect(conn, g, ln.idle)
 		}
@@ -235,171 +234,126 @@ func (h *TunnelHandler) serveDirect(conn *quic.Conn, g *tunnelDirectGrant, idle 
 		if err != nil || h.directStopping.Load() {
 			return
 		}
-		c := &netQuicStreamConn{conn: conn, stream: stream, setup: true, idle: idle}
-		go h.handleDirect(c, g)
+		go func() {
+			c := &directStreamConn{QuicStreamConn: &QuicStreamConn{stream: stream, conn: conn, idle: idle}}
+			_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+			var b [4]byte
+			if _, err := io.ReadFull(stream, b[:]); err != nil || string(b[:]) != HTTP3TunnelOpenFrame {
+				c.reset(net.ErrClosed)
+				log.Warn().Str("device", g.name).Msg("invalid or incomplete direct open frame")
+				return
+			}
+			h.directMu.Lock()
+			valid := !h.directStopping.Load() && time.Now().Before(g.expires)
+			h.directMu.Unlock()
+			if !valid {
+				c.reset(net.ErrClosed)
+				log.Warn().Str("device", g.name).Msg("expired direct stream grant")
+				return
+			}
+			_ = stream.SetReadDeadline(time.Time{})
+			forward := TunnelHandler{
+				Config:          h.Config,
+				MemoryListeners: h.MemoryListeners,
+				LocalDialer:     directLocalDialer{h.LocalDialer, c},
+			}
+			forward.handle(stream.Context(), c, h.Config.ProxyPass)
+			if !c.tcp {
+				_ = c.confirm()
+			}
+		}()
 	}
 }
 
-func (h *TunnelHandler) handleDirect(c *netQuicStreamConn, g *tunnelDirectGrant) {
-	fields := log.NewContext(nil).Bool("direct", true).Str("device", g.name).Value()
-	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	var b [4]byte
-	if _, err := io.ReadFull(c, b[:]); err != nil || string(b[:]) != HTTP3TunnelOpenFrame {
-		c.abort()
-		log.Warn().Context(fields).Msg("invalid or incomplete direct open frame")
-		return
-	}
-	h.directMu.Lock()
-	valid := !h.directStopping.Load() && time.Now().Before(g.expires)
-	h.directMu.Unlock()
-	if !valid {
-		c.abort()
-		log.Warn().Context(fields).Msg("expired direct stream grant")
-		return
-	}
-	_ = c.SetReadDeadline(time.Time{})
-	laddr := h.Config.ProxyPass
-	if h.MemoryListeners != nil {
-		if ml, ok := h.MemoryListeners.Load(laddr); ok && ml != nil {
-			// Block server-first protocols until the handoff succeeds and the ACK is written.
-			mc := &directMemoryConn{netQuicStreamConn: c, ready: make(chan struct{})}
-			defer close(mc.ready)
-			log.Info().Context(fields).NetAddr("remote_host", c.RemoteAddr()).NetAddr("local_addr", ml.Addr()).Msg("tunnel handler memory listener local addr")
-			if err := ml.SendConn(mc); err != nil {
-				c.abort()
-				log.Warn().Context(fields).Err(err).NetAddr("remote_host", c.RemoteAddr()).Msg("tunnel handler memory listener send conn error")
-				return
-			}
-			confirmDirect(c, fields)
-			return
-		}
-	}
-	raddr := AddrPortFromNetAddr(c.RemoteAddr())
-	ctx := context.WithValue(c.stream.Context(), DialerHTTPHeaderContextKey, http.Header{"X-Forwarded-For": {raddr.Addr().String()}})
-	if h.Config.DialTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(h.Config.DialTimeout)*time.Second)
-		defer cancel()
-	}
-	log.Info().Context(fields).NetIPAddrPort("remote_addr", raddr).Str("local_addr", laddr).Msg("tunnel handler connect local addr")
-	local, err := h.LocalDialer.DialContext(ctx, "tcp", laddr)
+// Let handle alone select the memory listener or TCP. On TCP, confirm
+// before either copy can observe EOF and close the stream.
+type directLocalDialer struct {
+	dialer Dialer
+	c      *directStreamConn
+}
+
+func (d directLocalDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.c.tcp = true
+	conn, err := d.dialer.DialContext(ctx, network, addr)
 	if err != nil {
-		c.abort()
-		log.Error().Context(fields).Err(h.netSetupError("dial", laddr, err)).Msgf("Fail to dial %v", laddr)
-		return
+		return nil, err
 	}
-	defer local.Close()
-	if !confirmDirect(c, fields) {
-		return
+	if err := d.c.confirm(); err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
-	defer c.Close()
-	// Both copies can be blocked in local I/O when QUIC closes.
-	defer context.AfterFunc(c.conn.Context(), func() { _ = local.Close() })()
-	copyStream := func(dst, src net.Conn) {
-		_, err := io.Copy(dst, src)
-		if err == nil {
-			if cw, ok := dst.(interface{ CloseWrite() error }); ok && cw.CloseWrite() == nil {
-				return
-			}
-		} else if !errors.Is(err, net.ErrClosed) {
-			log.Error().Context(fields).Err(h.netSetupError("copy", laddr, err)).NetAddr("src_addr", src.RemoteAddr()).NetAddr("dest_addr", dst.RemoteAddr()).Msg("tunnel forwarding error")
+	return conn, nil
+}
+
+// A memory service can start using the stream before SendConn returns.
+// Its first operation and the return from handle share one confirmation.
+type directStreamConn struct {
+	*QuicStreamConn
+	tcp  bool // Set only by DialContext, before the stream is shared.
+	once sync.Once
+	err  error
+}
+
+func (c *directStreamConn) reset(err error) {
+	c.err = err
+	c.stream.CancelRead(0)
+	c.stream.CancelWrite(0)
+}
+
+func (c *directStreamConn) confirm() error {
+	c.once.Do(func() {
+		if _, err := c.QuicStreamConn.Write([]byte{0}); err != nil {
+			c.reset(err)
 		}
-		local.Close()
-		c.abort()
+	})
+	return c.err
+}
+
+func (c *directStreamConn) Read(b []byte) (int, error) {
+	if err := c.confirm(); err != nil {
+		return 0, err
 	}
-	done := make(chan struct{})
-	go func() { defer close(done); copyStream(c, local) }()
-	copyStream(local, c)
-	<-done
+	return c.QuicStreamConn.Read(b)
 }
 
-func confirmDirect(c *netQuicStreamConn, fields log.Context) bool {
-	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	if _, err := c.Write([]byte{0}); err != nil {
-		c.abort()
-		log.Warn().Context(fields).Type("reason", err).Msg("direct confirmation failed")
-		return false
+func (c *directStreamConn) Write(b []byte) (int, error) {
+	if err := c.confirm(); err != nil {
+		return 0, err
 	}
-	_ = c.SetWriteDeadline(time.Time{})
-	c.setup = false
-	return true
+	return c.QuicStreamConn.Write(b)
 }
 
-type directMemoryConn struct {
-	*netQuicStreamConn
-	ready chan struct{}
-
-	mu                          sync.Mutex
-	readDeadline, writeDeadline bool
-}
-
-// The service owns explicit deadlines after the ACK. The embedded touch
-// resets both halves; refresh only the halves still using the tunnel idle.
-func (c *directMemoryConn) touch() {
-	<-c.ready
-	if c.idle <= 0 {
-		return
+func (c *directStreamConn) SetDeadline(t time.Time) error {
+	if err := c.confirm(); err != nil {
+		return err
 	}
-	now := time.Now()
-	if now.Unix() <= c.deadline.Load() {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if now.Unix() <= c.deadline.Load() {
-		return
-	}
-	c.deadline.Store(now.Unix())
-	if !c.readDeadline {
-		_ = c.stream.SetReadDeadline(now.Add(c.idle))
-	}
-	if !c.writeDeadline {
-		_ = c.stream.SetWriteDeadline(now.Add(c.idle))
-	}
+	return c.QuicStreamConn.SetDeadline(t)
 }
 
-func (c *directMemoryConn) Read(b []byte) (int, error) {
-	c.touch()
-	return c.stream.Read(b)
-}
-func (c *directMemoryConn) Write(b []byte) (int, error) {
-	c.touch()
-	return c.stream.Write(b)
-}
-func (c *directMemoryConn) Close() error      { <-c.ready; return c.netQuicStreamConn.Close() }
-func (c *directMemoryConn) CloseWrite() error { <-c.ready; return c.netQuicStreamConn.CloseWrite() }
-
-// Clearing a service deadline must also wake pending I/O with the idle
-// deadline. There may be no next touch, or it may be in the same second.
-func (c *directMemoryConn) effectiveDeadline(t time.Time) time.Time {
-	if t.IsZero() && c.idle > 0 {
-		return time.Now().Add(c.idle)
+func (c *directStreamConn) SetReadDeadline(t time.Time) error {
+	if err := c.confirm(); err != nil {
+		return err
 	}
-	return t
+	return c.QuicStreamConn.SetReadDeadline(t)
 }
 
-func (c *directMemoryConn) SetDeadline(t time.Time) error {
-	<-c.ready
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.readDeadline, c.writeDeadline = !t.IsZero(), !t.IsZero()
-	return c.stream.SetDeadline(c.effectiveDeadline(t))
+func (c *directStreamConn) SetWriteDeadline(t time.Time) error {
+	if err := c.confirm(); err != nil {
+		return err
+	}
+	return c.QuicStreamConn.SetWriteDeadline(t)
 }
 
-func (c *directMemoryConn) SetReadDeadline(t time.Time) error {
-	<-c.ready
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.readDeadline = !t.IsZero()
-	return c.stream.SetReadDeadline(c.effectiveDeadline(t))
-}
-
-func (c *directMemoryConn) SetWriteDeadline(t time.Time) error {
-	<-c.ready
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.writeDeadline = !t.IsZero()
-	return c.stream.SetWriteDeadline(c.effectiveDeadline(t))
+func (c *directStreamConn) Close() error {
+	if c.tcp {
+		c.once.Do(func() { c.reset(net.ErrClosed) }) // Dial failed before confirmation.
+	} else {
+		_ = c.confirm()
+	}
+	if c.err != nil {
+		return nil
+	}
+	return c.QuicStreamConn.Close()
 }
 
 // Count malformed frames per trusted entry session. Log the first and

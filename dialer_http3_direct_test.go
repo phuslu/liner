@@ -219,8 +219,7 @@ func TestHTTP3DirectAccess(t *testing.T) {
 	}
 	io.WriteString(next, "ping")
 	directTestRead(t, next, "ping")
-	next.(interface{ CloseWrite() error }).CloseWrite()
-	directTestRead(t, next, "bye")
+	checkDirectHalfClose(t, next)
 	next.Close()
 	next.Close()
 	a.d.directMu.Lock()
@@ -238,6 +237,32 @@ func TestHTTP3DirectAccess(t *testing.T) {
 	if a.connects.Load() != 2 || a.posts.Load() != 1 {
 		t.Fatal("wrong counts for unpublished port")
 	}
+}
+
+func checkDirectHalfClose(t *testing.T, c net.Conn) {
+	t.Helper()
+	if err := c.(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if n, err := c.Read(b[:]); n != 0 || err != io.EOF {
+		t.Fatalf("%T after CloseWrite: got %q, %v; want EOF", c, b[:n], err)
+	}
+}
+
+func TestHTTP3DirectHalfClose(t *testing.T) {
+	a := newDirectAccess(t, true, nil, nil)
+	first := a.dial(t, accessTarget)
+	if _, ok := first.(*http3Stream); !ok {
+		t.Fatalf("expected entry stream, got %T", first)
+	}
+	checkDirectHalfClose(t, first)
+	a.wait(t, accessTarget, connected)
+	next := a.dial(t, accessTarget)
+	if _, ok := next.(*http3DirectStream); !ok {
+		t.Fatalf("expected direct stream, got %T", next)
+	}
+	checkDirectHalfClose(t, next)
 }
 
 func TestHTTP3DirectNoHint(t *testing.T) {

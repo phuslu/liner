@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -441,7 +442,16 @@ func (d *HTTP3Dialer) dialClientConn(ctx context.Context) (*http3ClientConn, err
 	return c, nil
 }
 
-func openHTTP3Transport(hostport string) (*quic.Transport, *net.UDPAddr, error) {
+// A reusable Transport interprets ConnectionIDLength: 0 as the default,
+// not the zero-length source ID used by quic.DialAddr.
+type zeroHTTP3ConnectionID struct{}
+
+func (zeroHTTP3ConnectionID) ConnectionIDLen() int { return 0 }
+func (zeroHTTP3ConnectionID) GenerateConnectionID() (quic.ConnectionID, error) {
+	return quic.ConnectionID{}, nil
+}
+
+func openHTTP3Transport(hostport string, mesh bool) (*quic.Transport, *net.UDPAddr, error) {
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero})
 	if err != nil {
 		return nil, nil, err
@@ -451,8 +461,11 @@ func openHTTP3Transport(hostport string) (*quic.Transport, *net.UDPAddr, error) 
 		_ = pc.Close()
 		return nil, nil, err
 	}
-	// Keep the default nonzero connection ID so multiple connections can share this socket.
-	return &quic.Transport{Conn: pc}, addr, nil
+	tr := &quic.Transport{Conn: pc}
+	if !mesh {
+		tr.ConnectionIDGenerator = zeroHTTP3ConnectionID{}
+	}
+	return tr, addr, nil
 }
 
 func closeHTTP3Transport(tr *quic.Transport) {
@@ -478,7 +491,7 @@ func (d *HTTP3Dialer) dialQUICConn(ctx context.Context, host string) (*quic.Conn
 	for range concurrency {
 		go func() {
 			var conn *quic.Conn
-			tr, addr, err := openHTTP3Transport(hostport)
+			tr, addr, err := openHTTP3Transport(hostport, strings.HasSuffix(d.Username, ".liner"))
 			if err == nil {
 				conn, err = tr.Dial(ctx, addr,
 					&tls.Config{

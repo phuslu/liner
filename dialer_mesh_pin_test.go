@@ -272,8 +272,19 @@ func checkHTTP3UDPReleased(t *testing.T, port int) {
 }
 
 func TestHTTP3DialCancel(t *testing.T) {
-	for name, attempts := range map[string]int{"dialer": 2, "tunnel": 4} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		username string
+		netPort  uint16
+		attempts int
+		cidLen   byte
+	}{
+		{"dialer", "user", 0, 2, 0},
+		{"mesh-dialer", "desk.liner", 0, 2, 4},
+		{"tunnel", "", 0, 4, 0},
+		{"mesh-tunnel", "", 22, 4, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {
 				t.Fatal(err)
@@ -284,20 +295,21 @@ func TestHTTP3DialCancel(t *testing.T) {
 			defer cancel()
 			deadline, _ := ctx.Deadline()
 			pc.SetReadDeadline(deadline)
+			h := &TunnelHandler{netPort: tc.netPort}
 			done := make(chan error, 1)
 			go func() {
-				if name == "dialer" {
+				if tc.username != "" {
 					host, port, _ := net.SplitHostPort(pc.LocalAddr().String())
-					d := &HTTP3Dialer{Host: host, Port: port}
+					d := &HTTP3Dialer{Host: host, Port: port, Username: tc.username}
 					_, err := d.dialClientConn(ctx)
 					done <- err
 				} else {
-					_, err := new(TunnelHandler).h3tunnel(ctx, "test", "http3://user@"+pc.LocalAddr().String())
+					_, err := h.h3tunnel(ctx, "test", "http3://user@"+pc.LocalAddr().String())
 					done <- err
 				}
 			}()
 			ports := make(map[int]bool)
-			for len(ports) < attempts {
+			for len(ports) < tc.attempts {
 				var b [2048]byte
 				n, addr, err := pc.ReadFromUDP(b[:])
 				if err != nil {
@@ -307,13 +319,18 @@ func TestHTTP3DialCancel(t *testing.T) {
 				if ports[addr.Port] {
 					continue
 				}
-				if n < 7+int(b[5]) || b[6+int(b[5])] != 4 {
-					t.Errorf("expected a 4-byte source CID from %v", addr)
+				if n < 7+int(b[5]) || b[0]&0xf0 != 0xc0 || string(b[1:5]) != "\x00\x00\x00\x01" {
+					t.Fatalf("expected QUIC v1 Initial from %v", addr)
+				}
+				if got := b[6+int(b[5])]; got != tc.cidLen {
+					t.Errorf("source CID length from %v: got %d, want %d", addr, got, tc.cidLen)
 				}
 				ports[addr.Port] = true
 			}
 			cancel()
-			if err := <-done; !errors.Is(err, context.Canceled) {
+			// Mesh tunnels redact the underlying cancellation error.
+			want := h.netSetupError("QUIC dial", pc.LocalAddr().String(), context.Canceled)
+			if err := <-done; !errors.Is(err, context.Canceled) && (tc.netPort == 0 || err == nil || err.Error() != want.Error()) {
 				t.Fatalf("dial: %v", err)
 			}
 			for port := range ports {

@@ -4,14 +4,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -297,7 +295,6 @@ func TestTunnelDirectTLS(t *testing.T) {
 	directTestReset(t, st)
 	st = directTestEcho(t, q)
 	st.Close()
-	directTestRead(t, st, "bye")
 	if b, err := io.ReadAll(st); err != nil || len(b) != 0 {
 		t.Fatalf("expected FIN: %q %v", b, err)
 	}
@@ -339,7 +336,6 @@ func TestTunnelDirectReconnect(t *testing.T) {
 	io.WriteString(st, "pong")
 	directTestRead(t, st, "pong")
 	st.Close()
-	directTestRead(t, st, "bye")
 	directTestEcho(t, q)
 	q.CloseWithError(0, "")
 	checkHTTP3UDPReleased(t, port)
@@ -382,6 +378,107 @@ func TestTunnelDirectExpiry(t *testing.T) {
 		t.Fatal("stale grant or timer")
 	}
 	directTestDial(t, entry, client, fp, false)
+}
+
+// Hold the client-to-service copy until the access dial returns. This lets the
+// other copy see the service's FIN before the first read from the client.
+type directDelayedReadFrom struct {
+	*net.TCPConn
+	ready <-chan struct{}
+}
+
+func (c directDelayedReadFrom) ReadFrom(r io.Reader) (int64, error) {
+	<-c.ready
+	return c.TCPConn.ReadFrom(r)
+}
+
+func TestTunnelDirectImmediateClose(t *testing.T) {
+	ln := must(net.Listen("tcp4", "127.0.0.1:0"))
+	defer ln.Close()
+	var accepted atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			c.Close()
+		}
+	}()
+	ready := make(chan struct{})
+	var calls atomic.Int32
+	a := newDirectAccess(t, true, nil, tunTestDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		n := calls.Add(1)
+		if n == 1 { // Prime direct access using the normal entry service.
+			return new(net.Dialer).DialContext(ctx, network, addr)
+		}
+		c, err := new(net.Dialer).DialContext(ctx, network, ln.Addr().String())
+		if err == nil && n == 2 {
+			return directDelayedReadFrom{c.(*net.TCPConn), ready}, nil
+		}
+		return c, err
+	}))
+	a.dial(t, accessTarget).Close()
+	a.wait(t, accessTarget, connected)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for i := range 20 {
+		c, err := a.d.DialContext(ctx, "tcp", accessTarget)
+		if i == 0 {
+			close(ready)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		var b [1]byte
+		n, err := c.Read(b[:])
+		c.Close()
+		if n != 0 || err != io.EOF || a.connects.Load() != 1 || accepted.Load() != int32(i+1) {
+			t.Fatalf("round %d: read %d, %v; entry CONNECTs %d, service accepts %d", i+1, n, err, a.connects.Load(), accepted.Load())
+		}
+	}
+}
+
+func TestTunnelDirectDialFallback(t *testing.T) {
+	var calls atomic.Int32
+	a := newDirectAccess(t, true, nil, tunTestDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if calls.Add(1) == 2 {
+			return nil, net.ErrClosed
+		}
+		return new(net.Dialer).DialContext(ctx, network, addr)
+	}))
+	a.dial(t, accessTarget).Close()
+	a.wait(t, accessTarget, connected)
+	c := a.dial(t, accessTarget)
+	if _, ok := c.(*http3Stream); !ok || a.connects.Load() != 2 || calls.Load() != 3 {
+		t.Fatalf("expected one fallback: %T, CONNECTs %d, dials %d", c, a.connects.Load(), calls.Load())
+	}
+}
+
+func TestTunnelDirectConfirmFailure(t *testing.T) {
+	checkHTTP3Goroutines(t)
+	ctx, entry, _ := directTestEntry(t, directTestNode(t, 22), "1")
+	stream := must(entry.OpenStreamSync(ctx))
+	// Fail just the ACK write, after the local dial has succeeded.
+	stream.SetWriteDeadline(time.Now().Add(-time.Second))
+	c := &directStreamConn{QuicStreamConn: &QuicStreamConn{stream: stream, conn: entry}}
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	d := directLocalDialer{tunTestDialer(func(context.Context, string, string) (net.Conn, error) {
+		return local, nil
+	}), c}
+	if conn, err := d.DialContext(ctx, "tcp", "local"); conn != nil || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected confirmation error, got %v, %v", conn, err)
+	}
+	if err := peer.SetDeadline(time.Time{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("local connection still open: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestTunnelDirectDialFailure(t *testing.T) {
@@ -608,25 +705,6 @@ func TestTunnelDirectSIGTERM(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("cannot send SIGTERM on Windows")
 	}
-	if os.Getenv("LINER_TEST_DIRECT_MAIN") == "1" {
-		cert := httptest.NewTLSServer(nil)
-		cert.Close()
-		roots := x509.NewCertPool()
-		roots.AddCert(cert.Certificate())
-		x509.SetFallbackRoots(roots)
-		main()
-		// Check only after main returns. os.Exit would otherwise hide an
-		// uninterruptible write to proxy_pass by closing the socket itself.
-		stacks := make([]byte, 4<<20)
-		deadline := time.Now().Add(time.Second)
-		for strings.Contains(string(stacks[:runtime.Stack(stacks, true)]), "(*TunnelHandler).handleDirect(") {
-			if time.Now().After(deadline) {
-				t.Fatal("blocked direct copy survived main")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		return
-	}
 	upstream, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -643,9 +721,9 @@ func TestTunnelDirectSIGTERM(t *testing.T) {
 	_, port, _ := net.SplitHostPort(addr.String())
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, must(os.Executable()), "-test.run=^TestTunnelDirectSIGTERM$")
+	cmd := exec.CommandContext(ctx, must(os.Executable()), "-test.run=^TestMainTunnelSIGTERM$")
 	cmd.Dir = t.TempDir()
-	cmd.Env = append(os.Environ(), "LINER_TEST_DIRECT_MAIN=1", "LINER_UI_NOTIFY=0", "ENV=", "LINER_LOG_TO_STDERR=0", "GODEBUG="+os.Getenv("GODEBUG")+",x509usefallbackroots=1", "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
+	cmd.Env = append(os.Environ(), "LINER_TEST_TUNNEL_MAIN=1", "LINER_UI_NOTIFY=0", "ENV=", "LINER_LOG_TO_STDERR=0", "GODEBUG="+os.Getenv("GODEBUG")+",x509usefallbackroots=1", "GORACE="+os.Getenv("GORACE")+" atexit_sleep_ms=0")
 	// File logging registers 02-close-data-logger after the tunnel exit hook.
 	cmd.Stdin = strings.NewReader(fmt.Sprintf(`
 global: {disable_geosite: true, log_dir: '.'}
@@ -752,9 +830,17 @@ tunnel: [{dialer: edge, remote_listen: ['.liner:22'], proxy_pass: '%s'}]
 	if strings.Index(output, "02-close-data-logger") <= strings.Index(output, "91-wait-net-tunnels") || !strings.Contains(output, "liner exited.") || strings.Contains(output, "deadline exceeded") || strings.Contains(output, "direct shutdown timeout") {
 		t.Fatal("exit hook failure")
 	}
-	for _, text := range []string{`"direct":true`, `"device":"desk"`, "tunnel direct connected", "tunnel direct disconnected"} {
-		if !strings.Contains(output, text) {
-			t.Fatalf("missing log: %q", text)
+	remote := fmt.Sprintf(`"remote_addr":"127.0.0.1:%d"`, q.LocalAddr().(*net.UDPAddr).Port)
+	for _, text := range []string{"tunnel direct connected", "tunnel direct disconnected", "tunnel handler connect local addr"} {
+		found := false
+		for line := range strings.Lines(output) {
+			if strings.Contains(line, text) && strings.Contains(line, remote) {
+				found = !strings.Contains(text, "direct") || strings.Contains(line, `"device":"desk"`)
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing log: %q for %s", text, remote)
 		}
 	}
 	if strings.Contains(output, netTestToken) {
@@ -828,14 +914,6 @@ func TestTunnelDirectBlockedLocal(t *testing.T) {
 	if err := <-done; err == nil {
 		t.Fatal("write not interrupted")
 	}
-	// SetDeadline reports ErrClosed only after the proxy side of the pipe closes.
-	until := time.Now().Add(time.Second)
-	for !errors.Is(peer.SetDeadline(time.Time{}), io.ErrClosedPipe) {
-		if time.Now().After(until) {
-			t.Fatal("blocked local socket still open")
-		}
-		time.Sleep(time.Millisecond)
-	}
 	checkHTTP3UDPReleased(t, port)
 }
 
@@ -873,166 +951,82 @@ func TestTunnelDirectMemory(t *testing.T) {
 	ml := &MemoryListener{Address: "240.0.0.1:80"}
 	defer ml.Close()
 	h.Config.ProxyPass = ml.Address
+	h.Config.IdleTimeout = -1 // Isolate service deadlines from the tunnel's per-second idle refresh.
 	h.MemoryListeners = xsync.NewMap[string, *MemoryListener]()
 	h.MemoryListeners.Store(ml.Address, ml)
 	entry, _ := directTestSession(t, h)
 	client := must(GenerateTLSConfig())
 	fp := directTestGrant(t, entry, client, 90)
 	q := directTestDial(t, entry, client, fp, true)
-	go func() {
-		if c, err := ml.Accept(); err == nil {
-			defer c.Close()
-			io.WriteString(c, "server first")
+	defer time.AfterFunc(10*time.Second, func() { ml.Close() }).Stop()
+
+	check := func(st *quic.Stream) {
+		t.Helper()
+		if b, err := io.ReadAll(st); err != nil || string(b) != "\x00" {
+			t.Errorf("want one ACK then FIN, got %q, %v", b, err)
 		}
-	}()
-	st := directTestStream(t, q, HTTP3TunnelOpenFrame)
-	st.Close()
-	directTestRead(t, st, "\x00server first")
-	// The service sets its deadline immediately, before the client reads
-	// the ACK. Even a deadline that has already elapsed must only affect data.
-	for _, ttl := range []time.Duration{-time.Second, 20 * time.Millisecond} {
-		result := make(chan error, 1)
-		go func() {
-			c, err := ml.Accept()
-			if err != nil {
-				result <- err
-				return
-			}
-			defer c.Close()
-			d := time.Now().Add(ttl)
-			if err := c.SetWriteDeadline(d); err != nil {
-				result <- err
-				return
-			}
-			time.Sleep(time.Until(d))
-			if _, err = c.Write([]byte("late")); !errors.Is(err, os.ErrDeadlineExceeded) {
-				result <- fmt.Errorf("write deadline lost: %v", err)
-				return
-			}
-			if err = c.SetWriteDeadline(time.Time{}); err == nil {
-				_, err = c.Write([]byte("ok"))
-			}
-			result <- err
-		}()
-		st = directTestStream(t, q, HTTP3TunnelOpenFrame)
 		st.Close()
-		directTestRead(t, st, "\x00")
-		if err := <-result; err != nil {
-			t.Fatal(err)
-		}
-		directTestRead(t, st, "ok")
 	}
-	ml.Close()
-	directTestReset(t, directTestStream(t, q, HTTP3TunnelOpenFrame))
-}
+	st := directTestStream(t, q, HTTP3TunnelOpenFrame)
+	must(ml.Accept()).Close()
+	check(st)
 
-func TestTunnelDirectMemoryIdle(t *testing.T) {
-	checkHTTP3Goroutines(t)
-	_, entry, _ := directTestEntry(t, directTestNode(t, 22), "1")
-	const idle = 80 * time.Millisecond
-	// The peer neither writes nor consumes stream credit.
-	for _, test := range []string{"same second", "blocked read", "blocked write", "disabled"} {
-		t.Run(test, func(t *testing.T) {
-			st, err := entry.OpenStreamSync(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			c := &directMemoryConn{netQuicStreamConn: &netQuicStreamConn{stream: st, conn: entry, idle: idle}, ready: make(chan struct{})}
-			close(c.ready)
-			defer c.abort()
-			if test == "disabled" {
-				c.idle = 0
-				c.SetDeadline(time.Now().Add(-time.Second))
-				c.SetDeadline(time.Time{})
-				time.Sleep(2 * idle)
-				if _, err := c.Write([]byte("x")); err != nil {
-					t.Fatal(err)
-				}
-				return
-			}
-
-			c.SetDeadline(time.Now().Add(time.Minute))
-			var afterWrite int64
-			if test == "same second" {
-				// Leave room before the next second so Read skips the idle refresh.
-				if now := time.Now(); now.Nanosecond() > 500_000_000 {
-					time.Sleep(time.Until(now.Truncate(time.Second).Add(time.Second)))
-				}
-				if _, err := c.Write([]byte("x")); err != nil {
-					t.Fatal(err)
-				}
-				afterWrite = c.deadline.Load()
-			}
-			start := time.Now()
-			if test == "same second" {
-				c.SetDeadline(time.Time{})
-			}
-			done := make(chan error, 1)
-			go func() {
-				var err error
-				if test == "blocked write" {
-					_, err = c.Write(make([]byte, 4<<20)) // exceeds initial stream credit
-				} else {
-					_, err = c.Read(make([]byte, 1))
-				}
-				done <- err
-			}()
-			if test != "same second" {
-				select {
-				case err := <-done:
-					t.Fatal("I/O did not block", err)
-				case <-time.After(2 * idle):
-				}
-				start = time.Now()
-				if test == "blocked write" {
-					c.SetWriteDeadline(time.Time{})
-				} else {
-					c.SetReadDeadline(time.Time{})
-				}
-			}
-			select {
-			case err := <-done:
-				if !errors.Is(err, os.ErrDeadlineExceeded) || time.Since(start) < idle {
-					t.Fatal("wrong idle timeout", err, time.Since(start))
-				}
-				if test == "same second" && c.deadline.Load() != afterWrite {
-					t.Fatal("read refreshed the idle deadline")
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("blocked I/O did not regain its idle deadline")
-			}
-		})
-	}
-}
-
-func TestTunnelDirectMemoryReady(t *testing.T) {
-	checkHTTP3Goroutines(t)
-	h := directTestNode(t, 22)
-	_, entry, _ := directTestEntry(t, h, "1")
-	st, err := entry.OpenStreamSync(t.Context())
-	if err != nil {
+	st = directTestStream(t, q, HTTP3TunnelOpenFrame)
+	late := must(ml.Accept())
+	if err := late.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
-	// Hold the ACK barrier closed until each setter is durably blocked.
-	synctest.Test(t, func(t *testing.T) {
-		mc := &directMemoryConn{netQuicStreamConn: &netQuicStreamConn{stream: st}, ready: make(chan struct{})}
-		set := []func(time.Time) error{mc.SetDeadline, mc.SetReadDeadline, mc.SetWriteDeadline}
-		done := make(chan error, len(set))
-		for _, f := range set {
-			go func() { done <- f(time.Time{}) }()
+	if _, err := late.Write([]byte("late")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("service write deadline ignored: %v", err)
+	}
+	late.Close()
+	check(st)
+
+	st = directTestStream(t, q, HTTP3TunnelOpenFrame)
+	banner := must(ml.Accept())
+	if _, err := io.WriteString(banner, "server first"); err != nil {
+		t.Fatal(err)
+	}
+	banner.Close()
+	directTestRead(t, st, "\x00server first")
+	st.Close()
+
+	// Both directions can start at once. A second ACK would corrupt the
+	// banner or leave an extra byte before FIN.
+	st = directTestStream(t, q, HTTP3TunnelOpenFrame)
+	c := must(ml.Accept())
+	defer c.Close()
+	done := make(chan error, 1)
+	go func() {
+		var b [4]byte
+		_, err := io.ReadFull(c, b[:])
+		if err == nil && string(b[:]) != "ping" {
+			err = fmt.Errorf("unexpected data %q", b)
 		}
-		synctest.Wait()
-		if n := len(done); n != 0 {
-			t.Errorf("%d deadline setters bypassed ready", n)
-		}
-		close(mc.ready)
-		for range set {
-			if err := <-done; err != nil {
-				t.Error(err)
-			}
-		}
-	})
+		done <- err
+	}()
+	if _, err := io.WriteString(c, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	directTestRead(t, st, "\x00hello")
+	if _, err := io.WriteString(st, "ping"); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	if b, err := io.ReadAll(st); err != nil || len(b) != 0 {
+		t.Fatalf("expected FIN: %q %v", b, err)
+	}
+	// A successful enqueue confirms even before the service accepts.
+	st = directTestStream(t, q, HTTP3TunnelOpenFrame)
+	directTestRead(t, st, "\x00")
+	must(ml.Accept()).Close()
+	st.Close()
+	ml.Close()
+	check(directTestStream(t, q, HTTP3TunnelOpenFrame))
 }
 
 func TestTunnelDirectPunch(t *testing.T) {
