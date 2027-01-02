@@ -286,6 +286,7 @@ type HTTPWebConsoleHandler struct {
 	limitMu            sync.Mutex // Never nested with State.writeMu or State.mu.
 	submissions, polls []time.Time
 	submitIP, pollIP   map[netip.Addr][]time.Time
+	directDevice       map[string][]time.Time
 	pollID             map[string]time.Time
 	nextSweep          time.Time
 	invalid            int
@@ -413,6 +414,7 @@ func (h *HTTPWebConsoleHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 	page := path == "/console/" && req.Method == "GET"
 	action, api := strings.CutPrefix(path, "/console/api/")
 	id, poll := strings.CutPrefix(action, "join/")
+	direct := action == "direct" && req.Method == "POST" && req.ProtoMajor == 3 && h.Config.Direct
 	switch {
 	case page:
 	case !api:
@@ -429,7 +431,7 @@ func (h *HTTPWebConsoleHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 		}
 	case req.Method == "GET" && (poll && id != "" && !strings.Contains(id, "/") ||
 		slices.Contains([]string{"self", "devices", "services", "routes", "pending", "groups", "keys"}, action)):
-	case req.Method == "POST" && slices.Contains([]string{"join", "approve", "deny", "revoke", "set", "keys", "keys/revoke", "advertise"}, action):
+	case direct || req.Method == "POST" && slices.Contains([]string{"join", "approve", "deny", "revoke", "set", "keys", "keys/revoke", "advertise"}, action):
 		if req.TLS == nil || !req.TLS.HandshakeComplete {
 			consoleError(w, 425, 0)
 			return
@@ -446,6 +448,10 @@ func (h *HTTPWebConsoleHandler) ServeHTTP(w http.ResponseWriter, req *http.Reque
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if direct {
+		h.direct(w, req)
+		return
+	}
 	deviceQuery := action == "self" || action == "names" || action == "advertise"
 	if poll || action == "join" || deviceQuery {
 		ri := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo)
@@ -531,6 +537,70 @@ func decodeConsole(r io.Reader, dst any) error {
 	return err
 }
 
+func (h *HTTPWebConsoleHandler) direct(w http.ResponseWriter, req *http.Request) {
+	ri := req.Context().Value(HTTPRequestInfoContextKey).(*HTTPRequestInfo)
+	var name, target, node string
+	fail := func(status, retry int, reason string) {
+		log.Warn().Xid("trace_id", ri.TraceID).Str("device", name).Str("target", target).Str("node", node).
+			Str("reason", reason).Msg("net direct failed")
+		consoleError(w, status, retry)
+	}
+	if len(req.Header.Values("Authorization")) != 1 {
+		fail(401, 0, "expected one authorization header")
+		return
+	}
+	snap := h.State.snapshot.Load()
+	d := snap.authenticate(&ri.AuthUserInfo, ri.RemoteAddr.Addr())
+	if d == nil {
+		fail(401, 0, "authentication failed")
+		return
+	}
+	name = d.name
+	if !d.allowProxy {
+		fail(404, 0, "allow_proxy disabled")
+		return
+	}
+	if retry := h.limit(ri.RemoteAddr.Addr(), "", name); retry != 0 {
+		fail(429, retry, "rate limited")
+		return
+	}
+	var in struct {
+		Target string `json:"target"`
+		netDirectPeer
+	}
+	if decodeConsole(http.MaxBytesReader(w, req.Body, netDirectMaxSize), &in) != nil || !in.valid() {
+		fail(400, 0, "invalid request")
+		return
+	}
+	r, _, reason := h.State.target(snap, d, in.Target)
+	if reason == netInvalidTarget || reason == netInvalidAddress {
+		fail(400, 0, reason)
+		return
+	}
+	target = in.Target
+	if r == nil {
+		fail(404, 0, reason)
+		return
+	}
+	node = r.name
+	if !r.direct {
+		fail(404, 0, "direct not supported")
+		return
+	}
+	if ri.ConnOps == nil || ri.ConnOps.QuicConn == nil {
+		fail(400, 0, "missing QUIC connection")
+		return
+	}
+	in.candidates(AddrPortFromNetAddr(ri.ConnOps.QuicConn.RemoteAddr()))
+	out, status, reason := h.State.grantDirect(req.Context(), snap, r, d, in.netDirectPeer)
+	if status != 200 {
+		fail(status, 0, reason)
+		return
+	}
+	log.Info().Xid("trace_id", ri.TraceID).Str("device", name).Str("target", target).Str("node", node).Msg("net direct granted")
+	json.NewEncoder(w).Encode(out)
+}
+
 func (h *HTTPWebConsoleHandler) advertise(w http.ResponseWriter, req *http.Request, d *netDevice) int {
 	if len(d.relay) == 0 {
 		return 403
@@ -577,7 +647,7 @@ func consoleWindow(times []time.Time, now time.Time) []time.Time {
 	return times
 }
 
-func (h *HTTPWebConsoleHandler) limit(ip netip.Addr, id string) int {
+func (h *HTTPWebConsoleHandler) limit(ip netip.Addr, id, device string) int {
 	h.limitMu.Lock()
 	defer h.limitMu.Unlock()
 	now := time.Now()
@@ -587,6 +657,7 @@ func (h *HTTPWebConsoleHandler) limit(ip netip.Addr, id string) int {
 		maps.DeleteFunc(h.submitIP, expired)
 		maps.DeleteFunc(h.pollIP, expired)
 		maps.DeleteFunc(h.pollID, func(_ string, t time.Time) bool { return now.Sub(t) >= time.Second })
+		maps.DeleteFunc(h.directDevice, func(_ string, times []time.Time) bool { return len(consoleWindow(times, now)) == 0 })
 		if len(h.submitIP) == 0 {
 			h.submitIP = make(map[netip.Addr][]time.Time)
 		}
@@ -598,6 +669,18 @@ func (h *HTTPWebConsoleHandler) limit(ip netip.Addr, id string) int {
 		}
 	}
 	retry := func(t time.Time) int { return int(math.Ceil((time.Minute - now.Sub(t)).Seconds())) }
+	if device != "" {
+		// Allow simultaneous 30s renewals without sharing a NAT's join budget.
+		if h.directDevice == nil {
+			h.directDevice = make(map[string][]time.Time)
+		}
+		times := consoleWindow(h.directDevice[device], now)
+		if len(times) >= 240 {
+			return retry(times[0])
+		}
+		h.directDevice[device] = append(times, now)
+		return 0
+	}
 	if id == "" {
 		h.submissions = consoleWindow(h.submissions, now)
 		if len(h.submissions) >= 60 {
@@ -687,7 +770,7 @@ func (h *HTTPWebConsoleHandler) anonymous(w http.ResponseWriter, req *http.Reque
 		consoleError(w, 429, 1)
 		return
 	}
-	if retry := h.limit(ip, id); retry != 0 {
+	if retry := h.limit(ip, id, ""); retry != 0 {
 		consoleError(w, 429, retry)
 		return
 	}

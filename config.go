@@ -116,6 +116,7 @@ type HTTPConfig struct {
 
 type HTTPConsoleConfig struct {
 	Enabled      bool                        `json:"enabled" yaml:"enabled"`
+	Direct       bool                        `json:"direct" yaml:"direct"`
 	TinyAuth     string                      `json:"tiny_auth" yaml:"tiny_auth"`
 	AdminTable   string                      `json:"admin_table" yaml:"admin_table"`
 	DeviceTable  string                      `json:"device_table" yaml:"device_table"`

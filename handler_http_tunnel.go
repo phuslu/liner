@@ -447,6 +447,7 @@ func (h *HTTPTunnelHandler) h2tunnel(rw http.ResponseWriter, req *http.Request, 
 }
 
 const HTTP3TunnelOpenFrame = "LQ\x01\x00"
+const HTTP3TunnelDirectFrame = "LQ\x01\x01"
 
 func (h *HTTPTunnelHandler) h3tunnel(rw http.ResponseWriter, req *http.Request, ri *HTTPRequestInfo, addrport netip.AddrPort, ln net.Listener) {
 	var qconn *quic.Conn

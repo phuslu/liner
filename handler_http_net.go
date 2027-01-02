@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"container/list"
 	"context"
@@ -209,7 +210,7 @@ func CheckNet(config *Config) error {
 				continue
 			}
 			if !c.Enabled {
-				if c.TinyAuth != "" || c.AdminTable != "" || c.DeviceTable != "" || c.DefaultAllow != nil || c.Export != "" ||
+				if c.Direct || c.TinyAuth != "" || c.AdminTable != "" || c.DeviceTable != "" || c.DefaultAllow != nil || c.Export != "" ||
 					c.Subnet != "" || c.LAN != "" || c.Reserved != nil || c.Groups != nil {
 					return fmt.Errorf("https[%d]: disabled console has other fields", i)
 				}
@@ -1246,6 +1247,7 @@ func (s *netState) publish(next *netSnapshot, info os.FileInfo) {
 }
 
 type netRegistration struct {
+	direct       bool
 	exit         bool
 	relay        bool
 	relaySession string
@@ -1739,15 +1741,21 @@ func (s *netState) finishHandshake(r *netRegistration, ok bool) bool {
 	return true
 }
 
-func (r *netRegistration) Open(ctx context.Context) (net.Conn, error) {
+func (r *netRegistration) acquire() bool {
 	for {
 		n := r.streams.Load()
 		if n < 0 {
-			return nil, net.ErrClosed
+			return false
 		}
 		if r.streams.CompareAndSwap(n, n+1) {
-			break
+			return true
 		}
+	}
+}
+
+func (r *netRegistration) Open(ctx context.Context) (net.Conn, error) {
+	if !r.acquire() {
+		return nil, net.ErrClosed
 	}
 	var conn net.Conn
 	var err error
@@ -2257,6 +2265,10 @@ func (h *NetTunnelHandler) handshake(rw http.ResponseWriter, req *http.Request, 
 			return nil, err
 		}
 		if raw {
+			if !r.exit && !r.relay && len(h.Config.Web) == 1 && h.Config.Web[0].Console != nil && h.Config.Web[0].Console.Direct {
+				values := req.Header.Values("X-Liner-Direct")
+				r.direct = len(values) == 1 && values[0] == "1"
+			}
 			session := netQuicMemorySession{conn: r.qconn, idle: time.Duration(cmp.Or(h.Config.Tunnel.IdleTimeout, 900)) * time.Second}
 			r.open = session.Open
 			r.close = session.Close
@@ -2325,6 +2337,123 @@ func (h *NetTunnelHandler) handshake(rw http.ResponseWriter, req *http.Request, 
 	r.open = session.Open
 	r.close = session.Close
 	return session.CloseChan(), nil
+}
+
+const (
+	netDirectTTL     = 90 // seconds
+	netDirectMaxSize = 4 << 10
+)
+
+type netDirectPeer struct {
+	Fingerprint string   `json:"fingerprint"`
+	Addrs       []string `json:"addrs"`
+}
+
+func (p netDirectPeer) valid() bool {
+	return len(p.Fingerprint) == sha256.Size*2 && strings.Trim(p.Fingerprint, "0123456789abcdef") == "" &&
+		p.Addrs != nil && len(p.Addrs) <= 8
+}
+
+var (
+	netDirectTeredo = netip.MustParsePrefix("2001::/32")
+	netDirect6to4   = netip.MustParsePrefix("2002::/16")
+)
+
+// Only the observed QUIC peer can supply a public IPv4 endpoint. Exclude
+// IPv6 transition prefixes that could direct probes to an embedded IPv4.
+func (p *netDirectPeer) candidates(peer netip.AddrPort) {
+	addrs := []string{peer.String()}
+	globalIPv6 := 0
+	for _, addr := range p.Addrs {
+		ap, err := netip.ParseAddrPort(addr)
+		if err != nil || ap.Port() == 0 || ap.Addr().Zone() != "" {
+			continue
+		}
+		ip := ap.Addr().Unmap()
+		if ip != ap.Addr() {
+			continue
+		}
+		canonical := ap.String()
+		if slices.Contains(addrs, canonical) {
+			continue
+		}
+		if !ip.IsPrivate() {
+			if globalIPv6 >= 2 || !publicIPv6.Contains(ip) || netDirectTeredo.Contains(ip) || netDirect6to4.Contains(ip) {
+				continue
+			}
+			globalIPv6++
+		}
+		addrs = append(addrs, canonical)
+	}
+	p.Addrs = addrs
+}
+
+type netDirectGrant struct {
+	Name string `json:"name"`
+	netDirectPeer
+	ExpiresIn int `json:"expires_in"`
+}
+
+type netDirectResult struct {
+	netDirectPeer
+	ExpiresIn int `json:"expires_in"`
+}
+
+func (s *netState) grantDirect(ctx context.Context, snap *netSnapshot, r *netRegistration, src *netDevice, peer netDirectPeer) (netDirectResult, int, string) {
+	var out netDirectResult
+	// Reading the request, waiting for stream credit and waiting for the reply
+	// can all race a grant change. publish reuses unchanged device records.
+	current := func() bool {
+		now := s.snapshot.Load()
+		return now.byAddr[src.address] == src && now.byAddr[r.listen.Addr()] == snap.byAddr[r.listen.Addr()] && r.streams.Load() >= 0
+	}
+	if !current() {
+		return out, 404, "authorization changed"
+	}
+	if !r.acquire() {
+		return out, 404, "registration detached"
+	}
+	defer r.release()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stream, err := r.qconn.OpenStreamSync(ctx)
+	if err != nil {
+		return out, 502, "open control stream failed"
+	}
+	c := &netQuicStreamConn{stream: stream, conn: r.qconn, setup: true}
+	defer c.abort()
+	deadline, _ := ctx.Deadline()
+	_ = c.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, c.abort)
+	defer stop()
+	if !current() {
+		return out, 404, "authorization changed"
+	}
+	if _, err := c.Write(s2b(HTTP3TunnelDirectFrame)); err != nil {
+		return out, 502, "write control frame failed"
+	}
+	if json.NewEncoder(c).Encode(netDirectGrant{src.name, peer, netDirectTTL}) != nil || c.CloseWrite() != nil {
+		return out, 502, "write direct grant failed"
+	}
+	data, err := io.ReadAll(io.LimitReader(c, netDirectMaxSize+1))
+	if ctx.Err() == context.DeadlineExceeded || errors.Is(err, os.ErrDeadlineExceeded) {
+		return out, 502, "direct reply timeout"
+	}
+	if ctx.Err() != nil {
+		return out, 502, "request canceled"
+	}
+	if err != nil {
+		return out, 502, "read direct reply failed"
+	}
+	if len(data) > netDirectMaxSize || decodeConsole(bytes.NewReader(data), &out.netDirectPeer) != nil || !out.valid() {
+		return out, 502, "invalid direct reply"
+	}
+	out.candidates(AddrPortFromNetAddr(r.qconn.RemoteAddr()))
+	if !current() {
+		return out, 404, "authorization changed"
+	}
+	out.ExpiresIn = netDirectTTL
+	return out, 200, ""
 }
 
 type netQuicMemorySession struct {
@@ -2466,6 +2595,11 @@ type netExitTarget struct {
 	route  netip.Prefix
 }
 
+const (
+	netInvalidAddress = "invalid address"
+	netInvalidTarget  = "invalid target"
+)
+
 func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netRegistration, netExitTarget, string) {
 	var dst *netDevice
 	var exit netExitTarget
@@ -2501,7 +2635,7 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 		key = string(append(append(b, ':'), port...))
 	} else if ap, err := netip.ParseAddrPort(host); err == nil {
 		if ap.Port() == 0 || ap.Addr().Zone() != "" {
-			return nil, exit, "invalid address"
+			return nil, exit, netInvalidAddress
 		}
 		ip := ap.Addr().Unmap()
 		if len(snap.lans) != 0 && ip.Is4() {
@@ -2512,7 +2646,7 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 		if IsMemoryAddress(ip) {
 			// Mesh services require an IPv4 authority, as in Phase 0.
 			if !ap.Addr().Is4() {
-				return nil, exit, "invalid address"
+				return nil, exit, netInvalidAddress
 			}
 			dst = snap.byAddr[ip]
 			if dst == nil {
@@ -2535,23 +2669,23 @@ func (s *netState) target(snap *netSnapshot, src *netDevice, host string) (*netR
 		name, port, err := net.SplitHostPort(host)
 		n, parseErr := strconv.ParseUint(port, 10, 16)
 		if err != nil || parseErr != nil || n == 0 || host[0] == '[' || len(name) > 254 || utf8.RuneCountInString(name) != len(name) {
-			return nil, exit, "invalid target"
+			return nil, exit, netInvalidTarget
 		}
 		domain := strings.ToLower(strings.TrimSuffix(name, "."))
 		if len(domain) > 253 || strings.HasSuffix(domain, ".liner") || domain == "liner" {
-			return nil, exit, "invalid target"
+			return nil, exit, netInvalidTarget
 		}
 		numeric := true
 		for label := range strings.SplitSeq(domain, ".") {
 			if !validNetLabel(label) {
-				return nil, exit, "invalid target"
+				return nil, exit, netInvalidTarget
 			}
 			if strings.Trim(label, "0123456789") != "" {
 				numeric = false
 			}
 		}
 		if numeric {
-			return nil, exit, "invalid address"
+			return nil, exit, netInvalidAddress
 		}
 		exit.target = host
 	}
@@ -2675,6 +2809,9 @@ func (h *NetForwardHandler) ServeHTTP(rw http.ResponseWriter, req *http.Request)
 	var w io.Writer
 	rc := http.NewResponseController(rw)
 	if req.ProtoAtLeast(2, 0) {
+		if req.ProtoMajor == 3 && r.direct {
+			rw.Header().Set("X-Liner-Direct", "1")
+		}
 		rw.WriteHeader(http.StatusOK)
 		if err := rc.Flush(); err != nil {
 			reason = "flush failed"

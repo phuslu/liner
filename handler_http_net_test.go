@@ -89,6 +89,7 @@ https:
       - location: /console/
         console:
           enabled: true
+          direct: true
           tiny_auth: auth.example.com
           admin_table: admins.csv
           device_table: devices.csv
@@ -114,7 +115,7 @@ https:
 		t.Fatal("CheckNet modified config")
 	}
 	c := config.Https[1].Web[0].Console
-	if c.TinyAuth != "auth.example.com" || c.DefaultAllow == nil || *c.DefaultAllow != "@own|@home" ||
+	if !c.Direct || c.TinyAuth != "auth.example.com" || c.DefaultAllow == nil || *c.DefaultAllow != "@own|@home" ||
 		c.DeviceTable != "devices.csv" || c.AdminTable != "admins.csv" ||
 		c.Reserved["desk"] != "240.128.0.10" || !c.Groups["home"].Expose || c.Groups["home"].Reserved["nas"] != "240.1.0.10" {
 		t.Fatal("console fields lost in overlay")
@@ -158,6 +159,7 @@ func TestCheckNetServer(t *testing.T) {
 		{"logtail", func(s *HTTPConfig) { s.Web[0].Logtail.Enabled = true }},
 		{"disabled with fields", func(s *HTTPConfig) { s.Web[0].Console.Enabled = false }},
 		{"disabled explicit empty allow", func(s *HTTPConfig) { s.Web[0].Console = &HTTPConsoleConfig{DefaultAllow: new(string)} }},
+		{"disabled with direct", func(s *HTTPConfig) { s.Web[0].Console = &HTTPConsoleConfig{Direct: true} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := newNetConfig(t)
@@ -1590,7 +1592,7 @@ func TestNetPortQuota(t *testing.T) {
 	netTestOnline(t, s, snap.byAddr[d.address], 33)
 }
 
-func netTestHTTP3(t *testing.T, s *netState) (context.Context, *quic.Conn, func(string) *http.Response) {
+func netTestHTTP3Server(t *testing.T, handler http.Handler) net.Addr {
 	t.Helper()
 	cert := httptest.NewTLSServer(http.NotFoundHandler())
 	cert.Close()
@@ -1601,16 +1603,22 @@ func netTestHTTP3(t *testing.T, s *netState) (context.Context, *quic.Conn, func(
 	t.Cleanup(func() { pc.Close() })
 	server := &http3.Server{
 		TLSConfig: &tls.Config{Certificates: cert.TLS.Certificates},
-		Handler:   netTestServer(s),
+		Handler:   handler,
 		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
 			return context.WithValue(ctx, TLSClientHelloInfoContextKey, &TLSClientInfo{ConnOps: &ConnOps{QuicConn: c}})
 		},
 	}
 	go server.Serve(pc)
 	t.Cleanup(func() { server.Close() })
+	return pc.LocalAddr()
+}
+
+func netTestHTTP3(t *testing.T, s *netState) (context.Context, *quic.Conn, func(string) *http.Response) {
+	t.Helper()
+	addr := netTestHTTP3Server(t, netTestServer(s))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
-	qconn, err := quic.DialAddr(ctx, pc.LocalAddr().String(), &tls.Config{NextProtos: []string{"h3"}, InsecureSkipVerify: true}, nil)
+	qconn, err := quic.DialAddr(ctx, addr.String(), &tls.Config{NextProtos: []string{"h3"}, InsecureSkipVerify: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
